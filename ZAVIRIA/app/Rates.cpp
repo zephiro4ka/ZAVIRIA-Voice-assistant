@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <ctime>
 #include <mutex>
 #include <thread>
 
@@ -83,19 +84,62 @@ namespace {
         return !out.items.empty();
     }
 
+    // История для графика: только настоящие курсы из источника, ничего не досчитываем.
+    // Сум — архив ЦБ Узбекистана по датам (10 точек за 30 дней), остальные — Frankfurter (курсы ЕЦБ, одним запросом)
+    std::string DateStr(int daysAgo, const char* format) {
+        const std::time_t at = std::time(nullptr) - static_cast<std::time_t>(daysAgo) * 86400;
+        std::tm tm{};
+        localtime_s(&tm, &at);
+        char b[16];
+        std::strftime(b, sizeof b, format, &tm);
+        return b;
+    }
+
+    std::vector<double> History(const std::string& base, const std::string& code) {
+        std::vector<double> out;
+        if (base == "UZS") {
+            for (int days = 30; days >= 0; days -= 3) {
+                const json list = json::parse(Http::HttpsGet(L"cbu.uz", Text::ToWide("/ru/arkhiv-kursov-valyut/json/" + code + "/" + DateStr(days, "%Y-%m-%d") + "/"), 8000), nullptr, false);
+                if (!list.is_array() || list.empty() || !list[0].is_object()) continue;
+                const double nominal = std::max(1.0, list[0].contains("Nominal") ? Number(list[0]["Nominal"]) : 1.0);
+                const double rate = list[0].contains("Rate") ? Number(list[0]["Rate"]) / nominal : 0.0;
+                if (rate > 0) out.push_back(rate);
+            }
+            return out;
+        }
+        const json data = json::parse(Http::HttpsGet(L"api.frankfurter.dev", Text::ToWide("/v1/" + DateStr(30, "%Y-%m-%d") + "..?base=" + code + "&symbols=" + base), 8000), nullptr, false);
+        if (!data.is_object() || !data.contains("rates") || !data["rates"].is_object()) return out;
+        for (const auto& [day, row] : data["rates"].items()) // даты идут по порядку
+            if (row.is_object() && row.contains(base) && Number(row[base]) > 0) out.push_back(Number(row[base]));
+        return out;
+    }
+
     void Loop() {
+        std::vector<double> history;
+        std::string historyFor;
+        std::time_t historyAt = 0;
         for (;;) {
             g_reload = false;
             Rates::Data fresh;
             fresh.base = LocalCurrency();
             bool ok = false;
             try { ok = fresh.base == "UZS" ? FromCentralBank(fresh) : FromExchangeApi(fresh.base, fresh); } catch (...) {}
+            if (ok && !fresh.items.empty()) { // график — для первой валюты, раз в 12 часов
+                const std::string key = fresh.base + ">" + fresh.items.front().code;
+                if (key != historyFor || std::time(nullptr) - historyAt > 12 * 3600) {
+                    try { history = History(fresh.base, fresh.items.front().code); } catch (...) { history.clear(); }
+                    historyFor = key;
+                    historyAt = std::time(nullptr);
+                }
+                fresh.items.front().history = history;
+                if (fresh.base != "UZS" && !fresh.items.front().history.empty()) fresh.items.front().history.push_back(fresh.items.front().value); // последняя точка — сегодняшний курс (у ЦБ он уже в архиве)
+            }
             if (ok) {
                 fresh.ready = true;
                 std::lock_guard lock(g_mutex);
                 g_data = std::move(fresh);
             } else Log::Write("курсы валют: источник не ответил");
-            for (int waited = 0; waited < (ok ? kRefreshSeconds : kRetrySeconds) && !g_reload.load(); ++waited) Sleep(1000);
+            for (int waited = 0; waited < (ok ? kRefreshSeconds : kRetrySeconds) && !g_reload.load(); ++waited) Os::SleepMs(1000);
         }
     }
 }

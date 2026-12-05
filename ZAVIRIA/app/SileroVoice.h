@@ -12,6 +12,7 @@ namespace SileroVoice {
 
     void Start();       // в фоне: запустить сервер и загрузить модель (~10 с)
     bool IsReady();
+    bool Installed();   // есть Python, сервер и модель (иначе голоса Silero в списке не показываем)
 
     // Голоса: xenia, baya (женские), aidar, eugene (мужские)
     std::vector<std::string> Speakers();

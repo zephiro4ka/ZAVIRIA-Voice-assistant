@@ -396,10 +396,10 @@ IM_MSVC_RUNTIME_CHECKS_RESTORE
 // (Note that ImGui:: being a namespace, you can add extra ImGui:: functions in your own separate file. Please don't modify imgui source files!)
 //-----------------------------------------------------------------------------
 
-// ASTRIX: свой рисовальщик рамок (кнопки, поля, списки). Вернул true — рамка нарисована.
+// ZAVIRIA: свой рисовальщик рамок (кнопки, поля, списки). Вернул true — рамка нарисована.
 typedef bool (*ImGuiFrameHook)(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max, ImU32 fill, ImU32 border, float rounding);
 extern IMGUI_API ImGuiFrameHook GImFrameHook;
-// ASTRIX: цвет ореола под тёмным текстом (0 — без ореола)
+// ZAVIRIA: цвет ореола под тёмным текстом (0 — без ореола)
 extern IMGUI_API ImU32 GImTextHalo;
 
 namespace ImGui

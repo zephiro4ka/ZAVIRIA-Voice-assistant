@@ -45,7 +45,8 @@ namespace {
         ~Handle() { if (h) WinHttpCloseHandle(h); }
     };
 
-    // Скачать один файл, сверить SHA-256; true — готово
+    // Скачать один файл, сверить SHA-256; true — готово. Оборвалась связь — недокачанный кусок (.part) остаётся,
+    // и следующая попытка продолжает с того же места, если сервер умеет докачку (Range), иначе начинает заново
     bool Fetch(const ModelStore::File& file, const fs::path& target) {
         std::error_code ec;
         if (fs::exists(target, ec) && fs::file_size(target, ec) == file.size) {
@@ -60,27 +61,48 @@ namespace {
         parts.lpszUrlPath = path.data();
         parts.dwUrlPathLength = 2048;
         if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) return false;
+        fs::path part = target;
+        part += ".part";
+        uint64_t have = 0;
+        if (fs::exists(part, ec)) {
+            have = fs::file_size(part, ec);
+            if (ec || have >= file.size) { fs::remove(part, ec); have = 0; }
+        }
+        const std::wstring range = L"Range: bytes=" + std::to_wstring(have) + L"-";
         Handle session{ WinHttpOpen(L"ZAVIRIA/1.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0) };
         if (!session.h) return false;
         WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
         Handle connect{ WinHttpConnect(session.h, host.c_str(), parts.nPort, 0) };
         Handle request{ connect.h ? WinHttpOpenRequest(connect.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr };
-        if (!request.h || !WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.h, nullptr)) return false;
+        if (!request.h || !WinHttpSendRequest(request.h, have ? range.c_str() : WINHTTP_NO_ADDITIONAL_HEADERS, have ? static_cast<DWORD>(-1L) : 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.h, nullptr)) return false;
         DWORD code = 0, codeSize = sizeof(code);
         WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &codeSize, nullptr);
-        if (code != 200) return false;
+        if (code == 200) have = 0;          // сервер отдаёт файл целиком — начинаем заново
+        else if (code == 416) { fs::remove(part, ec); return false; } // кусок не подходит к файлу на сервере
+        else if (code != 206 || !have) return false;
 
         BCRYPT_ALG_HANDLE alg = nullptr;
         BCRYPT_HASH_HANDLE hash = nullptr;
         if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
         BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
-        fs::path part = target;
-        part += ".part";
-        bool ok = true;
+        bool ok = true, broken = false; // broken — файл испорчен, кусок не сохраняем
         uint64_t received = 0;
-        {
-            std::ofstream out(part, std::ios::binary | std::ios::trunc);
-            std::vector<char> buffer(1 << 18);
+        std::vector<char> buffer(1 << 18);
+        if (have) { // уже скачанное — в контрольную сумму
+            std::ifstream in(part, std::ios::binary);
+            while (in && received < have) {
+                in.read(buffer.data(), static_cast<std::streamsize>(std::min<uint64_t>(buffer.size(), have - received)));
+                const auto got = static_cast<ULONG>(in.gcount());
+                if (got == 0) break;
+                BCryptHashData(hash, reinterpret_cast<PUCHAR>(buffer.data()), got, 0);
+                received += got;
+            }
+            if (received != have) { ok = false; broken = true; }
+            std::lock_guard lock(g_mutex);
+            g_now.done += received;
+        }
+        if (ok) {
+            std::ofstream out(part, std::ios::binary | (have ? std::ios::app : std::ios::trunc));
             for (;;) {
                 if (g_cancel.load()) { ok = false; break; }
                 DWORD got = 0;
@@ -92,7 +114,7 @@ namespace {
                 std::lock_guard lock(g_mutex);
                 g_now.done += got;
             }
-            if (!out) ok = false;
+            if (!out) { ok = false; broken = true; }
         }
         unsigned char digest[32] = {};
         BCryptFinishHash(hash, digest, 32, 0);
@@ -100,9 +122,10 @@ namespace {
         BCryptCloseAlgorithmProvider(alg, 0);
         char hex[65] = {};
         for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
-        if (ok && (received != file.size || std::string(hex) != file.sha256)) { ok = false; Log::Write("нейросеть: контрольная сумма не сошлась"); }
+        if (ok && received < file.size) ok = false; // связь оборвалась на середине — докачаем в следующий раз
+        else if (ok && (received != file.size || std::string(hex) != file.sha256)) { ok = false; broken = true; Log::Write("нейросеть: контрольная сумма не сошлась"); }
         if (ok) fs::rename(part, target, ec);
-        else fs::remove(part, ec);
+        else if (broken || g_cancel.load()) fs::remove(part, ec);
         return ok && !ec;
     }
 
@@ -114,6 +137,7 @@ namespace {
         const auto space = fs::space(Folder(index), ec);
         if (!ec && space.available < ModelStore::SizeOf(index) + (1ull << 28)) {
             Status("Мало места на диске");
+            { std::lock_guard lock(g_mutex); g_now.noSpace = true; }
             ok = false;
         }
         for (const auto& file : model.files) {
@@ -138,14 +162,15 @@ namespace {
         {
             std::lock_guard lock(g_mutex);
             g_now.running = false;
+            g_now.ok = ok;
         }
         g_busy = false;
     }
 }
 
-int ModelStore::Count() { return kCount - 3; }
-int ModelStore::SpeechFirst() { return kCount - 3; }
-int ModelStore::SpeechCount() { return 3; }
+int ModelStore::Count() { return kCount - 4; }
+int ModelStore::SpeechFirst() { return kCount - 4; }
+int ModelStore::SpeechCount() { return 4; }
 const ModelStore::Model& ModelStore::Get(int index) { return kModels[std::clamp(index, 0, kCount - 1)]; }
 
 uint64_t ModelStore::SizeOf(int index) {

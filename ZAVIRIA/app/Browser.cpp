@@ -6,6 +6,8 @@
 
 #include <UIAutomation.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi")
 
 #include <memory>
 #include "State.h"
@@ -131,7 +133,13 @@ bool Browser::Show() { return Focus(); }
 
 void Browser::Open() {
     if (Focus()) return; // уже открыт — просто выводим вперёд, без новых вкладок
-    ShellExecuteW(nullptr, L"open", L"msedge.exe", nullptr, nullptr, SW_SHOWNORMAL); // Edge — браузер пользователя
+    // браузер по умолчанию в Windows (у неё — Brave); не нашёлся — Edge
+    wchar_t exe[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"https", L"open", exe, &size)) && exe[0] &&
+        reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", exe, nullptr, nullptr, SW_SHOWNORMAL)) > 32)
+        return;
+    ShellExecuteW(nullptr, L"open", L"msedge.exe", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 bool Browser::Close() {

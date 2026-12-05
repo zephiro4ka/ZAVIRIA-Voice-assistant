@@ -10,6 +10,7 @@ namespace Rates {
         std::string code;      // USD
         double value = 0;      // сколько местной валюты за 1 единицу
         double change = 0;     // изменение за день (0 — источник не сообщает)
+        std::vector<double> history; // курс за последние ~30 дней, от старых к новым (пусто — источник истории не даёт)
     };
     struct Data {
         bool ready = false;

@@ -16,7 +16,7 @@ namespace ModelStore {
     bool Installed(int index);
     std::string Path(int index);   // файл самой модели
 
-    struct Progress { bool running = false; int index = -1; uint64_t done = 0, total = 0; std::string status; };
+    struct Progress { bool running = false, ok = false, noSpace = false; int index = -1; uint64_t done = 0, total = 0; std::string status; };
     Progress Now();
     void Download(int index, bool activate = true); // в фоне; после загрузки сразу включает модель
     void Cancel();

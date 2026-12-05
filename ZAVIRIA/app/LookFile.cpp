@@ -1,12 +1,12 @@
 #include "LookFile.h"
 
-#include "HomeLayout.h"
+#include "UiHooks.h"
 #include "Lang.h"
 #include "Platform.h"
 #include "Settings.h"
 #include "State.h"
 #include "TextUtils.h"
-#include "Theme.h"
+#include "ThemeCore.h"
 
 #include <shobjidl.h>
 
@@ -21,10 +21,10 @@ namespace {
     // что входит во «внешний вид»; обои — путь на чужом компьютере, их не берём
     struct Key { const char* section; const char* name; };
     constexpr Key kKeys[] = {
-        { "anya", "look" }, { "anya", "look_color" }, { "anya", "accent" }, { "anya", "accent_color" },
-        { "anya", "backdrop" }, { "anya", "backdrop_speed" }, { "anya", "background_color" }, { "anya", "animation_color" },
-        { "anya", "glass" }, { "anya", "button_plates" }, { "anya", "window_effect" }, { "anya", "window_opacity" },
-        { "anya", "wallpaper_dim" },
+        { "app", "look" }, { "app", "look_color" }, { "app", "accent" }, { "app", "accent_color" },
+        { "app", "backdrop" }, { "app", "backdrop_speed" }, { "app", "background_color" }, { "app", "animation_color" },
+        { "app", "glass" }, { "app", "button_plates" }, { "app", "window_effect" }, { "app", "window_opacity" },
+        { "app", "wallpaper_dim" },
         { "look", "font" }, { "look", "font_scale" }, { "look", "mode" }, { "look", "style" },
         { "cozy", "enabled" }, { "cozy", "pattern" }, { "cozy", "dark" },
     };
@@ -85,18 +85,18 @@ namespace {
     struct Preset { const char* name; const char* values; };
     const Preset kPresets[] = {
         { "Как после установки",
-          "anya.look=0\nanya.accent=0\nanya.backdrop=0\nanya.backdrop_speed=100\nanya.background_color=-1\nanya.animation_color=-1\nanya.glass=1\n"
-          "anya.button_plates=0\nanya.window_effect=2\nanya.window_opacity=70\nlook.font=0\nlook.font_scale=100\nlook.mode=0\nlook.style=0\ncozy.enabled=0\ncozy.dark=0" },
+          "app.look=0\napp.accent=0\napp.backdrop=0\napp.backdrop_speed=100\napp.background_color=-1\napp.animation_color=-1\napp.glass=1\n"
+          "app.button_plates=0\napp.window_effect=2\napp.window_opacity=70\nlook.font=0\nlook.font_scale=100\nlook.mode=0\nlook.style=0\ncozy.enabled=0\ncozy.dark=0" },
         { "Мягкие пилюли",
-          "anya.background_color=-1\nanya.glass=1\nlook.font=0\nlook.mode=0\nlook.style=1\nlook.atmosphere=1\ncozy.enabled=0" },
+          "app.background_color=-1\napp.glass=1\nlook.font=0\nlook.mode=0\nlook.style=1\nlook.atmosphere=1\ncozy.enabled=0" },
         { "Ночной контур",
-          "anya.background_color=-1\nanya.glass=1\nlook.font=0\nlook.mode=0\nlook.style=3\nlook.atmosphere=3\ncozy.enabled=0" },
+          "app.background_color=-1\napp.glass=1\nlook.font=0\nlook.mode=0\nlook.style=3\nlook.atmosphere=3\ncozy.enabled=0" },
         { "Светлое утро",
-          "anya.look=3\nanya.accent=2\nanya.background_color=-1\nanya.glass=0\nlook.font=11\nlook.mode=1\nlook.style=1\ncozy.enabled=0" },
+          "app.look=3\napp.accent=2\napp.background_color=-1\napp.glass=0\nlook.font=11\nlook.mode=1\nlook.style=1\ncozy.enabled=0" },
         { "Строгий графит",
-          "anya.background_color=-1\nanya.glass=0\nlook.font=0\nlook.mode=0\nlook.style=2\nlook.atmosphere=0\ncozy.enabled=0" },
+          "app.background_color=-1\napp.glass=0\nlook.font=0\nlook.mode=0\nlook.style=2\nlook.atmosphere=0\ncozy.enabled=0" },
         { "Розовый уют",
-          "anya.background_color=-1\nanya.glass=1\nlook.font=0\nlook.mode=1\nlook.style=1\nlook.atmosphere=2\nlook.cozy_accent=1\ncozy.enabled=0" },
+          "app.background_color=-1\napp.glass=1\nlook.font=0\nlook.mode=1\nlook.style=1\nlook.atmosphere=2\nlook.cozy_accent=1\ncozy.enabled=0" },
     };
 
     template <typename Dialog>
@@ -118,7 +118,7 @@ namespace {
                     if (save) dialog->SetFileName(L"мой вид ZAVIRIA");
                     IShellItem* item = nullptr;
                     PWSTR path = nullptr;
-                    if (SUCCEEDED(dialog->Show(FindWindowW(L"AnyaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
+                    if (SUCCEEDED(dialog->Show(FindWindowW(L"ZaviriaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
                         SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
                         chosen = path;
                         CoTaskMemFree(path);

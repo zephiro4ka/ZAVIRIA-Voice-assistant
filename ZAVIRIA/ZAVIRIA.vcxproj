@@ -122,9 +122,9 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)third_party\onnxruntime\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(ProjectDir)third_party\onnxruntime\lib;$(ProjectDir)third_party\ggml-vk\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>/DEPENDENTLOADFLAG:0xA00 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalDependencies>onnxruntime.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>onnxruntime.lib;ggml.lib;ggml-cpu.lib;ggml-vulkan.lib;ggml-base.lib;vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /y /d /q "$(ProjectDir)third_party\onnxruntime\lib\*.dll" "$(OutDir)"
@@ -159,9 +159,9 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)third_party\onnxruntime\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(ProjectDir)third_party\onnxruntime\lib;$(ProjectDir)third_party\ggml-vk\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>/DEPENDENTLOADFLAG:0xA00 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalDependencies>onnxruntime.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>onnxruntime.lib;ggml.lib;ggml-cpu.lib;ggml-vulkan.lib;ggml-base.lib;vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /y /d /q "$(ProjectDir)third_party\onnxruntime\lib\*.dll" "$(OutDir)"
@@ -220,6 +220,8 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\Brain.h" />
     <ClInclude Include="app\Knowledge.h" />
     <ClInclude Include="app\Ears.h" />
+    <ClInclude Include="app\Lyrics.h" />
+    <ClInclude Include="app\SpeechHealth.h" />
     <ClInclude Include="app\Graphics.h" />
     <ClInclude Include="app\Chatter.h" />
     <ClInclude Include="app\Input.h" />
@@ -237,6 +239,7 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\MediaNow.h" />
     <ClInclude Include="app\HomeWidgets.h" />
     <ClInclude Include="app\Telegram.h" />
+    <ClInclude Include="app\TelegramLogin.h" />
     <ClInclude Include="app\RemoteDesktop.h" />
     <ClInclude Include="app\Pult.h" />
     <ClInclude Include="app\Rates.h" />
@@ -245,7 +248,13 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\Overlay.h" />
     <ClInclude Include="app\Notch.h" />
     <ClInclude Include="app\PieMenu.h" />
+    <ClInclude Include="app\PieEditor.h" />
+    <ClInclude Include="app\Downloads.h" />
+    <ClInclude Include="app\FileGuard.h" />
+    <ClInclude Include="app\Notifications.h" />
+    <ClInclude Include="app\Fps.h" />
     <ClInclude Include="app\ScreenTranslate.h" />
+    <ClInclude Include="app\ScreenSearch.h" />
     <ClInclude Include="app\ModelStore.h" />
     <ClInclude Include="app\FileSearch.h" />
     <ClInclude Include="app\CozyArt.h" />
@@ -265,6 +274,8 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\Toast.h" />
     <ClInclude Include="app\EcoMode.h" />
     <ClInclude Include="app\ProcessMonitor.h" />
+    <ClInclude Include="app\ProcessGovernor.h" />
+    <ClInclude Include="app\GuardProtocol.h" />
     <ClInclude Include="app\ProcessesPage.h" />
     <ClInclude Include="app\Weather.h" />
     <ClInclude Include="app\WeatherWidget.h" />
@@ -275,6 +286,11 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\Sidecar.h" />
     <ClInclude Include="app\Http.h" />
     <ClInclude Include="app\SileroVoice.h" />
+    <ClInclude Include="app\EspeechVoice.h" />
+    <ClInclude Include="app\ChatterboxVoice.h" />
+    <ClInclude Include="app\TrackWave.h" />
+    <ClInclude Include="app\OfflineSkills.h" />
+    <ClInclude Include="app\OfflineTranslate.h" />
     <ClInclude Include="app\Json.h" />
     <ClInclude Include="app\Launcher.h" />
     <ClInclude Include="app\LocalAi.h" />
@@ -282,6 +298,8 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\Security.h" />
     <ClInclude Include="app\Spake2.h" />
     <ClInclude Include="app\ExtraSkills.h" />
+    <ClInclude Include="app\ChatHistory.h" />
+    <ClInclude Include="app\Glyphs.h" />
     <ClInclude Include="app\Lang.h" />
     <ClInclude Include="app\QrCode.h" />
     <ClInclude Include="app\Settings.h" />
@@ -290,33 +308,12 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClInclude Include="app\TextUtils.h" />
     <ClInclude Include="app\Theme.h" />
     <ClInclude Include="app\Ui.h" />
+    <ClInclude Include="app\ShaderBackdrop.h" />
     <ClInclude Include="app\Visuals.h" />
     <ClInclude Include="app\Voice.h" />
     <ClInclude Include="app\Widgets.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="binary-ops.cpp" />
-    <ClCompile Include="ggml-alloc.c" />
-    <ClCompile Include="ggml-backend-meta.cpp" />
-    <ClCompile Include="ggml-backend-reg.cpp" />
-    <ClCompile Include="ggml-backend.cpp" />
-    <ClCompile Include="ggml-cpu.c">
-      <ObjectFileName>$(IntDir)ggml-cpu-c.obj</ObjectFileName>
-    </ClCompile>
-    <ClCompile Include="ggml-cpu.cpp">
-      <ObjectFileName>$(IntDir)ggml-cpu-cpp.obj</ObjectFileName>
-    </ClCompile>
-    <ClCompile Include="ggml-opt.cpp" />
-    <ClCompile Include="ggml-quants.c" />
-    <ClCompile Include="ggml-threading.cpp" />
-    <ClCompile Include="ggml.c">
-      <ObjectFileName>$(IntDir)ggml-c.obj</ObjectFileName>
-    </ClCompile>
-    <ClCompile Include="ggml.cpp">
-      <ObjectFileName>$(IntDir)ggml-cpp.obj</ObjectFileName>
-    </ClCompile>
-    <ClCompile Include="gguf.cpp" />
-    <ClCompile Include="hbm.cpp" />
     <ClCompile Include="ImGui\imgui.cpp" />
     <ClCompile Include="ImGui\imgui_demo.cpp" />
     <ClCompile Include="ImGui\imgui_draw.cpp" />
@@ -324,16 +321,11 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="ImGui\imgui_impl_win32.cpp" />
     <ClCompile Include="ImGui\imgui_tables.cpp" />
     <ClCompile Include="ImGui\imgui_widgets.cpp" />
-    <ClCompile Include="ops.cpp" />
-    <ClCompile Include="quants.c" />
-    <ClCompile Include="repack.cpp" />
-    <ClCompile Include="traits.cpp" />
-    <ClCompile Include="unary-ops.cpp" />
-    <ClCompile Include="vec.cpp" />
     <ClCompile Include="whisper.cpp" />
     <ClCompile Include="ZAVIRIA.cpp" />
     <ClCompile Include="app\Brain.cpp" />
     <ClCompile Include="app\Ears.cpp" />
+    <ClCompile Include="app\SpeechHealth.cpp" />
     <ClCompile Include="app\Graphics.cpp" />
     <ClCompile Include="app\Chatter.cpp" />
     <ClCompile Include="app\Input.cpp" />
@@ -354,6 +346,7 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="app\MediaNow.cpp" />
     <ClCompile Include="app\HomeWidgets.cpp" />
     <ClCompile Include="app\Telegram.cpp" />
+    <ClCompile Include="app\TelegramLogin.cpp" />
     <ClCompile Include="app\RemoteDesktop.cpp" />
     <ClCompile Include="app\Pult.cpp" />
     <ClCompile Include="app\Rates.cpp" />
@@ -361,9 +354,16 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="app\Tour.cpp" />
     <ClCompile Include="app\Overlay.cpp" />
     <ClCompile Include="app\Notch.cpp" />
+    <ClCompile Include="app\Downloads.cpp" />
+    <ClCompile Include="app\FileGuard.cpp" />
+    <ClCompile Include="app\Notifications.cpp" />
+    <ClCompile Include="app\Fps.cpp" />
     <ClCompile Include="app\AudioBands.cpp" />
+    <ClCompile Include="app\Lyrics.cpp" />
     <ClCompile Include="app\PieMenu.cpp" />
+    <ClCompile Include="app\PieEditor.cpp" />
     <ClCompile Include="app\ScreenTranslate.cpp" />
+    <ClCompile Include="app\ScreenSearch.cpp" />
     <ClCompile Include="app\IslandSettings.cpp" />
     <ClCompile Include="app\ModelStore.cpp" />
     <ClCompile Include="app\FileSearch.cpp" />
@@ -384,6 +384,7 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="app\EcoMode.cpp" />
     <ClCompile Include="app\EcoModePage.cpp" />
     <ClCompile Include="app\ProcessMonitor.cpp" />
+    <ClCompile Include="app\ProcessGovernor.cpp" />
     <ClCompile Include="app\ProcessesPage.cpp" />
     <ClCompile Include="app\Weather.cpp" />
     <ClCompile Include="app\WeatherWidget.cpp" />
@@ -394,12 +395,19 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="app\Http.cpp" />
     <ClCompile Include="app\Knowledge.cpp" />
     <ClCompile Include="app\SileroVoice.cpp" />
+    <ClCompile Include="app\EspeechVoice.cpp" />
+    <ClCompile Include="app\ChatterboxVoice.cpp" />
+    <ClCompile Include="app\TrackWave.cpp" />
+    <ClCompile Include="app\OfflineSkills.cpp" />
+    <ClCompile Include="app\OfflineTranslate.cpp" />
     <ClCompile Include="app\Json.cpp" />
     <ClCompile Include="app\Launcher.cpp" />
     <ClCompile Include="app\LocalAi.cpp" />
     <ClCompile Include="app\Security.cpp" />
     <ClCompile Include="app\Spake2.cpp" />
     <ClCompile Include="app\ExtraSkills.cpp" />
+    <ClCompile Include="app\ChatHistory.cpp" />
+    <ClCompile Include="app\Glyphs.cpp" />
     <ClCompile Include="app\Lang.cpp" />
     <ClCompile Include="app\QrCode.cpp" />
     <ClCompile Include="app\Settings.cpp" />
@@ -408,11 +416,19 @@ xcopy /y /d /q /i "$(ProjectDir)fonts\*" "$(OutDir)fonts\"</Command>
     <ClCompile Include="app\TextUtils.cpp" />
     <ClCompile Include="app\Theme.cpp" />
     <ClCompile Include="app\Ui.cpp" />
+    <ClCompile Include="app\ShaderBackdrop.cpp" />
     <ClCompile Include="app\Visuals.cpp" />
     <ClCompile Include="app\Voice.cpp" />
     <ClCompile Include="app\Widgets.cpp" />
-    <ClCompile Include="compat.cpp" />
     <ClCompile Include="aneforge\whisper-aneforge.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- страж глубокого управления процессами: собирается вместе с программой в ту же папку -->
+    <ProjectReference Include="guard\ZaviriaGuard.vcxproj">
+      <Project>{7E4C1A92-3D5B-4F60-8A17-C2B9E06D4F51}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="ZAVIRIA.rc" />

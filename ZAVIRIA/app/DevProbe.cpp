@@ -1,5 +1,6 @@
 #include "SetupWizard.h"
 #include "DevProbe.h"
+#include "ScreenTranslate.h"
 #include "Theme.h"
 #include "LookFile.h"
 #include "EcoMode.h"
@@ -75,6 +76,9 @@ namespace {
             else SettingsPage::Open(std::atoi(arg.c_str()));
             return;
         }
+        if (cmd == "quit") { PostQuitMessage(0); return; } // проверка выхода: как «Выйти» в трее
+        if (cmd == "winappear") { Ui::WindowAppear(); return; } // проверка проявления окна без сворачивания
+        if (cmd == "setpage") { int tab = 0, page = -1; in >> tab >> page; SettingsPage::OpenTab(tab, page); return; } // минимализм: вкладка и страница настроек
         if (cmd == "scenarios") { std::string arg; in >> arg; arg == "close" ? ScenariosPage::Close() : ScenariosPage::Open(); return; }
         if (cmd == "scenlook") { int n = 0; in >> n; ScenariosPage::SetLook(n); return; }
         if (cmd == "scendraw") { std::string arg; in >> arg; ScenariosPage::SetDrawMode(arg != "off"); return; }
@@ -92,7 +96,7 @@ namespace {
         if (cmd == "ini") {
             std::string key, value;
             in >> key >> value;
-            Config::SetValue("anya", key.c_str(), value);
+            Config::SetValue("app", key.c_str(), value);
             Config::Load();
             return;
         }
@@ -106,6 +110,18 @@ namespace {
             return;
         }
         if (cmd == "perf") { g_perf = true; return; }
+        if (cmd == "window") { // window W H — окно этого размера (логические px), window 0 0 — развернуть
+            int w = 0, h = 0; in >> w >> h;
+            if (const HWND wnd = FindWindowW(L"ZaviriaWindow", nullptr)) {
+                if (w <= 0 || h <= 0) ShowWindow(wnd, SW_MAXIMIZE);
+                else {
+                    ShowWindow(wnd, SW_RESTORE);
+                    const UINT dpi = GetDpiForWindow(wnd);
+                    SetWindowPos(wnd, nullptr, 0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            return;
+        }
         if (cmd == "eco") { // eco preview | on | off | toggle — режим экономии
             std::string arg; in >> arg;
             if (arg == "preview") EcoMode::OpenPreview();
@@ -132,9 +148,14 @@ namespace {
             return;
         }
         if (cmd == "mascot") { int n = 0; in >> n; CozyArt::SetMascot(n); return; }
+        if (cmd == "chats") { Ui::DebugChats(); return; }
+        if (cmd == "splash") { float t = -1; in >> t; Ui::DebugSplash(t); return; }
         if (cmd == "tour") { int n = 0; in >> n; Tour::GoTo(n); return; }
         if (cmd == "modeldl") { int n = 0; in >> n; ModelStore::Download(n, false); return; }
         if (cmd == "remote_stop") { RemoteDesktop::Stop(); return; }
+        if (cmd == "scrtranslate") { ScreenTranslate::Run(); return; }     // начать выделение для перевода
+        if (cmd == "scrsearch") { ScreenTranslate::RunSearch(); return; }  // начать выделение для поиска
+        if (cmd == "xback") { io.AddMouseButtonEvent(3, true); io.AddMouseButtonEvent(3, false); return; } // боковая кнопка «назад»
         if (cmd == "ask") { std::string rest; std::getline(in, rest); Brain::Submit(Text::Trim(rest)); return; } // как будто сказали Ане
     }
 }

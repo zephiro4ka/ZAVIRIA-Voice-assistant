@@ -48,8 +48,13 @@ namespace {
     }
 }
 
-void Logo::Draw(ImDrawList* dl, ImVec2 min, float size) {
+void Logo::Draw(ImDrawList* dl, ImVec2 min, float size, ImU32 tint) {
     static void* s_texture = LoadTexture(IDB_LOGO);
+    if (s_texture) dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(s_texture))), min, ImVec2(min.x + size, min.y + size), ImVec2(0, 0), ImVec2(1, 1), tint);
+}
+
+void Logo::DrawPlain(ImDrawList* dl, ImVec2 min, float size) {
+    static void* s_texture = LoadTexture(IDB_LOGO_PLAIN);
     if (s_texture) dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(s_texture))), min, ImVec2(min.x + size, min.y + size));
 }
 
@@ -57,6 +62,11 @@ void Logo::DrawTinted(ImDrawList* dl, ImVec2 c, float size, ImU32 color) {
     static void* s_mask = LoadTexture(IDB_LOGO_MASK);
     const float half = size * 0.5f;
     if (s_mask) dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(s_mask))), ImVec2(c.x - half, c.y - half), ImVec2(c.x + half, c.y + half), ImVec2(0, 0), ImVec2(1, 1), color);
+}
+
+void Logo::DrawTintedQuad(ImDrawList* dl, ImVec2 p1, ImVec2 p2, ImVec2 p3, ImVec2 p4, ImU32 color) {
+    static void* s_mask = LoadTexture(IDB_LOGO_MASK);
+    if (s_mask) dl->AddImageQuad(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(s_mask))), p1, p2, p3, p4, ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1), color);
 }
 
 bool Logo::LoadCustom(const std::string& path) {

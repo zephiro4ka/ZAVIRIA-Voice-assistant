@@ -141,7 +141,7 @@ bool NeuralVoice::Load() {
         const std::string onnxDir = Text::ToUtf8(dir + L"\\onnx");
         g_styleDir = Text::ToUtf8(dir + L"\\voice_styles");
 
-        g_env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "anya-voice");
+        g_env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "zaviria-voice");
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(std::min(kThreads, static_cast<int>(std::thread::hardware_concurrency())));
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);

@@ -1,0 +1,5 @@
+# npx wrangler deploy — из этой папки. Секрет: npx wrangler secret put BOT_TOKEN
+name = "zaviria-auth"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+routes = [{ pattern = "auth.zaviria.org", custom_domain = true }]

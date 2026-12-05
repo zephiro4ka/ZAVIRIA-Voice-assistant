@@ -1,8 +1,12 @@
+﻿#include "Glyphs.h"
+#include "Logo.h"
+#include "ResLines.h"
 #include "SettingsPage.h"
 
 #include <map>
 #include "Lang.h"
 #include "PieMenu.h"
+#include "PieEditor.h"
 #include "ScreenTranslate.h"
 #include "Graphics.h"
 #include "Launcher.h"
@@ -12,12 +16,14 @@
 #include "RemoteDesktop.h"
 #include "Autostart.h"
 #include "EcoMode.h"
+#include "ProcessGovernor.h"
 #include "HomeLayout.h"
 #include "Uninstall.h"
 #include "QrCode.h"
 #include "Brain.h"
 #include "DiscordRpc.h"
 #include "Telegram.h"
+#include "TelegramLogin.h"
 #include "Wallpaper.h"
 #include "LookFile.h"
 #include "LocalAi.h"
@@ -39,6 +45,9 @@
 #include "IslandSettings.h"
 #include "Settings.h"
 #include "TextUtils.h"
+#include "Fps.h"
+#include "ResGroups.h"
+#include "SystemMonitor.h"
 #include "Theme.h"
 #include "Voice.h"
 #include "Weather.h"
@@ -71,14 +80,14 @@ namespace {
 
     struct SectionInfo { Icon icon; const char* name; const char* about; };
     const SectionInfo kInfo[kSections] = {
-        { Icon::User, "Общее", "Обучение, имена, обновления и запуск" },
+        { Icon::Sliders, "Общее", "Обучение, имена, обновления и запуск" },
         { Icon::Phone, "Синхронизация", "Связь с телефоном — скоро" },
-        { Icon::Lock, "Безопасность и связь", "Телефон, Telegram и Discord" },
+        { Icon::Shield, "Безопасность и связь", "Телефон, Telegram и Discord" },
         { Icon::Spark, "ИИ и голос", "Нейросеть, её характер, распознавание и озвучка" },
-        { Icon::Layers, "Оверлей", "Музыка и нагрузка поверх всех окон" },
+        { Icon::Window, "Оверлей и островок", "Что видно поверх других окон" },
         { Icon::Grid, "Виджеты", "Что показывать на главном экране" },
-        { Icon::Sun, "Внешний вид", "Фон, тема и эффекты окна" },
-        { Icon::Book, "О приложении", "Версия ZAVIRIA, сброс и удаление" },
+        { Icon::Palette, "Внешний вид", "Фон, тема и эффекты окна" },
+        { Icon::Info, "О приложении", "Версия ZAVIRIA, сброс и удаление" },
     };
 
     // плашка «В разработке»: раздел виден, но пока ничего не делает
@@ -100,7 +109,9 @@ namespace {
     bool g_open = false;
     bool g_justOpened = false;
     float g_anim = 0.0f;
+    Theme::PageSlide g_slide;   // въезд/уезд страницы
     int g_section = General;
+    int g_page = -1; // -1 — главная настроек (быстрые плитки и список разделов), иначе открыт один раздел
     int g_lastShown = -1;
     float g_sectionTop[16] = {};  // где на общей странице начинается каждый раздел
     int g_scrollToSection = -1;
@@ -112,7 +123,7 @@ namespace {
 
     char g_name[64] = "", g_spoken[64] = "", g_city[96] = "", g_toCollege[16] = "", g_backHome[16] = "";
     char g_prompt[1024] = "";
-    char g_token[128] = "", g_owner[256] = "", g_discordApp[32] = "";
+    char g_token[128] = "", g_owner[256] = "", g_discordApp[32] = ""; 
 
     std::mutex g_cityMutex;
     std::string g_cityStatus; // «ищу…», «нашла: …», «не нашла»
@@ -172,7 +183,7 @@ namespace {
     // ---------------------------------------------------------------- элементы настроек
     char g_assistant[64] = "";
     void DrawAssistant(float w) {
-        TextSetting("##assistant", g_assistant, sizeof(g_assistant), w, &Settings::assistant, "Аня");
+        TextSetting("##assistant", g_assistant, sizeof(g_assistant), w, &Settings::assistant, "Ави");
     }
     void DrawName(float w) { TextSetting("##name", g_name, sizeof(g_name), w, &Settings::name, "друг"); }
 
@@ -185,15 +196,14 @@ namespace {
         const std::wstring current = Config::Get().voice;
         const Voice::Info* chosen = Voice::Choose(voices, current);
         const std::string preview = current.empty()
-            ? "авто — " + (chosen ? Text::ToUtf8(chosen->name) : std::string("нет голосов"))
+            ? (chosen ? Text::ToUtf8(chosen->name) : std::string("нет голосов"))
             : Text::ToUtf8(current);
-        const float listenWidth = ImGui::CalcTextSize("послушать").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x; // список и кнопка вместе не шире блока
+        const float listenWidth = ImGui::CalcTextSize("проверить голос").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x; // список и кнопка вместе не шире блока
         if (Widgets::BeginCombo("##voice", preview.c_str(), std::min(ControlWidth(w), w - listenWidth))) {
             auto select = [](const std::wstring& name) {
                 Config::Update([&](Settings& s) { s.voice = name; });
                 Voice::ReloadVoice();
             };
-            if (Widgets::ComboItem("авто (Silero — Ксения)", current.empty())) select(L"");
             for (const auto& v : voices) {
                 const std::string label = Text::ToUtf8(v.name) + (v.female ? "  ♀" : "");
                 if (Widgets::ComboItem(label.c_str(), v.name == current)) select(v.name);
@@ -201,7 +211,7 @@ namespace {
             Widgets::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button("послушать")) {
+        if (ImGui::Button("проверить голос")) {
             Brain::Interrupt();
             Voice::Speak("Привет, " + Config::Get().name + "! Вот так я звучу. Нравится?");
         }
@@ -398,10 +408,23 @@ namespace {
     }
     int FromVec(const ImVec4& v) { return Theme::ToRgb({ v.x * 255.0f, v.y * 255.0f, v.z * 255.0f }); }
 
+    int Segments(ImDrawList* dl, ImVec2 rightTop, float h, const char* const* names, int count, int current, const char* id, bool alignRight);
+    float SegmentsWidth(const char* const* names, int count);
+    // Выбор одного из нескольких внутри строки настройки — тем же сегментом, что «Фон» и «Где на экране»
+    // (раньше такие выборы были отдельными «таблетками» и переносились на вторую строку). Возвращает выбранный или −1.
+    int SegInline(const char* id, const char* const* names, int count, int current) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float h = Px(34);
+        const int picked = Segments(ImGui::GetWindowDrawList(), p, h, names, count, current, id, false);
+        ImGui::SetCursorScreenPos(p);
+        ImGui::Dummy(ImVec2(SegmentsWidth(names, count), h));
+        return picked;
+    }
+
     // Палитра во всплывающем окне; true — цвет поменяли
     bool ColorPopup(const char* id, int& rgb) {
         bool changed = false;
-        if (ImGui::BeginPopup(id)) {
+        if (Widgets::BeginPopupAnimated(id)) {
             // Держим точное значение между кадрами: из округлённого цвета колесо на тёмных оттенках теряет положение
             static std::unordered_map<std::string, ImVec4> s_exact;
             ImVec4& v = s_exact[id];
@@ -411,21 +434,18 @@ namespace {
                 rgb = FromVec(v);
                 changed = true;
             }
-            ImGui::EndPopup();
+            Widgets::EndPopupAnimated();
         }
         return changed;
     }
 
     void DrawLookPresets(float w) {
         const float right = ImGui::GetCursorScreenPos().x + w; // переносим по ширине колонки, а не окна — иначе вылезает за островок
-        for (int i = 0; i < LookFile::PresetCount(); ++i) {
-            if (i) {
-                ImGui::SameLine(0, Px(8));
-                const float need = ImGui::CalcTextSize(Lang::Tr(LookFile::PresetName(i))).x + Px(34);
-                if (ImGui::GetCursorScreenPos().x + need > right) ImGui::NewLine();
-            }
-            if (Widgets::Radio(LookFile::PresetName(i), false)) LookFile::ApplyPreset(i);
-        }
+        // только три варианта: тёмная, светлая и как в Windows — все в нейтральных цветах Windows 11
+        static const char* kNames[] = { "Тёмная тема", "Светлая тема", "Системная тема" };
+        const bool windowsLook = Theme::Atmosphere() == Theme::kAtmosphereAurora;
+        (void)right;
+        if (const int i = SegInline("##presets", kNames, 3, windowsLook ? Theme::Mode() : -1); i >= 0) { Theme::SetAtmosphere(Theme::kAtmosphereAurora); Theme::SetMode(i); Theme::ReloadOptions(); }
     }
     void DrawLookFile(float w) {
         if (Widgets::Action("сохранить в файл", Widgets::Icon::Download, Widgets::ActionStyle::Primary)) LookFile::SaveWithDialog();
@@ -437,52 +457,49 @@ namespace {
     }
     void DrawStyle(float) {
         static const char* kNames[] = { "обычные", "пилюли", "чёткие", "контур" };
-        const int style = Theme::Style();
-        for (int i = 0; i < 4; ++i) {
-            if (i) ImGui::SameLine(0, Px(8));
-            if (Widgets::Radio(kNames[i], style == i)) Theme::SetStyle(i);
-        }
+        if (const int i = SegInline("##btnStyle", kNames, 4, Theme::Style()); i >= 0) Theme::SetStyle(i);
     }
     void DrawMode(float) {
         static const char* kNames[] = { "тёмная", "светлая", "как в Windows" };
-        const int mode = Theme::Mode();
-        for (int i = 0; i < 3; ++i) {
-            if (i) ImGui::SameLine(0, Px(8));
-            if (Widgets::Radio(kNames[i], mode == i)) Theme::SetMode(i);
-        }
+        if (const int i = SegInline("##themeMode", kNames, 3, Theme::Mode()); i >= 0) Theme::SetMode(i);
     }
     // Атмосфера: плитки с настоящей палитрой (в текущем светлом или тёмном варианте); «Свои цвета» — прежние темы
     void DrawLookTiles(float w);
-    void DrawLook(float w) {
+    // Темы — две (его выбор): «Основная тема» и «Свои цвета»; у плитки — мини-копия главного экрана в цветах темы.
+    // Возвращает высоту ряда. Прежние атмосферы (Системная, Airy, Уют, Midnight) остались в коде, но не выбираются.
+    float ThemeChoice(ImVec2 start, float tileW) {
         const int current = Theme::Atmosphere();
         const bool light = Theme::Light();
-        const ImVec2 tile(Px(104), Px(64));
-        const float gap = Px(14), rowHeight = tile.y + Theme::semibold->LegacySize + Px(20);
-        const int perRow = std::max(1, static_cast<int>((w + gap) / (tile.x + gap)));
-        const ImVec2 start = ImGui::GetCursorScreenPos();
-        for (int i = 0; i < Theme::kAtmospheres; ++i) {
+        const ImVec2 tile(tileW, std::round(tileW * 0.62f));
+        const float gap = Px(14);
+        static const int kOrder[] = { 0, Theme::kAtmosphereAurora, 2 }; // системная (по умолчанию), минимализм, домашний уют
+        for (int place = 0; place < 3; ++place) {
+            const int i = kOrder[place];
             const Theme::Atmo p = Theme::AtmospherePalette(i, light);
-            const ImVec2 pos(start.x + (i % perRow) * (tile.x + gap), start.y + Px(4) + (i / perRow) * rowHeight);
+            const bool own = i == Theme::kAtmosphereCustom;
+            ImU32 top, bottom, panel, accent;
+            if (own) { // свои цвета — из настроек вида (пока выбрана основная тема, Background() её, поэтому берём пресет «Своих цветов»)
+                const Settings s = Config::Get();
+                const auto look = Theme::LookPreset(static_cast<int>(s.look), s.lookColor);
+                top = look.top.WithAlpha(1.0f); bottom = look.bottom.WithAlpha(1.0f); panel = look.surface.WithAlpha(1.0f);
+                accent = Theme::Accent().WithAlpha(1.0f);
+            } else {
+                top = p.top.WithAlpha(1.0f); bottom = p.bottom.WithAlpha(1.0f); panel = p.surface.WithAlpha(1.0f); accent = p.accent.WithAlpha(1.0f);
+            }
+            const ImU32 ink = own ? IM_COL32(244, 239, 250, 255) : p.ink.WithAlpha(1.0f);
             ImGui::PushID(i);
-            const ImU32 panel = i == Theme::kAtmosphereCustom ? Theme::SurfaceSolid() : p.surface.WithAlpha(1.0f);
-            const ImU32 top = i == Theme::kAtmosphereCustom ? Theme::Background(0).WithAlpha(1.0f) : p.top.WithAlpha(1.0f);
-            const ImU32 bottom = i == Theme::kAtmosphereCustom ? Theme::Background(1).WithAlpha(1.0f) : p.accent.Mix(p.bottom, 0.55f).WithAlpha(1.0f);
-            if (Widgets::ThemeTile("##atmo", pos, tile, top, bottom, panel, Theme::AtmosphereName(i), current == i)) Theme::SetAtmosphere(i);
+            if (Widgets::ThemePreview("##atmo", ImVec2(start.x + place * (tile.x + gap), start.y + Px(4)), tile, top, bottom, panel, accent, ink, Theme::AtmosphereName(i), current == i))
+                Theme::SetAtmosphere(i);
             ImGui::PopID();
         }
-        const int rows = (Theme::kAtmospheres + perRow - 1) / perRow;
-        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + rows * rowHeight));
-        ImGui::Dummy(ImVec2(w, 0));
-        if (current == Theme::kAtmosphereCustom) DrawLookTiles(w);
-        if (current == 2) { // «Домашний уют»: не только карамель
-            static const char* kCozy[] = { "карамель", "роза", "шалфей", "лаванда", "черника" };
-            ImGui::TextDisabled("%s", Lang::Tr("цвет уюта"));
-            const int on = Theme::CozyAccent();
-            for (int i = 0; i < 5; ++i) {
-                if (i) ImGui::SameLine(0, Px(8));
-                if (Widgets::Radio(kCozy[i], on == i)) Theme::SetCozyAccent(i);
-            }
-        }
+        return Px(4) + tile.y + Px(Theme::kControlText) + Px(16);
+    }
+    void DrawLook(float w) {
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float h = ThemeChoice(start, std::min(Px(132), (w - Px(28)) / 3.0f));
+        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + h));
+        ImGui::Dummy(ImVec2(std::min(w, Px(278)), 0));
+        if (Theme::Atmosphere() == Theme::kAtmosphereCustom) DrawLookTiles(w);
     }
     void DrawLookTiles(float w) {
         static const char* kNames[] = { "Ночь", "Графит", "Уголь", "Полночь", "Своя" };
@@ -569,10 +586,17 @@ namespace {
     }
 
     void DrawBackdrop(float w) {
-        static const char* kNames[] = { "Сияние", "Нити", "Волны", "Звёздный полёт", "Спокойный (без движения)" };
-        int current = static_cast<int>(Config::Get().backdrop);
-                if (Widgets::Combo("##backdrop", &current, kNames, IM_ARRAYSIZE(kNames), ControlWidth(w)))
-            Config::Update([&](Settings& x) { x.backdrop = static_cast<Backdrop>(current); });
+        static const char* kNames[] = { "Сакура", "Звезда", "Нити", "Вуаль", "Свечение", "Каракули", "Дыхание", "Шёлк", "Голос" };
+        static const int kValues[] = { 25, 26, 27, 28, 24, 23, 20, 21, 22 };
+        bool on = Config::Value("look", "backdrop_on", "1") == "1"; // галочка: выключено — только цвет темы
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        if (Widgets::Toggle("##backdropOn", ImVec2(at.x, at.y + Px(8)), &on, Accent())) Config::SetValue("look", "backdrop_on", on ? "1" : "0");
+        if (!on) return;
+        ImGui::SetCursorScreenPos(ImVec2(at.x + Px(46), at.y)); // список — в той же строке, справа от переключателя
+        int current = 0;
+        for (int i = 0; i < IM_ARRAYSIZE(kValues); ++i) if (kValues[i] == static_cast<int>(Config::Get().backdrop)) current = i;
+        if (Widgets::Combo("##backdrop", &current, kNames, IM_ARRAYSIZE(kNames), std::max(Px(120), ControlWidth(w) - Px(54))))
+            Config::Update([&](Settings& x) { x.backdrop = static_cast<Backdrop>(kValues[current]); });
     }
 
     void DrawBackdropSpeed(float w) { // середина ползунка — обычная скорость
@@ -582,6 +606,17 @@ namespace {
             const int value = position <= 50 ? 20 + position * 80 / 50 : 100 + (position - 50) * 200 / 50;
             Config::Update([&](Settings& s) { s.backdropSpeed = value; }, false);
         }
+    }
+    void DrawIdleBackdrop(float w) { // через N секунд без мыши и клавиш всё, кроме фона, плавно исчезает
+        bool on = Config::Value("look", "idle_backdrop", "1") == "1";
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        if (Widgets::Toggle("##idleBackdrop", ImVec2(at.x, at.y + Px(5)), &on, Accent())) Config::SetValue("look", "idle_backdrop", on ? "1" : "0");
+        if (!on) return;
+        ImGui::SetCursorScreenPos(ImVec2(at.x + Px(46), at.y)); // ползунок секунд — в той же строке
+        static int s_sec = -1;
+        if (s_sec < 0) s_sec = std::clamp(std::atoi(Config::Value("look", "idle_sec", "10").c_str()), 3, 120);
+        if (Widgets::Slider("##idleSec", &s_sec, 3, 120, Lang::Tr("через %d с"), std::max(Px(120), ControlWidth(w) - Px(54))))
+            Config::SetValue("look", "idle_sec", std::to_string(s_sec));
     }
     void DrawAnimateInactive(float) { ToggleSetting("##animateInactive", &Settings::animateInactive); }
 
@@ -622,6 +657,63 @@ namespace {
     void DrawStartHidden(float);
 
     // ---------------------------------------------------------------- автозапуск, эффект окна
+    void DrawMemCap(float w) {
+        bool on = Config::Value("memory", "cap", "0") == "1";
+        if (Widgets::Toggle("##memCap", ImGui::GetCursorScreenPos(), &on, Accent())) Config::SetValue("memory", "cap", on ? "1" : "0");
+        ImGui::SameLine(0, Px(14));
+        static int s_cap = -1;
+        if (s_cap < 0) s_cap = std::clamp(std::atoi(Config::Value("memory", "cap_percent", "50").c_str()), 20, 95);
+        if (Widgets::Slider("##memCapPct", &s_cap, 20, 95, Lang::Tr("не больше %d%%"), std::max(Px(160), w - Px(70)))) Config::SetValue("memory", "cap_percent", std::to_string(s_cap));
+    }
+    // ---------------------------------------------------------------- управление процессами: простое / глубокое
+    void DrawProcessMode(float w) {
+        const ProcessGovernor::Status st = ProcessGovernor::Get();
+        static const char* kModes[] = { "простое", "глубокое" };
+        if (const int i = SegInline("##procMode", kModes, 2, st.deep ? 1 : 0); i >= 0 && (i == 1) != st.deep && !st.busy) ProcessGovernor::SetDeep(i == 1);
+        if (st.busy) { ImGui::SameLine(); ImGui::TextDisabled("%s", Lang::Tr("жду разрешения Windows…")); }
+        if (!st.error.empty()) StatusLine(Lang::Tr(st.error.c_str()), false);
+        if (!st.deep) return;
+        static double s_waiting = 0; // с какого момента ждём ответа стража
+        if (st.connected || st.busy) s_waiting = 0;
+        else if (s_waiting == 0) s_waiting = ImGui::GetTime();
+        if (!st.connected) {
+            const bool stuck = !st.busy && s_waiting > 0 && ImGui::GetTime() - s_waiting > 8.0;
+            StatusLine(Lang::Tr(stuck ? "Помощник не отвечает." : "подключаюсь…"), false);
+            if (stuck) { ImGui::SameLine(); if (ImGui::Button("запустить заново")) ProcessGovernor::Repair(); }
+        } else if (st.limited.empty()) {
+            StatusLine(Lang::Tr(st.admin ? "Работает: ZAVIRIA впереди, сейчас никого не притормаживаю."
+                                         : "Работает, но без прав администратора: трогаю только твои обычные программы."), true);
+        } else {
+            std::string names;
+            for (size_t i = 0; i < st.limited.size() && i < 4; ++i) names += (i ? ", " : "") + st.limited[i];
+            if (st.limited.size() > 4) names += "…";
+            char line[512];
+            snprintf(line, sizeof(line), Lang::Tr("Компьютер загружен — притормаживаю: %s"), names.c_str());
+            StatusLine(line, true);
+            if (ImGui::Button("отпустить всех")) ProcessGovernor::ReleaseAll();
+        }
+        static int s_cpu = -1, s_ram = -1;
+        if (s_cpu < 0) s_cpu = std::clamp(std::atoi(Config::Value("processes", "cpu", "85").c_str()), 50, 99);
+        if (s_ram < 0) s_ram = std::clamp(std::atoi(Config::Value("processes", "ram", "85").c_str()), 50, 99);
+        if (Widgets::Slider("##procCpu", &s_cpu, 50, 99, Lang::Tr("процессор от %d%%"), ControlWidth(w))) Config::SetValue("processes", "cpu", std::to_string(s_cpu));
+        if (Widgets::Slider("##procRam", &s_ram, 50, 99, Lang::Tr("память от %d%%"), ControlWidth(w))) Config::SetValue("processes", "ram", std::to_string(s_ram));
+    }
+    void DrawTranslateEngine(float) {
+        const bool ai = Config::Value("translate", "engine", "fast") == "ai";
+        static const char* kEngines[] = { "быстро", "нейросетью" };
+        if (const int i = SegInline("##trEngine", kEngines, 2, ai ? 1 : 0); i >= 0) Config::SetValue("translate", "engine", i ? "ai" : "fast");
+    }
+    void DrawUserGender(float) {
+        const std::string g = Config::Value("user", "gender", "f");
+        static const char* kNames[] = { "в женском роде", "в мужском роде", "без рода" };
+        static const char* kKeys[] = { "f", "m", "n" };
+        const int cur = g == "m" ? 1 : g == "n" ? 2 : 0;
+        if (const int i = SegInline("##gender", kNames, 3, cur); i >= 0) Config::SetValue("user", "gender", kKeys[i]); // подсказка нейросети собирается заново к каждому вопросу
+    }
+    void DrawSwear(float) {
+        bool on = Config::Value("ai", "swear", "0") == "1";
+        if (Widgets::Toggle("##swear", ImGui::GetCursorScreenPos(), &on, Accent())) Config::SetValue("ai", "swear", on ? "1" : "0"); // подсказка нейросети собирается заново к каждому вопросу
+    }
     void DrawAutostart(float) {
         bool on = Autostart::Enabled();
         if (Widgets::Toggle("##autostart", ImGui::GetCursorScreenPos(), &on, Accent())) Autostart::Set(on);
@@ -653,7 +745,7 @@ namespace {
             if (x > start.x && x + chipW > start.x + w) { x = start.x; y += chipH + Px(6); }
             ImVec2 chip;
             if (Widgets::Chip((std::string("##") + key + std::to_string(i)).c_str(), ImVec2(x, y), label.c_str(), &chip)) remove = static_cast<int>(i);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Lang::Tr("убрать из списка"));
+            if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", Lang::Tr("убрать из списка"));
             chipH = chip.y;
             x += chip.x + Px(6);
         }
@@ -681,7 +773,7 @@ namespace {
     }
     void DrawWindowOpacity(float w) { SliderSetting("##windowOpacity", &Settings::windowOpacity, 0, 100, w, "%d%%"); }
 
-    // ---------------------------------------------------------------- телеграм и Discord (раздел anya.ini, не Settings)
+    // ---------------------------------------------------------------- телеграм и Discord (раздел zaviria.ini, не Settings)
     void IniToggle(const char* id, const char* section, const char* key, const char* fallback, void (*reload)()) {
         bool on = Config::Value(section, key, fallback) == "1";
         if (Widgets::Toggle(id, ImGui::GetCursorScreenPos(), &on, Accent())) {
@@ -708,7 +800,7 @@ namespace {
         ImGui::PopStyleColor();
     }
 
-    void DrawAutoLang(float) { IniToggle("##autoLang", "ears", "autolang", "1", [] {}); } // Ears читает при каждой фразе
+    void DrawAutoLang(float) { IniToggle("##autoLang", "ears", "autolang", "0", [] {}); } // Ears читает при каждой фразе
     void DrawTelegram(float) { IniToggle("##telegram", "telegram", "enabled", "1", Telegram::Reload); }
     void DrawTelegramToken(float w) {
         IniText("##token", g_token, sizeof(g_token), "telegram", "token", "123456:ABC… от @BotFather", w, Telegram::Reload, ImGuiInputTextFlags_Password);
@@ -940,7 +1032,7 @@ namespace {
 
     // inlineControl — переключатель справа от названия, а не под ним
     // ---- тонкая настройка нейросети
-    std::unordered_map<std::string, int> g_aiValues; // не читать anya.ini каждый кадр
+    std::unordered_map<std::string, int> g_aiValues; // не читать zaviria.ini каждый кадр
     int g_aiSeen = -1;
     char g_aiExtra[480] = "", g_aiArgs[480] = "", g_aiAbout[480] = "";
 
@@ -1033,7 +1125,7 @@ namespace {
     void DrawClearLog(float) {
         static float s_done = 0;
         if (ImGui::Button("очистить журнал")) {
-            std::ofstream(std::filesystem::path(Text::ExecutableDirectory()) / "anya.log", std::ios::trunc);
+            std::ofstream(std::filesystem::path(Text::LogFile(L"zaviria.log")), std::ios::trunc);
             s_done = static_cast<float>(ImGui::GetTime());
         }
         if (s_done > 0 && ImGui::GetTime() - s_done < 3) { ImGui::SameLine(); ImGui::TextDisabled("очищено"); }
@@ -1066,10 +1158,10 @@ namespace {
     void DrawLanguage(float w) {
         static const char* kNames[] = { "Как в системе", "Русский", "English" };
         static const char* kCodes[] = { "system", "ru", "en" };
-        const std::string now = Config::Value("anya", "lang", "system");
+        const std::string now = Config::Value("app", "lang", "system");
         int current = now == "ru" ? 1 : now == "en" ? 2 : 0;
         if (Widgets::Combo("##language", &current, kNames, 3, ControlWidth(w))) {
-            Config::SetValue("anya", "lang", kCodes[current]);
+            Config::SetValue("app", "lang", kCodes[current]);
             Lang::Reload();
             Ears::ReloadModel(); // распознавание сразу на новом языке
         }
@@ -1080,7 +1172,7 @@ namespace {
         if (!status.empty()) ImGui::TextDisabled("%s", status.c_str());
         if (Updater::HasPending() && ImGui::Button("установить сейчас")) Updater::InstallNow();
     }
-    void DrawStartHidden(float) { IniToggle("##startHidden", "anya", "start_hidden", "0", [] {}); }
+    void DrawStartHidden(float) { IniToggle("##startHidden", "app", "start_hidden", "0", [] {}); }
     void DrawIslandOn(float) { IniToggle("##islandOn", "overlay", "island", "1", Overlay::Reload); }
     void DrawNotchOn(float) { IniToggle("##notchOn", "overlay", "notch", "1", Overlay::Reload); } // старый островок сверху уступает место чёлке
     // Мини-экран (как выбор места уведомлений в Telegram), но без заготовок: островок тянут мышкой куда угодно —
@@ -1162,17 +1254,35 @@ namespace {
     void DrawTranslateKey(float) {
         std::string got;
         if (PieMenu::TakeCaptured(got, 1) && !got.empty()) {
-            if (got.find("|k|") == std::string::npos) got = "4|k|84"; // переводу нужна клавиша, кнопка мыши не подходит
+            if (got.find("|k|") == std::string::npos) got = "2|k|84"; // переводу нужна клавиша, кнопка мыши не подходит
             Config::SetValue("translate", "hotkey", got);
             ScreenTranslate::Reload();
         }
-        const std::string now = Config::Value("translate", "hotkey", "4|k|84");
+        const std::string now = Config::Value("translate", "hotkey", "2|k|84");
         ImGui::AlignTextToFramePadding();
         if (PieMenu::Capturing(1)) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(Accent()), "%s", Lang::Tr("нажми сочетание клавиш… (Esc — отмена)"));
         else ImGui::TextUnformatted(PieMenu::TriggerName(now).c_str());
         if (!PieMenu::Capturing(1)) {
             if (Widgets::Action("изменить", Icon::Gear, Widgets::ActionStyle::Normal, false)) PieMenu::StartCapture(1);
             if (Widgets::Action("попробовать", Icon::Search, Widgets::ActionStyle::Primary, true)) ScreenTranslate::Run();
+        }
+    }
+    // ---- поиск по выделению: своё сочетание (захват owner 2)
+    void DrawSearchOn(float) { IniToggle("##srOn", "search", "enabled", "1", ScreenTranslate::Reload); }
+    void DrawSearchKey(float) {
+        std::string got;
+        if (PieMenu::TakeCaptured(got, 2) && !got.empty()) {
+            if (got.find("|k|") == std::string::npos) got = ScreenTranslate::kSearchHotkeyDefault; // нужна клавиша, кнопка мыши не подходит
+            Config::SetValue("search", "hotkey", got);
+            ScreenTranslate::Reload();
+        }
+        const std::string now = Config::Value("search", "hotkey", ScreenTranslate::kSearchHotkeyDefault);
+        ImGui::AlignTextToFramePadding();
+        if (PieMenu::Capturing(2)) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(Accent()), "%s", Lang::Tr("нажми сочетание клавиш… (Esc — отмена)"));
+        else ImGui::TextUnformatted(PieMenu::TriggerName(now).c_str());
+        if (!PieMenu::Capturing(2)) {
+            if (Widgets::Action("изменить", Icon::Gear, Widgets::ActionStyle::Normal, false)) PieMenu::StartCapture(2);
+            if (Widgets::Action("попробовать", Icon::Search, Widgets::ActionStyle::Primary, true)) ScreenTranslate::RunSearch();
         }
     }
     void DrawTranslateLang(float w) {
@@ -1236,186 +1346,8 @@ namespace {
     }
     // Редактор кругового меню: сверху — картинка, как круг выглядит; ниже — путь по папкам и пункты этой папки.
     // Папки вкладываются сколько угодно: в папке — свой круг со своими пунктами.
-    PieMenu::Node* PieLevel(PieMenu::Node& root, const std::vector<int>& path) {
-        PieMenu::Node* n = &root;
-        for (int i : path) {
-            if (i < 0 || i >= static_cast<int>(n->items.size()) || n->items[i].kind != "folder") return nullptr;
-            n = &n->items[i];
-        }
-        return n;
-    }
-    std::mutex g_piePickMutex;
-    std::string g_piePicked; // файл из окна выбора (оно в своём потоке)
+    void DrawPieApps(float w) { PieEditor::Draw(w); } // редактор прямо на холсте: PieEditor.cpp
 
-    void DrawPieApps(float w) {
-        static PieMenu::Node s_root;
-        static bool s_loaded = false, s_dirty = true;
-        static std::vector<int> s_path;
-        static void* s_tex = nullptr;
-        static int s_texSize = 0;
-        static char s_siteName[96] = "", s_siteUrl[256] = "";
-        static bool s_addSite = false;
-        if (!s_loaded) { s_root = PieMenu::Root(); s_loaded = true; }
-        PieMenu::Node* level = PieLevel(s_root, s_path);
-        if (!level) { s_path.clear(); level = &s_root; }
-        bool changed = false;
-        {
-            std::lock_guard lock(g_piePickMutex);
-            if (!g_piePicked.empty()) {
-                const std::string path = g_piePicked;
-                std::string name = path.substr(path.find_last_of("\\/") + 1);
-                if (const size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0) name = name.substr(0, dot);
-                level->items.push_back({ "path", name.empty() ? path : name, path });
-                g_piePicked.clear();
-                changed = true;
-            }
-        }
-
-        const float x0 = ImGui::GetCursorScreenPos().x; // всё в строке — от левого края редактора
-        // 1. как выглядит круг (эта папка)
-        const int size = static_cast<int>(std::min(Px(280), w));
-        if (s_dirty || !s_tex || s_texSize != size) {
-            if (s_tex) static_cast<IUnknown*>(s_tex)->Release();
-            const auto px = PieMenu::RenderPicture(s_path, size);
-            s_tex = Graphics::CreateTexture(px.data(), size, size);
-            s_texSize = size;
-            s_dirty = false;
-        }
-        const ImVec2 at = ImGui::GetCursorScreenPos();
-        ImGui::SetCursorScreenPos(ImVec2(at.x + (w - size) * 0.5f, at.y));
-        if (s_tex) ImGui::Image(reinterpret_cast<ImTextureID>(s_tex), ImVec2(static_cast<float>(size), static_cast<float>(size)));
-        else ImGui::Dummy(ImVec2(static_cast<float>(size), static_cast<float>(size)));
-
-        // 2. где мы: Главное › Игры › …
-        ImGui::PushFont(Theme::semibold, Theme::semibold->LegacySize);
-        if (ImGui::SmallButton(Lang::Tr("Главное"))) { s_path.clear(); s_dirty = true; }
-        {
-            PieMenu::Node* n = &s_root;
-            for (size_t d = 0; d < s_path.size() && n && s_path[d] < static_cast<int>(n->items.size()); ++d) {
-                n = &n->items[s_path[d]];
-                ImGui::SameLine();
-                ImGui::TextDisabled("\xE2\x80\xBA");
-                ImGui::SameLine();
-                ImGui::PushID(static_cast<int>(d));
-                if (ImGui::SmallButton(n->name.empty() ? "…" : n->name.c_str())) { s_path.resize(d + 1); s_dirty = true; }
-                ImGui::PopID();
-            }
-        }
-        ImGui::PopFont();
-        level = PieLevel(s_root, s_path);
-        if (!level) { s_path.clear(); level = &s_root; }
-
-        // 3. пункты этой папки: первый — сверху, дальше по часовой
-        const float row = ImGui::GetFrameHeight();
-        int moveFrom = -1, moveTo = -1, remove = -1, enter = -1;
-        auto kindName = [](const std::string& k) { return k == "folder" ? "папка" : k == "site" ? "сайт" : k == "path" ? "файл" : "программа"; };
-        for (int i = 0; i < static_cast<int>(level->items.size()); ++i) {
-            auto& item = level->items[i];
-            ImGui::PushID(i);
-            const float y = ImGui::GetCursorScreenPos().y;
-            const float buttons = row * (item.kind == "folder" ? 4 : 3) + ImGui::GetStyle().ItemSpacing.x * 3;
-            ImGui::SetCursorScreenPos(ImVec2(x0, y));
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%d", i + 1);
-            ImGui::SameLine();
-            ImGui::SetCursorScreenPos(ImVec2(x0 + Px(26), y));
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", Lang::Tr(kindName(item.kind)));
-            ImGui::SameLine();
-            ImGui::SetCursorScreenPos(ImVec2(x0 + Px(112), y));
-            if (item.kind == "app") { ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(item.name.c_str()); }
-            else { // подпись папки, сайта, файла можно поменять прямо тут
-                char buf[128];
-                snprintf(buf, sizeof(buf), "%s", item.name.c_str());
-                ImGui::SetNextItemWidth(std::max(Px(80), w - Px(112) - buttons - Px(12)));
-                if (ImGui::InputText("##name", buf, sizeof(buf))) item.name = buf;
-                if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
-            }
-            ImGui::SameLine();
-            ImGui::SetCursorScreenPos(ImVec2(x0 + w - buttons, y));
-            if (item.kind == "folder") {
-                if (Widgets::IconButton("##open", ImGui::GetCursorScreenPos(), row, Icon::Chevron)) enter = i;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Lang::Tr("открыть папку"));
-                ImGui::SameLine();
-            }
-            ImGui::BeginDisabled(i == 0);
-            if (ImGui::Button("\xE2\x86\x91", ImVec2(row, row))) { moveFrom = i; moveTo = i - 1; }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(i + 1 == static_cast<int>(level->items.size()));
-            if (ImGui::Button("\xE2\x86\x93", ImVec2(row, row))) { moveFrom = i; moveTo = i + 1; }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (Widgets::IconButton("##del", ImGui::GetCursorScreenPos(), row, Icon::Trash, true)) remove = i;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Lang::Tr(item.kind == "folder" ? "удалить папку со всем, что в ней" : "убрать из меню"));
-            ImGui::PopID();
-        }
-        if (level->items.empty()) ImGui::TextDisabled("%s", Lang::Tr("Пока пусто — добавь пункты ниже."));
-        if (moveFrom >= 0) { std::swap(level->items[moveFrom], level->items[moveTo]); changed = true; }
-        if (remove >= 0) { level->items.erase(level->items.begin() + remove); changed = true; }
-        if (enter >= 0) { s_path.push_back(enter); s_dirty = true; level = PieLevel(s_root, s_path); }
-        if (!level) { s_path.clear(); level = &s_root; }
-
-        // 4. добавить: программа из «Пуска», папка (ещё один круг), сайт, файл с диска
-        static char s_find[96] = "";
-        if (Widgets::BeginCombo("##pieAdd", Lang::Tr("+ программа"), std::min(ControlWidth(w), Px(220)), ImGuiComboFlags_HeightLarge)) {
-            if (ImGui::IsWindowAppearing()) { s_find[0] = '\0'; ImGui::SetKeyboardFocusHere(); }
-            ImGui::SetNextItemWidth(-1);
-            ImGui::InputTextWithHint("##pieFind", Lang::Tr("поиск…"), s_find, sizeof(s_find));
-            const std::wstring filter = Text::LowerRu(Text::ToWide(s_find));
-            int shown = 0;
-            for (const auto& name : Launcher::AppNames()) {
-                if (!filter.empty() && Text::LowerRu(Text::ToWide(name)).find(filter) == std::wstring::npos) continue;
-                if (Widgets::ComboItem(name.c_str(), false)) { level->items.push_back({ "app", name }); changed = true; }
-                if (++shown >= 80) break;
-            }
-            if (shown == 0) ImGui::TextDisabled("%s", Lang::Tr("ничего не нашла"));
-            Widgets::EndCombo();
-        }
-        if (Widgets::Action("+ папка", Icon::Layers, Widgets::ActionStyle::Normal, true)) {
-            level->items.push_back({ "folder", Lang::Tr("Новая папка") });
-            changed = true;
-        }
-        if (Widgets::Action("+ сайт", Icon::Search, Widgets::ActionStyle::Normal, true)) s_addSite = !s_addSite;
-        if (Widgets::Action("+ файл", Icon::Book, Widgets::ActionStyle::Normal, true)) {
-            std::thread([] {
-                CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                IFileOpenDialog* dialog = nullptr;
-                if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-                    IShellItem* item = nullptr;
-                    PWSTR path = nullptr;
-                    if (SUCCEEDED(dialog->Show(nullptr)) && SUCCEEDED(dialog->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-                        std::lock_guard lock(g_piePickMutex);
-                        g_piePicked = Text::ToUtf8(path);
-                        CoTaskMemFree(path);
-                    }
-                    if (item) item->Release();
-                    dialog->Release();
-                }
-                CoUninitialize();
-            }).detach();
-        }
-        if (s_addSite) {
-            ImGui::SetNextItemWidth(Px(150));
-            ImGui::InputTextWithHint("##siteName", Lang::Tr("название"), s_siteName, sizeof(s_siteName));
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(std::max(Px(120), w - Px(150) - Px(130)));
-            ImGui::InputTextWithHint("##siteUrl", "youtube.com", s_siteUrl, sizeof(s_siteUrl));
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!s_siteUrl[0]);
-            if (ImGui::Button(Lang::Tr("добавить"))) {
-                level->items.push_back({ "site", s_siteName[0] ? s_siteName : s_siteUrl, s_siteUrl });
-                s_siteName[0] = s_siteUrl[0] = '\0';
-                s_addSite = false;
-                changed = true;
-            }
-            ImGui::EndDisabled();
-        }
-        if (changed) { PieMenu::SetRoot(s_root); s_dirty = true; }
-        if (Widgets::Action("показать меню", Icon::Spark, Widgets::ActionStyle::Primary)) PieMenu::Preview();
-    }
-
-    void DrawIslandWindow(float) { if (Widgets::Action("открыть настройки островка", Widgets::Icon::Gear, Widgets::ActionStyle::Primary)) IslandSettings::Open(); }
     void DrawNotchSize(float w) {
         static const char* kNames[] = { "обычный", "крупнее" };
         int current = std::clamp(std::atoi(Config::Value("overlay", "notch_size", "0").c_str()), 0, 1);
@@ -1452,29 +1384,244 @@ namespace {
             Overlay::Reload();
         }
     }
-    void DrawCozy(float) {
-        bool on = Theme::Cozy();
-        if (Widgets::Toggle("##cozy", ImGui::GetCursorScreenPos(), &on, Accent())) Theme::SetCozy(on, Theme::CozyPattern());
-    }
-    void DrawCozyDark(float) {
-        bool on = Theme::CozyDark();
-        if (Widgets::Toggle("##cozyDark", ImGui::GetCursorScreenPos(), &on, Accent())) Theme::SetCozyDark(on);
-    }
-    void DrawMascot(float w) {
-        const char* names[CozyArt::kMascots];
-        for (int i = 0; i < CozyArt::kMascots; ++i) names[i] = CozyArt::MascotName(i);
-        int current = CozyArt::Mascot();
-        if (Widgets::Combo("##mascot", &current, names, CozyArt::kMascots, ControlWidth(w))) {
-            if (current == CozyArt::kMascotCustom) CozyArt::PickCustom();
-            else CozyArt::SetMascot(current);
+    void DrawGamePreview(ImDrawList* dl, ImVec2 p, const std::string& list, const Theme::Color& color);
+    void DrawResScale(float w);
+    // блоки окна нагрузки (см. ResGroups.h): чтение и запись
+    std::vector<ResGroups::Group> LoadGroups() {
+        auto g = ResGroups::Parse(Config::Value("overlay", "res_groups", ""));
+        if (g.empty()) {
+            ResGroups::Group one;
+            one.items = ResGroups::FromList(Config::Value("overlay", "res_items", "fps,cpu,ram,gpu"));
+            one.x = std::atoi(Config::Value("overlay", "x", "-1").c_str());
+            one.y = std::atoi(Config::Value("overlay", "y", "-1").c_str());
+            one.pos = std::atoi(Config::Value("overlay", "res_pos", "0").c_str());
+            g.push_back(one);
         }
-        if (CozyArt::Mascot() == CozyArt::kMascotCustom && ImGui::Button("другая картинка…")) CozyArt::PickCustom();
+        return g;
     }
-    void DrawCozyPattern(float w) {
-        const char* names[CozyArt::kPatterns];
-        for (int i = 0; i < CozyArt::kPatterns; ++i) names[i] = CozyArt::PatternName(i);
-        int current = std::clamp(Theme::CozyPattern(), 0, CozyArt::kPatterns - 1);
-        if (Widgets::Combo("##cozyPattern", &current, names, CozyArt::kPatterns, ControlWidth(w))) Theme::SetCozy(Theme::Cozy(), current);
+    void StoreGroups(std::vector<ResGroups::Group> g) {
+        std::erase_if(g, [](const ResGroups::Group& x) { return x.items.empty(); });
+        if (g.empty()) { ResGroups::Group one; one.items = "cpu"; g.push_back(one); }
+        Config::SetValue("overlay", "res_groups", ResGroups::Serialize(g));
+        Overlay::Reload();
+    }
+    const std::pair<const char*, const char*> kResKeys[] = { { "fps", "FPS" }, { "cpu", "Процессор" }, { "ram", "Память" }, { "gpu", "Видеокарта" }, { "disk", "Диск" }, { "net", "Сеть" }, { "frame", "Время кадра" } };
+    const char* ResName(const std::string& key) { for (const auto& [k, n] : kResKeys) if (key == k) return n; return key.c_str(); }
+    void DrawResItems(float w) {
+        auto groups = LoadGroups();
+        bool changed = false;
+        float used = 0;
+        for (size_t i = 0; i < std::size(kResKeys); ++i) {
+            bool on = false;
+            for (const auto& g : groups) on = on || ResGroups::Has(g.items, kResKeys[i].first);
+            const float iw = ImGui::CalcTextSize(Lang::Tr(kResKeys[i].second), nullptr, true).x + Px(40);
+            if (i > 0 && used + Px(14) + iw <= w) { ImGui::SameLine(0, Px(14)); used += Px(14) + iw; } else used = iw; // не влезло — на новую строку
+            if (Widgets::Check(kResKeys[i].second, &on)) {
+                changed = true;
+                if (on) groups[0].items += (groups[0].items.empty() ? "" : "+") + std::string(kResKeys[i].first);
+                else for (auto& g : groups) g.items = ResGroups::Remove(g.items, kResKeys[i].first);
+            }
+        }
+        if (changed) StoreGroups(groups);
+        static bool s_asked = false;
+        const Fps::State fpsState = Fps::Peek().state;
+        bool fpsOn = false;
+        for (const auto& g : groups) fpsOn = fpsOn || ResGroups::Has(g.items, "fps");
+        if (fpsOn && (fpsState == Fps::State::NeedRights || fpsState == Fps::State::Approx) && !s_asked) {
+            ImGui::TextDisabled("%s", Lang::Tr("Сейчас FPS примерный (≈): сколько кадров Windows выводит на экран. Для точного — разрешить один раз:"));
+            if (ImGui::Button(Lang::Tr("Разрешить точный FPS"))) s_asked = Fps::AllowExact();
+        } else if (s_asked) ImGui::TextDisabled("%s", Lang::Tr("Готово — перезайди в Windows (выйти и войти), и FPS станет точным."));
+    }
+    // Блоки: слева предпоказ, справа его настройки (цвет, место, экран, «отделить»/«соединить»); у первого ещё — что показывать, размер, прозрачность
+    // строка внутри блока «Окно нагрузки»: подпись слева, управление справа, тонкая линия сверху — как остальные настройки
+    float ResRow(const char* label, float w, bool line = true) {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        if (line) ImGui::GetWindowDrawList()->AddLine(ImVec2(at.x, at.y + Px(4)), ImVec2(at.x + w, at.y + Px(4)), Theme::Overlay(14), Px(1));
+        ImGui::Dummy(ImVec2(0, Px(line ? 10 : 2)));
+        const float labelW = std::min(Px(150), w * 0.34f);
+        const float fs = Px(13.5f);
+        const ImVec2 c = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddText(Theme::semibold, fs, ImVec2(c.x, c.y + (Px(34) - fs) * 0.5f), Theme::kInkSoft, Lang::Tr(label));
+        ImGui::Dummy(ImVec2(labelW, Px(34)));
+        ImGui::SameLine(0, 0);
+        return w - labelW;
+    }
+    // кружки цвета: первый — «как тема» / «обычные»
+    bool ResSwatches(const char* id, std::string& value, const char* const hexes[], int count, unsigned first) {
+        bool changed = false;
+        const float r = Px(11), step = Px(30);
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        bool ok = false;
+        const unsigned cur = ResGroups::HexColor(value, ok);
+        ImGui::PushID(id);
+        for (int i = 0; i < count; ++i) {
+            unsigned hex = first;
+            if (i > 0) { bool k2 = false; hex = ResGroups::HexColor(hexes[i], k2); }
+            const ImU32 col = IM_COL32((hex >> 16) & 255, (hex >> 8) & 255, hex & 255, 255);
+            const bool sel = i == 0 ? !ok : (ok && cur == hex);
+            ImGui::PushID(i);
+            if (Widgets::Swatch("##sw", ImVec2(at.x + r + Px(2) + step * i, at.y + Px(17)), r, col, sel)) { value = i == 0 ? std::string() : std::string(hexes[i]); changed = true; }
+            ImGui::PopID();
+        }
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(step * count, Px(34)));
+        return changed;
+    }
+    void DrawResGroups(ImDrawList* dl, float w) {
+        auto groups = LoadGroups();
+        const bool on = Config::Value("overlay", "res", "0") == "1";
+        const int monitors = std::max(1, GetSystemMetrics(SM_CMONITORS));
+        static const char* kPlaces[] = { "куда перетащишь мышкой", "сверху слева", "сверху по центру", "сверху справа", "снизу слева", "снизу справа" };
+        static const char* kColors[] = { "", "9B7BFF", "5B9BFF", "4FD1B5", "FF8FB8", "FFB454", "EDEDF2" };
+        static const char* kValues[] = { "", "D9D9E3", "9B7BFF", "4FD1B5", "FFB454" };
+        const float rw = w;
+        bool changed = false;
+        for (size_t gi = 0; gi < groups.size() && !changed; ++gi) {
+            ImGui::PushID(static_cast<int>(gi));
+            bool ok = false;
+            const unsigned hex = ResGroups::HexColor(groups[gi].color, ok);
+            const Theme::Color color = ok ? Theme::Color{ static_cast<float>((hex >> 16) & 255), static_cast<float>((hex >> 8) & 255), static_cast<float>(hex & 255) } : Theme::Accent();
+            if (groups.size() > 1) { // подпись блока — только когда их несколько
+                const float fs = Px(12);
+                ImGui::GetWindowDrawList()->AddText(Theme::semibold, fs, ImGui::GetCursorScreenPos(), Theme::kInkMuted, (std::string(Lang::Tr("Блок")) + " " + std::to_string(gi + 1)).c_str());
+                ImGui::Dummy(ImVec2(0, fs + Px(6)));
+            }
+            { // предпоказ (бледный, пока окно выключено)
+                std::string list = groups[gi].items; for (char& c : list) if (c == '+') c = ',';
+                ImGui::BeginGroup();
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (on ? 1.0f : 0.55f));
+                DrawGamePreview(dl, ImGui::GetCursorScreenPos(), list, color);
+                ImGui::PopStyleVar();
+                ImGui::EndGroup();
+                if (ImGui::IsItemHovered())
+                    Widgets::Tooltip("%s", Lang::Tr("Предпоказ. На экране: зажми название показателя и тяни — он оторвётся в своё окошко; зажми в другом месте — едет весь блок"));
+            }
+            ResGroups::Group& g = groups[gi];
+            const unsigned acc = (static_cast<unsigned>(Theme::Accent().r) << 16) | (static_cast<unsigned>(Theme::Accent().g) << 8) | static_cast<unsigned>(Theme::Accent().b);
+            ResRow("Цвет подписей", rw, false);
+            if (ResSwatches("c", g.color, kColors, IM_ARRAYSIZE(kColors), acc)) changed = true;
+            ResRow("Цвет цифр", rw);
+            if (ResSwatches("v", g.values, kValues, IM_ARRAYSIZE(kValues), 0xFFFFFF)) changed = true;
+            const float cw = ResRow("Где на экране", rw);
+            const float comboW = std::min(Px(220), monitors > 1 ? (cw - Px(8)) / 2 : cw);
+            int place = std::clamp(g.pos, 0, 5);
+            if (Widgets::Combo("##place", &place, kPlaces, 6, comboW)) { g.pos = place; changed = true; }
+            if (monitors > 1) {
+                ImGui::SameLine(0, Px(8));
+                std::vector<std::string> names; std::vector<const char*> ptr;
+                for (int m = 0; m < monitors; ++m) names.push_back(m == 0 ? Lang::Tr("основной экран") : std::string(Lang::Tr("экран")) + " " + std::to_string(m + 1));
+                for (auto& n : names) ptr.push_back(n.c_str());
+                int mon = std::clamp(g.monitor, 0, monitors - 1);
+                if (Widgets::Combo("##monitor", &mon, ptr.data(), monitors, comboW)) { g.monitor = mon; if (g.pos == 0) g.pos = 3; changed = true; }
+            }
+            const auto keys = ResGroups::Split(g.items, '+');
+            if (keys.size() > 1 && !changed) { // нажми — показатель уедет в своё окошко
+                ResRow("В своё окно", rw);
+                ImGui::BeginGroup();
+                for (size_t n = 0; n < keys.size() && !changed; ++n) {
+                    if (n) ImGui::SameLine(0, Px(6));
+                    if (Widgets::Radio((std::string(Lang::Tr(ResName(keys[n]))) + "  \xE2\x86\x97##split" + keys[n]).c_str(), false)) {
+                        ResGroups::Group part = g; part.items = keys[n]; part.x = part.y = -1; part.pos = 0;
+                        g.items = ResGroups::Remove(g.items, keys[n].c_str());
+                        groups.push_back(part); changed = true; // g дальше не трогаем: вектор мог переехать
+                    }
+                }
+                ImGui::EndGroup();
+            }
+            if (!changed && gi > 0) {
+                ResRow("Объединить", rw);
+                if (Widgets::Radio("соединить с блоком 1", false)) { groups[0].items += "+" + groups[gi].items; groups[gi].items.clear(); changed = true; }
+            }
+            if (gi == 0 && !changed) { // общее для окна нагрузки
+                static const char* kDetail[] = { "Базовый", "Стандартный", "Подробный" };
+                static const char* kSets[] = { "fps", "fps+gpu+cpu+ram", "fps+gpu+cpu+ram+disk+net" };
+                const int detail = std::clamp(std::atoi(Config::Value("overlay", "res_detail", "1").c_str()), 0, 2);
+                ResRow("Вид", rw);
+                if (const int d = SegInline("##resDetail", kDetail, 3, detail); d >= 0) { Config::SetValue("overlay", "res_detail", std::to_string(d)); groups[0].items = kSets[d]; changed = true; }
+                const bool inRow = Config::Value("overlay", "res_row", "0") == "1";
+                ResRow("Показатели", rw);
+                static const char* kRowNames[] = { "в столбик", "в строчку" };
+                if (const int r = SegInline("##resRow", kRowNames, 2, inRow ? 1 : 0); r >= 0) { Config::SetValue("overlay", "res_row", r ? "1" : "0"); Overlay::Reload(); }
+                const float iw = ResRow("Что показывать", rw);
+                ImGui::BeginGroup(); DrawResItems(iw); ImGui::EndGroup();
+                const float sw = ResRow("Размер", rw);
+                DrawResScale(std::min(sw, Px(320)));
+                const float ow = ResRow("Прозрачность", rw);
+                DrawResOpacity(std::min(ow, Px(320)));
+            }
+            ImGui::PopID();
+            ImGui::Dummy(ImVec2(0, Px(14)));
+        }
+        if (changed) StoreGroups(groups);
+    }
+    void DrawResPos(float w) {
+        static const char* kNames[] = { "куда перетащишь мышкой", "сверху слева", "сверху по центру", "сверху справа", "снизу слева", "снизу справа" };
+        int current = std::clamp(std::atoi(Config::Value("overlay", "res_pos", "0").c_str()), 0, 5);
+        if (Widgets::Combo("##resPos", &current, kNames, 6, ControlWidth(w))) { Config::SetValue("overlay", "res_pos", std::to_string(current)); Overlay::Reload(); }
+    }
+    void DrawResScale(float w) {
+        static int s_value = -1;
+        if (s_value < 0) s_value = std::clamp(std::atoi(Config::Value("overlay", "res_scale", "100").c_str()), 70, 160);
+        if (Widgets::Slider("##resScale", &s_value, 70, 160, "%d%%", ControlWidth(w))) { Config::SetValue("overlay", "res_scale", std::to_string(s_value)); Overlay::Reload(); }
+    }
+    void DrawGamePreview(ImDrawList* dl, ImVec2 p, const std::string& list, const Theme::Color& color) {
+        const float k = std::clamp(std::atoi(Config::Value("overlay", "res_scale", "100").c_str()), 70, 160) / 100.0f;
+        const int detail = std::clamp(std::atoi(Config::Value("overlay", "res_detail", "1").c_str()), 0, 2);
+        const bool inRow = Config::Value("overlay", "res_row", "0") == "1";
+        const float opacity = std::clamp(std::atoi(Config::Value("overlay", "opacity", "85").c_str()), 20, 100) / 100.0f;
+        const auto lines = ResLines::Build(ResLines::Mask(list), detail, SystemMonitor::Snapshot(), Fps::Peek());
+        ImFont* f = Theme::semibold;
+        const float fl = f->LegacySize * 0.80f * k, fv = f->LegacySize * 0.92f * k, fs = f->LegacySize * 0.76f * k, fb = f->LegacySize * 1.75f * k;
+        auto tw = [&](float size, const std::string& s) { return s.empty() ? 0.0f : f->CalcTextSizeA(size, FLT_MAX, 0, s.c_str()).x; };
+        const float pad = Px(8) * k, rowH = Px(19) * k, bigH = Px(34) * k;
+        float labelW = 0;
+        for (const auto& l : lines) if (!l.big) labelW = std::max(labelW, tw(fl, l.label));
+        const ImU32 accent = color.Mix({ 255, 255, 255 }, 0.25f).WithAlpha(1.0f), white = IM_COL32(255, 255, 255, 255),
+                    hot = IM_COL32(255, 110, 110, 255), soft = IM_COL32(185, 192, 204, 255);
+        // два прохода: сперва меряем, потом рисуем на «кадре игры» с подложкой
+        float W = 0, H = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool draw = pass == 1;
+            const ImVec2 o(p.x + Px(10), p.y + Px(10));
+            if (draw) {
+                dl->AddRectFilled(p, ImVec2(p.x + W + Px(20), p.y + H + Px(20)), IM_COL32(27, 34, 48, 255), Px(10)); // «кадр игры»
+                dl->AddRectFilled(o, ImVec2(o.x + W, o.y + H), IM_COL32(8, 10, 14, static_cast<int>(std::min(200.0f, opacity * 200.0f))), Px(6) * k);
+            }
+            float x = pad, y = Px(5) * k, right = 0, lineH = 0;
+            auto text = [&](float size, float tx, float ty, ImU32 c, const std::string& s) {
+                if (!draw || s.empty()) return;
+                dl->AddText(f, size, ImVec2(o.x + tx + 1, o.y + ty + 1), IM_COL32(0, 0, 0, 150), s.c_str());
+                dl->AddText(f, size, ImVec2(o.x + tx, o.y + ty), c, s.c_str());
+            };
+            for (const auto& l : lines) {
+                const ImU32 vc = l.muted ? soft : l.hot ? hot : white;
+                const float h = l.big ? bigH : rowH;
+                float cx = x;
+                if (l.big) {
+                    text(fb, cx, y - Px(2) * k, vc, l.value); cx += tw(fb, l.value) + Px(5) * k;
+                    text(fl, cx, y + Px(14) * k, accent, l.label); cx += tw(fl, l.label);
+                } else {
+                    text(fl, cx, y + Px(2) * k, accent, l.label);
+                    cx += (inRow ? tw(fl, l.label) : labelW) + Px(7) * k;
+                    text(fv, cx, y, vc, l.value); cx += tw(fv, l.value);
+                    if (!l.sub.empty()) { cx += Px(5) * k; text(fs, cx, y + Px(2.5f) * k, soft, l.sub); cx += tw(fs, l.sub); }
+                }
+                right = std::max(right, cx);
+                if (inRow) { x = cx + Px(16) * k; lineH = std::max(lineH, h); }
+                else y += h;
+            }
+            W = right + pad;
+            H = (inRow ? y + lineH : y) + Px(5) * k;
+        }
+        ImGui::Dummy(ImVec2(W + Px(20), H + Px(20)));
+    }
+    void DrawResPanel(float w) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        // включатель и «закрепить» — одной строкой
+        ResRow("Показывать", w, false); DrawResOn(0);
+        ResRow("Клики сквозь окно", w); DrawResPin(0);
+        ImGui::Dummy(ImVec2(0, Px(10)));
+        DrawResGroups(dl, w); // как двигать блоки на экране — подсказкой у предпоказа, а не текстом на странице
     }
     void DrawFontFace(float w) {
         std::vector<const char*> names;
@@ -1503,6 +1650,11 @@ namespace {
         }
     }
     void DrawWidgetsOn(float) { IniToggle("##widgetsOn", "widgets", "show", "1", [] {}); }
+    void DrawWidgetsLayout(float) {
+        const bool chips = Config::Value("widgets", "layout", "chips") != "cards";
+        static const char* kLayouts[] = { "таблетки внизу", "карточки по бокам" };
+        if (const int i = SegInline("##widgetsLayout", kLayouts, 2, chips ? 0 : 1); i >= 0) Config::SetValue("widgets", "layout", i ? "cards" : "chips");
+    }
     void DrawClockWidget(float) { IniToggle("##clockW", "widgets", "clock", "1", [] {}); }
     void DrawNotesWidget(float) { IniToggle("##notesW", "widgets", "notes", "0", [] {}); }
     void DrawCalendarWidget(float) { IniToggle("##calendarW", "widgets", "calendar", "0", [] {}); }
@@ -1586,18 +1738,58 @@ namespace {
         if (!place.empty() && Widgets::Action("показать на карте", Widgets::Icon::Home)) ShellExecuteW(nullptr, L"open", Text::ToWide("https://www.google.com/maps?q=" + place).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
+    // Вход как «Войти с Google»: одна кнопка, Telegram сам спросит «Войти?», на компьютере ничего вводить не нужно
     void DrawTelegramAccount(float) {
-        static std::string s_error;
-        const std::string request = Telegram::AccountRequest();
-        if (!request.empty()) {
-            ImGui::Text("%s хочет подключиться", request.c_str());
-            if (ImGui::Button("разрешить")) Telegram::AnswerAccountRequest(true);
-            ImGui::SameLine();
-            if (ImGui::Button("отклонить")) Telegram::AnswerAccountRequest(false);
+        static std::string s_seen = "?";
+        const std::string account = TelegramLogin::Account();
+        if (account != s_seen) { s_seen = account; Copy(g_owner, Config::Value("telegram", "owner", "")); } // «Кому можно» поменялся
+        const TelegramLogin::State state = TelegramLogin::Current();
+        if (state.phase == TelegramLogin::Phase::Waiting || state.phase == TelegramLogin::Phase::Checking) {
+            ImGui::TextDisabled("%s", Lang::Tr(state.phase == TelegramLogin::Phase::Waiting ? "Подтверди вход в открывшемся окне Telegram…" : "Проверяю вход…"));
+            if (state.phase == TelegramLogin::Phase::Waiting && Widgets::Action("отменить вход", Icon::Close)) TelegramLogin::Cancel();
             return;
         }
-        if (ImGui::Button("подключить аккаунт")) s_error = Telegram::StartAccountLink() ? "Нажми «Запустить» в открывшемся боте." : "Сначала подключи Telegram-бота: он сейчас не на связи.";
-        if (!s_error.empty()) ImGui::TextDisabled("%s", s_error.c_str());
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (!account.empty()) { // вошли: кружок с первой буквой имени, имя и «Выйти»
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float d = Px(30);
+            if (void* avatar = TelegramLogin::Avatar()) { // аватар Telegram, если скачался
+                dl->AddImageRounded(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(avatar))), p, ImVec2(p.x + d, p.y + d),
+                                    ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, d * 0.5f);
+            } else {
+                Theme::FillG(dl, p, ImVec2(p.x + d, p.y + d), d * 0.5f, 1.0f, false);
+                std::wstring first = Text::ToWide(account).substr(0, 1);
+                if (!first.empty()) CharUpperBuffW(first.data(), 1);
+                const std::string letter = Text::ToUtf8(first);
+                const float ls = Px(15);
+                const ImVec2 lt = Theme::semibold->CalcTextSizeA(ls, FLT_MAX, 0.0f, letter.c_str());
+                dl->AddText(Theme::semibold, ls, ImVec2(p.x + (d - lt.x) * 0.5f, p.y + (d - lt.y) * 0.5f), IM_COL32(251, 250, 255, 255), letter.c_str());
+            }
+            const ImVec2 nt = Theme::body->CalcTextSizeA(Px(15), FLT_MAX, 0.0f, account.c_str());
+            dl->AddText(Theme::body, Px(15), ImVec2(p.x + d + Px(10), p.y + (d - nt.y) * 0.5f), Theme::kInk, account.c_str());
+            ImGui::Dummy(ImVec2(d + Px(10) + nt.x, d));
+            if (Widgets::Action("Выйти", Icon::Close, Widgets::ActionStyle::Normal, true)) TelegramLogin::SignOut();
+            return;
+        }
+        if (!TelegramLogin::Available()) { ImGui::TextDisabled("%s", Lang::Tr("Вход через Telegram скоро появится.")); return; } // сервер входа не задан (свой форк)
+        { // кнопка как «Войти через Google»: значок Telegram и подпись на фирменном цвете
+            const char* label = Lang::Tr("Войти через Telegram");
+            const float fs = Px(15), ic = Px(20), padX = Px(14), gap = Px(10);
+            const ImVec2 ts = Theme::semibold->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+            const ImVec2 p = ImGui::GetCursorScreenPos(), size(padX * 2 + ic + gap + ts.x, Px(40));
+            const bool clicked = ImGui::InvisibleButton("##tgLogin", size);
+            const bool hover = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+            if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const ImVec2 b(p.x + size.x, p.y + size.y);
+            // фирменный цвет Telegram (#2AABEE), белые значок и подпись
+            const Theme::Color tg{ 42, 171, 238 };
+            dl->AddRectFilled(p, b, tg.Mix(held ? Theme::Color{ 0, 0, 0 } : Theme::Color{ 255, 255, 255 }, held ? 0.12f : hover ? 0.10f : 0.0f).WithAlpha(1.0f), Px(12));
+            const ImVec2 ip(p.x + padX, p.y + (size.y - ic) * 0.5f);
+            Widgets::DrawIcon(dl, Icon::Plane, ImVec2(ip.x + ic * 0.5f, ip.y + ic * 0.5f), ic * 0.8f, IM_COL32(255, 255, 255, 255));
+            dl->AddText(Theme::semibold, fs, ImVec2(ip.x + ic + gap, p.y + (size.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label);
+            if (clicked) TelegramLogin::Begin();
+        }
+        if (state.phase == TelegramLogin::Phase::Failed && !state.message.empty()) ImGui::TextDisabled("%s", Lang::Tr(state.message.c_str()));
     }
 
     void DrawPhoneExpand(float w) {
@@ -1620,12 +1812,16 @@ namespace {
         { General, "Язык", "Интерфейс, распознавание и озвучка.", DrawLanguage },
         { General, "Имя помощницы", "Так она отзывается на голос и подписывается в окне, Discord и телеграме. Склоняю сама: «Лиза» → «с Лизой».", DrawAssistant },
         { General, "Как тебя зовут", "Так Аня пишет твоё имя на экране и в разговоре.", DrawName },
+        { General, "Обращаться ко мне", "В каком роде Аня говорит о тебе: «ты сделала», «ты сделал» или без рода («получилось»).", DrawUserGender },
         { General, "Как произносить имя вслух", "Ник не всегда читается красиво: например, «Sasha_07» можно произносить как «Саша».", DrawSpokenName },
         { General, "Запускать вместе с Windows", "Аня тихо стартует в трее, когда включаешь компьютер.", DrawAutostart, true },
         { General, "Фоновый режим", "Крестик не закрывает программу, а прячет её к часам. Она продолжает слушать и почти не нагружает компьютер. Открыть — нажать на значок, выйти — правой кнопкой по нему.", DrawTray, true },
         { General, "Запускать сразу в фоне", "Программа стартует без окна и ждёт, когда её позовут. Нужен включённый фоновый режим.", DrawStartHidden, true },
         { General, "Поисковик", "Куда Аня отправляет «найди …», «загугли …» и «найди в интернете …».", DrawSearchEngine },
         { General, "Поиск файлов", "Как выполнять «найди файл …»: своим поиском ZAVIRIA, через Windows или через Everything.", DrawFileSearch },
+        { General, "Контроль памяти", "Если занято больше заданной доли памяти, у программ (кроме игр на весь экран и окна впереди) лишнее выгружается на диск. "
+                                      "Показатель памяти падает до порога; выгруженная программа при возврате может секунду подтормозить.", DrawMemCap },
+        { General, "Управление процессами", "Простое — Аня следит только за обычными программами. Глубокое — Windows один раз спросит разрешения, и Аня станет главнее остальных программ: когда процессор или память долго заняты выше порога, она притормозит самые прожорливые фоновые. Окно впереди, звук, системные процессы и белый список режима экономии не трогает. Нагрузка спала — всё вернётся само.", DrawProcessMode },
         { General, "Анимировать в неактивном окне", "Выключено — пока ты в другом окне, фон замирает и видеокарта отдыхает. "
                                                      "Когда я слушаю или говорю, всё оживает само.", DrawAnimateInactive, true },
         { General, "Как это работает", "Нажми на ссылку — перейду к настройке и подсвечу её.", DrawLearnGuide },
@@ -1635,11 +1831,11 @@ namespace {
         { General, "Обновления простыми словами", "Как обновиться.", DrawGuide<Updates> },
         // синхронизация с телефоном пока в разработке: вместо установки и привязки — одна строка-заглушка
         { PhoneSync, "Связь с телефоном", "Приложение ZAVIRIA для телефона и синхронизация скоро появятся. Пока подключить телефон нельзя.", DrawSyncSoon },
+        { SecurityLink, "Аккаунт Telegram", "Нажми кнопку и подтверди вход в Telegram. Больше ничего делать не нужно.", DrawTelegramAccount },
         { SecurityLink, "Телеграм-бот", "Управляй компьютером с телефона: снимок экрана, «реши с экрана», громкость, блокировка, "
                                        "«выключить, но остаться на связи».", DrawTelegramExpand, true },
         { SecurityLink, "Токен бота", "Выдаёт @BotFather. Никому не показывай — с ним можно управлять ботом.", DrawTelegramToken },
         { SecurityLink, "Кому можно", "Один ID или несколько через запятую. У каждого будет полное управление компьютером, всем остальным бот откажет.", DrawTelegramOwner },
-        { SecurityLink, "Аккаунт Telegram", "Подключишь свой аккаунт без поиска ID.", DrawTelegramAccount },
         { SecurityLink, "Код для опасных команд", "Выключение, рабочий стол, снимок экрана и свободные команды боту будут требовать код из Google Authenticator. Код действует 15 минут.", DrawTwoFactor },
         { SecurityLink, "Уведомления в телеграме", "Сообщения, которые бот шлёт сам: запуск, свежая кнопка пульта, блокировка компьютера. Выключено — бот пишет только в ответ.", DrawGreet, true },
         { SecurityLink, "Пульт в телеграме", "Приложение в меню бота: быстрые команды, запуск программ и удалённый рабочий стол. Вход только для владельца. "
@@ -1655,6 +1851,7 @@ namespace {
         { SecurityLink, "Телеграм: по шагам", "Сделаешь один раз за пару минут. Иди по порядку.", DrawGuide<GuideTelegram> },
         { SecurityLink, "Приватность простыми словами", "Что и куда уходит.", DrawGuide<Privacy> },
         { AiVoice, "Характер", "Как Аня разговаривает. Можно написать свой характер.", DrawPersonality },
+        { AiVoice, "Можно материться", "Аня может ругаться матом — по-дружески и к месту. Выключено — говорит без грубых слов.", DrawSwear },
         { AiVoice, "Свои указания", "Добавляются к системному промпту: как отвечать, о чём помнить.", DrawExtraPrompt },
         { AiVoice, "Что помнить обо мне", "Интересы, привычки, как к тебе обращаться. Нейросеть учитывает это в каждом ответе.", DrawAboutMe },
         { AiVoice, "Скачать нейросеть", "Выбери подходящую и нажми «скачать». Всё остальное программа сделает сама.", DrawModelStore },
@@ -1680,19 +1877,21 @@ namespace {
         { AiVoice, "Распознавание простыми словами", "Если она тебя плохо слышит.", DrawGuide<Hearing> },
         { AiVoice, "Интеллект простыми словами", "Что менять, а что лучше не трогать.", DrawGuide<AiSection> },
         { OverlayPage, "Островок Ани у края экрана", "Островок, прилипший к краю экрана. Подведи к нему мышку — раскроется: музыка, полка для файлов и другое. Сам выдвигается, когда Аня слушает, думает и отвечает. Фокус не забирает.", DrawNotchOn, true },
-        { OverlayPage, "Настроить островок", "Место у края, глазки, страницы и всплывашки — в отдельном окне. Его же открывает шестерёнка в самом островке.", DrawIslandWindow },
         { OverlayPage, "Перевод области экрана", "Нажми сочетание, выдели мышкой текст на экране — рядом появится перевод. Щёлкни по переводу, чтобы скопировать.", DrawTranslateOn, true },
         { OverlayPage, "Сочетание для перевода", "Клавиши, которые начинают выделение.", DrawTranslateKey },
         { OverlayPage, "Переводить на", "Язык, на который переводить текст с экрана.", DrawTranslateLang },
+        { OverlayPage, "Как переводить", "Быстро — встроенный переводчик (русский и английский), меньше секунды. Нейросетью — точнее и любые языки, но дольше.", DrawTranslateEngine },
+        { OverlayPage, "Поиск по выделению", "Нажми сочетание и выдели мышкой область экрана — рядом откроется окошко: что это, точные и похожие результаты поиска и строка для вопроса. "
+                                             "С нейросетью отвечает она, без неё — текст с картинки ищется в интернете.", DrawSearchOn, true },
+        { OverlayPage, "Сочетание для поиска", "Клавиши, которые начинают выделение для поиска.", DrawSearchKey },
         { OverlayPage, "Круговое меню", "Зажми среднюю кнопку мыши (колёсико) в любом месте — вокруг курсора раскроется круг с программами. Отпусти на нужной или щёлкни по ней. Короткое нажатие колёсика работает как обычно.", DrawPieOn, true },
         { OverlayPage, "Открывать коротким нажатием", "Меню открывается и от быстрого нажатия (касание тачпада тремя пальцами) и ждёт выбора. Обычный щелчок этой кнопкой тогда не работает.", DrawPieTap, true },
         { OverlayPage, "Чем открывать круговое меню", "Одно или несколько сочетаний — любое открывает меню: клавиши (с Ctrl, Alt, Shift, Win) или кнопка мыши — колёсико, правая, боковые, тоже с клавишами.", DrawPieTrigger },
-        { OverlayPage, "Что в круговом меню", "Картинка — как выглядит круг. Первый пункт — сверху, дальше по часовой. Папка открывает следующий круг со своими пунктами — вкладывай сколько угодно.", DrawPieApps },
-        { OverlayPage, "Окно нагрузки", "Полупрозрачное окно поверх всего: процессор, память, диск, сеть и видеокарта.", DrawResOn, true },
-        { OverlayPage, "Закрепить окно нагрузки", "Закреплённое окно не мешает: клики проходят сквозь него, а при наведении оно почти исчезает. Пока не закреплено, его можно таскать мышкой.", DrawResPin, true },
-        { OverlayPage, "Прозрачность окна нагрузки", "Чем меньше, тем прозрачнее.", DrawResOpacity },
+        { OverlayPage, "Что в круговом меню", "Плюс добавляет программу, папку, сайт или файл. Наведи на пункт — крестик в углу уберёт его, перетащи — поменяешь порядок. Папка раскрывается своим кругом рядом.", DrawPieApps },
+        { OverlayPage, "Окно нагрузки", "Полоска поверх всех окон: FPS игры, процессор, память, видеокарта — что выберешь.", DrawResPanel },
         { OverlayPage, "Оверлей простыми словами", "Зачем это нужно.", DrawGuide<Overlay> },
         { WidgetsSection, "Показывать виджеты", "Главный выключатель всех карточек.", DrawWidgetsOn, true },
+        { WidgetsSection, "Вид виджетов", "Таблетки внизу главной (щелчок раскрывает карточку) или прежние карточки по бокам.", DrawWidgetsLayout },
         { WidgetsSection, "Время", "Часы и дата.", DrawClockWidget, true },
         { WidgetsSection, "Погода", "Слева от сферы: 4 часа, а при наведении — весь день.", DrawWeatherWidget, true },
         { WidgetsSection, "Город", "Для погоды, прогноза и виджета.", DrawCity },
@@ -1708,14 +1907,11 @@ namespace {
                                        "Выключишь — вернутся прежние цвета.", DrawAutoColors, true },
         { Appearance, "Затемнение обоев", "Чтобы текст и сфера хорошо читались на яркой картинке.", DrawWallpaperDim },
         { Appearance, "Скорость анимации", "Насколько быстро движется фон.", DrawBackdropSpeed },
-        { Appearance, "Тетрадь с рисунками", "Бумага в клетку, рисунки от руки и нарисованная Аня вместо обоев и анимации.", DrawCozy, true },
-        { Appearance, "Кто в центре", "Персонаж вместо шара. Можно поставить свою картинку.", DrawMascot },
-        { Appearance, "Рисунки на листе", "Какие каракули нарисованы на фоне тетради и «Домашнего уюта».", DrawCozyPattern },
-        { Appearance, "Готовые варианты", "Нажми — и всё оформление сразу станет таким. «Как после установки» возвращает вид по умолчанию.", DrawLookPresets },
+        { Appearance, "Только фон при бездействии", "Не трогаешь мышь и клавиши — всё лишнее плавно исчезает, остаётся только фон. Шевельни мышью — всё вернётся.", DrawIdleBackdrop },
+        { Appearance, "Готовые варианты", "Тёмная, светлая или как сейчас в Windows — в цветах Windows 11.", DrawLookPresets },
         { Appearance, "Внешний вид файлом", "Сохрани своё оформление в файл и отправь кому хочешь: у другого человека Аня станет такой же. Обои в файл не попадают.", DrawLookFile },
         { Appearance, "Форма плашек и кнопок", "«Пилюли» — сильно скруглённые плашки и кнопки, «чёткие» — почти прямые углы, «контур» — тонкая рамка любимого цвета вместо заливки.", DrawStyle },
-        { Appearance, "Светлая или тёмная", "«Как в Windows» — переключается вместе с системой.", DrawMode },
-        { Appearance, "Тема", "Атмосфера оформления: своя палитра у каждой, светлая и тёмная. «Свои цвета» — прежние темы и любой цвет.", DrawLook },
+        { Appearance, "Тема", "Основная тема или свои цвета — светлая и тёмная у обеих.", DrawLook, true },
         { Appearance, "Любимый цвет", "Этим цветом я крашу кнопки, переключатели и всё, что ты выбираешь, — и сферу, когда отдыхаю.", DrawAccent },
         { Appearance, "Цвет фона", "Свой цвет фона поверх темы.", DrawBackgroundColor },
         { Appearance, "Цвет анимации", "Без него фон переливается цветами моего настроения.", DrawAnimationColor },
@@ -1773,6 +1969,94 @@ namespace {
     constexpr float kRevealSeconds = 6.0f;
     ImU32 Orange(float alpha) { return IM_COL32(255, 152, 48, static_cast<int>(255 * std::clamp(alpha, 0.0f, 1.0f))); }
 
+    // ---------------------------------------------------------------- «компактный минимализм»: страницы настроек по её мокапу
+    // Две вкладки: «Приложение» (карточка Ави и группы разделов) и «Поверх экрана» (островок, круговое меню, переводчик).
+    // Строка открывает страницу; на странице — те же настройки (kItems), только своего раздела (MPageOf).
+    enum MPage { MGeneral, MVoice, MAi, MAppearance, MWidgets, MPhone, MSecurity, MAbout, MLookMore, MIsland, MPie, MTranslate, MSearch, MLoad, kMPages }; // с MIsland — вкладка «Поверх экрана»
+    struct MPageInfo { Glyphs::Id glyph; Glyphs::Tone tone; const char* name; const char* about; Section section; };
+    const MPageInfo kMPage[kMPages] = {
+        { Glyphs::Id::Gear, Glyphs::Tone::Blu, "Общее", "Автозапуск, язык, обновления", General },
+        { Glyphs::Id::Voice, Glyphs::Tone::Vio, "Голос и слух", "Микрофон, имя для вызова, как Ави отвечает", AiVoice },
+        { Glyphs::Id::Ai, Glyphs::Tone::Blu, "Нейросеть", "Модель, скорость ответа, память", AiVoice },
+        { Glyphs::Id::Look, Glyphs::Tone::Ros, "Внешний вид", "Тема, любимый цвет, фон, шрифт, размер", Appearance },
+        { Glyphs::Id::Widgets, Glyphs::Tone::Tea, "Виджеты", "Погода, музыка, нагрузка ПК", WidgetsSection },
+        { Glyphs::Id::Phone, Glyphs::Tone::Pea, "Телефон", "Пульт и экран ПК в кармане", PhoneSync },
+        { Glyphs::Id::Shield, Glyphs::Tone::Tea, "Связь и безопасность", "Вход, устройства, пароли и доступ", SecurityLink },
+        { Glyphs::Id::Info, Glyphs::Tone::Vio, "О приложении", "Версия, обновления, журнал", About },
+        { Glyphs::Id::Sliders, Glyphs::Tone::Amb, "Все настройки вида", "Обои, стекло, форма кнопок, файл вида", Appearance },
+        { Glyphs::Id::Island, Glyphs::Tone::Pea, "Островок", "Музыка, таймеры и загрузки у края экрана", OverlayPage },
+        { Glyphs::Id::Pie, Glyphs::Tone::Vio, "Круговое меню", "Любимые программы вокруг курсора", OverlayPage },
+        { Glyphs::Id::Translate, Glyphs::Tone::Blu, "Переводчик экрана", "Выдели текст на экране — рядом появится перевод", OverlayPage },
+        { Glyphs::Id::Search, Glyphs::Tone::Tea, "Поиск по выделению", "Выдели что угодно на экране — найду и отвечу на вопрос", OverlayPage },
+        { Glyphs::Id::Chip, Glyphs::Tone::Amb, "Окно нагрузки", "FPS, процессор и память поверх игр", OverlayPage },
+    };
+    // компактные строки: короткое название и переключатель — сеткой в две колонки, без высоких строк и линий
+    bool IsCompactRow(const char* title) {
+        static const char* kCompact[] = { "Время", "Погода", "Заметки", "Календарь", "Курсы валют", "Мониторинг системы", "Быстрые фразы" };
+        for (const char* t : kCompact) if (!std::strcmp(t, title)) return true;
+        return false;
+    }
+    int g_tab = 0;        // 0 — «Приложение», 1 — «Поверх экрана»
+    int g_mpage = -1;     // открытая страница (−1 — список вкладки)
+    int g_cardPage = -1;  // DrawCard показывает только строки этой страницы (−1 — все строки раздела)
+    std::atomic<bool> g_islandRequest{ false }; // шестерёнка в островке попросила страницу «Островок»
+    bool TitleIn(const char* title, std::initializer_list<const char*> list) {
+        for (const char* t : list) if (!std::strcmp(t, title)) return true;
+        return false;
+    }
+    int MPageOf(const Item& item) {
+        switch (item.section) {
+        case General: return MGeneral;
+        case PhoneSync: return MPhone;
+        case SecurityLink: return MSecurity;
+        case WidgetsSection: return MWidgets;
+        case Appearance: return MLookMore;
+        case About: return MAbout;
+        case AiVoice:
+            return TitleIn(item.title, { "Модель распознавания", "Сама определять язык", "Голос", "Свой голос", "Скорость речи", "Пауза — конец фразы",
+                "Реакция на кашель и чих", "Высота нейроголоса", "Высота голосов Windows", "Голос простыми словами", "Распознавание простыми словами" }) ? MVoice : MAi;
+        case OverlayPage:
+            if (TitleIn(item.title, { "Островок Ани у края экрана" })) return MIsland;
+            if (TitleIn(item.title, { "Перевод области экрана", "Сочетание для перевода", "Переводить на", "Как переводить" })) return MTranslate;
+            if (TitleIn(item.title, { "Поиск по выделению", "Сочетание для поиска" })) return MSearch;
+            if (TitleIn(item.title, { "Круговое меню", "Открывать коротким нажатием", "Чем открывать круговое меню", "Что в круговом меню" })) return MPie;
+            return MLoad;
+        default: return MGeneral;
+        }
+    }
+    int MPageForSection(int section) {
+        switch (section) {
+        case PhoneSync: return MPhone;
+        case SecurityLink: return MSecurity;
+        case AiVoice: return MAi;
+        case OverlayPage: return -1; // «Поверх экрана» — список
+        case WidgetsSection: return MWidgets;
+        case Appearance: return MAppearance;
+        case About: return MAbout;
+        default: return MGeneral;
+        }
+    }
+    void ApplyMPage(int page, int tab) {
+        g_sectionDir = page >= 0 ? 1 : g_mpage < 0 ? (tab >= g_tab ? 1 : -1) : -1;
+        g_mpage = page;
+        g_tab = page >= MIsland ? 1 : page >= 0 ? 0 : tab;
+        if (page >= 0) g_section = g_page = kMPage[page].section;
+        g_contentAnim = 0.0f;
+        g_scrollTo = 0.0f;
+    }
+    // смена страницы: старая сначала уезжает вверх и гаснет (Motion::kFast), потом новая въезжает на 24 px с проявлением
+    bool g_navPending = false;
+    int g_navPage = -1, g_navTab = 0;
+    float g_leaveT = 0.0f;
+    void OpenMPage(int page, int tab) {
+        if (g_open && g_anim > 0.95f && !g_justOpened) {
+            if (!g_navPending && page == g_mpage && (page >= 0 || tab == g_tab)) return;
+            g_navPage = page; g_navTab = tab;
+            if (!g_navPending) g_leaveT = 0.0f;
+            g_navPending = true;
+        } else { g_navPending = false; ApplyMPage(page, tab); }
+    }
+
     // ---------------------------------------------------------------- поиск
     std::wstring Lower(const char* text) { return Text::LowerRu(Text::ToWide(text)); }
 
@@ -1783,11 +2067,20 @@ namespace {
     }
 
     // ---------------------------------------------------------------- части страницы
+    // разделы-гармошка (её выбор, вариант A): каждый раздел сворачивается стрелочкой в шапке
+    unsigned SectionMask() { return static_cast<unsigned>(std::strtoul(Config::Value("settings", "collapsed", "0").c_str(), nullptr, 10)); }
+    bool SectionCollapsed(int s) { return (SectionMask() >> s) & 1u; }
+    void SetSectionCollapsed(int s, bool on) {
+        const unsigned m = on ? SectionMask() | (1u << s) : SectionMask() & ~(1u << s);
+        Config::SetValue("settings", "collapsed", std::to_string(m));
+    }
+
     void DrawSidebar(ImDrawList* dl, ImVec2 pos, float width) {
-        const float itemHeight = Px(37), pad = Px(7);
+        const bool minimal = Theme::Aurora(); // «компактный минимализм»: без панели, эмодзи, выбранный — мягкая подложка акцента
+        const float itemHeight = minimal ? Px(38) : Px(34), pad = minimal ? 0.0f : Px(7);
         const bool compact = width < Px(120);
         const ImVec2 max(pos.x + width, pos.y + pad * 2 + itemHeight * static_cast<float>(kSections));
-        GlassPanel(dl, pos, max, Px(20));
+        if (!minimal) GlassPanel(dl, pos, max, Px(20));
 
         { // плашка выбора перетекает между пунктами и слегка вытягивается на ходу
             static float s_y = -1.0f;
@@ -1796,8 +2089,9 @@ namespace {
             s_y += (target - pos.y - s_y) * Theme::Ease(dt, 13.0f);
             const float distance = std::fabs(target - pos.y - s_y), y = pos.y + s_y, stretch = std::min(distance * 0.35f, itemHeight * 0.45f);
             const ImVec2 a(pos.x + pad, y - stretch * 0.5f), b(pos.x + width - pad, y + itemHeight - Px(4) + stretch * 0.5f);
-            if (!g_query[0]) {
-                Theme::Pick(dl, a, b, Px(10), 1.0f, true);
+            if (!g_query[0] && minimal) dl->AddRectFilled(a, b, Theme::AccentSoft(), Px(10));
+            else if (!g_query[0]) {
+                dl->AddRectFilled(a, b, Theme::Overlay(14), Px(8)); // «минимализм»: тихая подложка без рамки
                 dl->AddRectFilled(ImVec2(a.x + Px(1), a.y + Px(10)), ImVec2(a.x + Px(4), b.y - Px(10)), Theme::Accent().WithAlpha(1.0f), Px(2));
             }
         }
@@ -1810,6 +2104,8 @@ namespace {
                 g_section = i;
                 g_query[0] = '\0';
                 g_scrollToSection = i;
+                if (SectionCollapsed(i)) SetSectionCollapsed(i, false); // выбрали в меню — раздел раскрывается
+                if (minimal && g_page != i) { g_page = i; g_contentAnim = 0.35f; g_sectionDir = 1; g_scrollTo = 0.0f; }
                 g_holdSectionUntil = ImGui::GetTime() + 0.8;
             }
             const bool hovered = ImGui::IsItemHovered();
@@ -1821,25 +2117,35 @@ namespace {
             s_pick[i] += ((selected ? 1.0f : 0.0f) - s_pick[i]) * k;
             const float fill = std::max(s_pick[i] * 22.0f, s_hover[i] * 12.0f);
             if (fill > 0.5f) dl->AddRectFilled(a, b, Theme::Overlay(static_cast<int>(s_hover[i] * 12.0f)), Px(10));
-            const ImU32 color = selected ? Theme::kInk : Theme::kInkMuted;
+            const ImU32 color = selected ? Theme::kInk : minimal ? Theme::InkSoft2() : Theme::kInkMuted;
             const float cy = (a.y + b.y) * 0.5f;
+            if (minimal) {
+                const float e = Px(18);
+                Glyphs::Tone tone;
+                const Glyphs::Id gid = Glyphs::ForTitle(kInfo[i].name, &tone);
+                Glyphs::Draw(dl, gid, ImVec2(a.x + Px(11) + e * 0.5f, cy), e, Theme::Tone(tone).WithAlpha(1.0f), Theme::SurfaceSolid());
+                const float fs = Px(15);
+                dl->AddText(selected ? Theme::semibold : Theme::body, fs, ImVec2(a.x + Px(40), cy - fs * 0.6f), color, Lang::Tr(kInfo[i].name));
+                if (i == PhoneSync) dl->AddCircleFilled(ImVec2(b.x - Px(14), cy), Px(3), Theme::Accent().WithAlpha(0.8f));
+                continue;
+            }
             Widgets::DrawIcon(dl, kInfo[i].icon, ImVec2(compact ? (a.x + b.x) * 0.5f : a.x + Px(20), cy), Px(15), color);
             if (compact) {
-                if (hovered) ImGui::SetTooltip("%s", kInfo[i].name);
+                if (hovered) Widgets::Tooltip("%s", kInfo[i].name);
             } else {
                 ImFont* font = Theme::semibold; // одинаковый размер: длинные названия не вылезают за плашку
                 Widgets::Text(dl, font, ImVec2(a.x + Px(38), cy - font->LegacySize * 0.55f), color, kInfo[i].name);
                 if (i == PhoneSync) { // точка-метка «в разработке» у правого края пункта меню
                     const ImVec2 c(b.x - Px(14), cy);
                     dl->AddCircleFilled(c, Px(3.5f), Theme::Accent().WithAlpha(0.9f));
-                    if (hovered) ImGui::SetTooltip("%s", Lang::Tr("В разработке"));
+                    if (hovered) Widgets::Tooltip("%s", Lang::Tr("В разработке"));
                 }
             }
         }
     }
 
     bool DrawSearchField(ImDrawList* dl, ImVec2 pos, float width) {
-        const float height = Px(38);
+        const float height = Theme::Aurora() ? Px(46) : Px(38); // минимализм: поиск 46
         static bool s_active = false; // поле в фокусе (с прошлого кадра) — подсветить рамку
         const bool active = s_active;
         const ImVec2 max(pos.x + width, pos.y + height);
@@ -1853,13 +2159,67 @@ namespace {
         for (ImGuiCol col : { ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_Border })
             ImGui::PushStyleColor(col, IM_COL32(0, 0, 0, 0));
         if (g_justOpened) ImGui::SetKeyboardFocusHere();
-        const bool changed = ImGui::InputTextWithHint("##settingsSearch", "поиск настроек…", g_query, sizeof(g_query));
+        if (Theme::Aurora()) ImGui::PushFont(Theme::body, Px(15));
+        const bool changed = ImGui::InputTextWithHint("##settingsSearch", Theme::Aurora() ? Lang::Tr("Найти настройку — например, «голос» или «тема»") : "поиск настроек…", g_query, sizeof(g_query));
+        if (Theme::Aurora()) ImGui::PopFont();
         s_active = ImGui::IsItemActive();
         ImGui::PopStyleColor(4);
         return changed;
     }
 
     // Текст по центру с переносом по словам; возвращает высоту
+    // Разделы — плитками над карточкой: значок, название и одна строка о разделе. Нажала — ниже раскрывается этот раздел
+    constexpr float kTileH = 46, kTileGap = 5;
+    float TilesHeight(float) { return kSections * Px(kTileH) + (kSections - 1) * Px(kTileGap); }
+    void DrawSectionTiles(ImDrawList* dl, ImVec2 pos, float width) {
+        const bool compact = width < Px(140);
+        const float tw = width, th = Px(kTileH), gap = Px(kTileGap), dt = ImGui::GetIO().DeltaTime;
+        static float s_hover[kSections] = {}, s_pick[kSections] = {};
+        for (int i = 0; i < kSections; ++i) {
+            const ImVec2 a(pos.x, pos.y + i * (th + gap)), b(a.x + tw, a.y + th);
+            ImGui::SetCursorScreenPos(a);
+            ImGui::PushID(i);
+            if (ImGui::InvisibleButton("##tile", ImVec2(tw, th))) {
+                g_holdSectionUntil = ImGui::GetTime() + 0.8;
+                g_section = i;
+                g_query[0] = '\0';
+                g_scrollToSection = i;
+                if (SectionCollapsed(i)) SetSectionCollapsed(i, false); // выбрали в меню — раздел раскрывается
+            }
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            const bool selected = i == g_section && !g_query[0];
+            const float k = Theme::Ease(dt, 9.0f);
+            s_hover[i] += ((hovered ? 1.0f : 0.0f) - s_hover[i]) * k;
+            s_pick[i] += ((selected ? 1.0f : 0.0f) - s_pick[i]) * k;
+            const float lift = s_hover[i] * Px(3);
+            const ImVec2 ra(a.x + lift, a.y), rb(b.x + lift, b.y); // при наведении чуть выезжает вправо
+            GlassPanel(dl, ra, rb, Px(13));
+            if (s_pick[i] > 0.02f) Theme::Pick(dl, ra, rb, Px(13), s_pick[i], true);
+            if (s_hover[i] > 0.02f) dl->AddRectFilled(ra, rb, Theme::Overlay(static_cast<int>(s_hover[i] * 10.0f)), Px(13));
+            // значок — в плашке цвета логотипа
+            const float box = Px(28), bx = compact ? (ra.x + rb.x) * 0.5f - box * 0.5f : ra.x + Px(8), by = (ra.y + rb.y) * 0.5f - box * 0.5f;
+            if (compact && hovered) Widgets::Tooltip("%s", kInfo[i].name);
+            const Theme::Color accent = Theme::Accent();
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + box, by + box), accent.WithAlpha(0.18f + 0.62f * s_pick[i]), Px(9));
+            Widgets::DrawIcon(dl, kInfo[i].icon, ImVec2(bx + box * 0.5f, by + box * 0.5f), Px(14), selected ? IM_COL32(255, 255, 255, 255) : Theme::kInk);
+            const float tx = bx + box + Px(9), maxW = rb.x - tx - Px(12);
+            if (compact) continue;
+            ImGui::PushClipRect(ImVec2(tx, ra.y), ImVec2(rb.x - Px(8), rb.y), true);
+            const float nameSize = Theme::semibold->LegacySize * 0.86f, aboutSize = Theme::body->LegacySize * 0.78f; // мельче — плитки компактнее
+            dl->AddText(Theme::semibold, nameSize, ImVec2(tx, ra.y + Px(6)), Theme::kInk, Lang::Tr(kInfo[i].name));
+            std::wstring about = Text::ToWide(Lang::Tr(kInfo[i].about)); // не влезает — с многоточием
+            const auto width = [&](const std::string& s) { return Theme::body->CalcTextSizeA(aboutSize, FLT_MAX, 0.0f, s.c_str()).x; };
+            if (width(Text::ToUtf8(about)) > maxW) {
+                while (!about.empty() && width(Text::ToUtf8(about) + "…") > maxW) about.pop_back();
+                while (!about.empty() && (about.back() == L' ' || about.back() == L',')) about.pop_back();
+                about += L"…";
+            }
+            dl->AddText(Theme::body, aboutSize, ImVec2(tx, ra.y + Px(24)), Theme::kInkMuted, Text::ToUtf8(about).c_str());
+            ImGui::PopClipRect();
+        }
+    }
+
     float CenteredText(ImDrawList* dl, ImFont* font, float centerX, float top, float maxWidth, ImU32 color, const std::string& text) {
         std::vector<std::string> lines(1);
         size_t at = 0;
@@ -1883,53 +2243,70 @@ namespace {
     void DrawSpeechStore(float width) { DrawModelRows(ModelStore::SpeechFirst(), ModelStore::SpeechCount(), width); }
     void DrawModelRows(int first, int count, float width) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float rowWidth = std::min(width, Px(720));
+        // карточки сеткой по её рисунку: на широком экране — по две в ряд, на узком — одна
+        const float gapX = Px(8);
+        const int cols = width >= Px(560) ? 2 : 1; // его просьба 28.11: выбор поменьше — две колонки раньше, строки ниже
+        const float rowWidth = (width - gapX * (cols - 1)) / cols;
         const ImVec2 start = ImGui::GetCursorScreenPos();
         const auto progress = ModelStore::Now();
         const std::string active = Ai::ActiveModel();
+        // компактно (её просьба): одна строка — название, размер и кнопка; описание — подсказкой при наведении
+        const float rowH = Px(34);
         float y = start.y;
         for (int i = first; i < first + count; ++i) {
             const auto& model = ModelStore::Get(i);
-            const float buttonW = Px(150);
-            const float aboutW = rowWidth - Px(32) - buttonW;
-            const float aboutH = Theme::mono->CalcTextSizeA(Theme::mono->LegacySize, FLT_MAX, aboutW, model.about).y;
-            const float rowH = std::max(Px(88), Px(10) + Theme::title->LegacySize * 1.35f + aboutH + Px(22));
-            const ImVec2 a(start.x, y), b(start.x + rowWidth, y + rowH);
+            const int col = (i - first) % cols;
+            const float x = start.x + col * (rowWidth + gapX);
+            const ImVec2 a(x, y), b(x + rowWidth, y + rowH);
             const bool speech = std::string(model.id) == "speech";
             const bool used = speech ? Config::Value("ears", "model", "ggml-small.bin") == model.files[0].name : active == model.files[0].name;
-            dl->AddRectFilled(a, b, used ? Theme::Accent().WithAlpha(0.22f) : Theme::Overlay(10), Px(14));
-            if (used) dl->AddRect(a, b, Theme::Accent().WithAlpha(0.8f), Px(14), 0, Px(1.3f));
+            const bool hover = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            dl->AddRectFilled(a, b, used ? Theme::Accent().WithAlpha(0.20f) : Theme::Overlay(hover ? 14 : 8), Px(9));
+            if (used) dl->AddRect(a, b, Theme::Accent().WithAlpha(0.7f), Px(9), 0, Px(1.0f));
             char size[32];
-            snprintf(size, sizeof(size), "%.1f ГБ", ModelStore::SizeOf(i) / 1073741824.0);
-            Widgets::Text(dl, Theme::title, ImVec2(a.x + Px(16), a.y + Px(10)), Theme::kInk, (std::string(Lang::Tr(model.name)) + " · " + size).c_str());
-            dl->AddText(Theme::mono, Theme::mono->LegacySize, ImVec2(a.x + Px(16), a.y + Px(10) + Theme::title->LegacySize * 1.35f), Theme::kInkMuted, Lang::Tr(model.about), nullptr, aboutW);
+            snprintf(size, sizeof(size), "%.1f %s", ModelStore::SizeOf(i) / 1073741824.0, Lang::Tr("ГБ"));
+            const std::string name = Lang::Tr(model.name);
+            const float ty = a.y + (rowH - Theme::semibold->LegacySize) * 0.5f;
+            Widgets::Text(dl, Theme::semibold, ImVec2(a.x + Px(12), ty), Theme::kInk, name.c_str());
+            Widgets::Text(dl, Theme::semibold, ImVec2(a.x + Px(22) + Widgets::TextSize(Theme::semibold, name.c_str()).x, ty), Theme::kInkMuted, size);
+            if (hover && !ImGui::IsAnyItemHovered()) Widgets::Tooltip("%s", Lang::Tr(model.about));
             ImGui::PushID(i);
-            const float buttonX = b.x - buttonW + Px(10);
-            ImGui::SetCursorScreenPos(ImVec2(buttonX, a.y + Px(14)));
+            const char* label = progress.running && progress.index == i ? "отмена" : used ? "работает" : ModelStore::Installed(i) ? "включить" : "скачать";
+            const float bw = Widgets::TextSize(Theme::semibold, Lang::Tr(label)).x + Px(24);
+            // своя кнопка: ровно по центру строки и внутри карточки (стандартная маленькая была выше и вылезала за край)
+            auto rowButton = [&](const char* text, bool disabled = false) {
+                const char* tr = Lang::Tr(text);
+                const ImVec2 ts = Widgets::TextSize(Theme::semibold, tr);
+                const float w2 = ts.x + Px(18), h2 = Px(24);
+                const ImVec2 p(b.x - w2 - Px(5), a.y + (rowH - h2) * 0.5f);
+                ImGui::SetCursorScreenPos(p);
+                const bool clicked = ImGui::InvisibleButton(text, ImVec2(w2, h2)) && !disabled;
+                const bool bh = ImGui::IsItemHovered() && !disabled;
+                if (bh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                dl->AddRectFilled(p, ImVec2(p.x + w2, p.y + h2), Theme::Overlay(bh ? 30 : 18), Px(7));
+                Widgets::Text(dl, Theme::semibold, ImVec2(p.x + (w2 - ts.x) * 0.5f, p.y + (h2 - ts.y) * 0.5f), disabled ? Theme::kInkMuted : Theme::kInk, tr);
+                return clicked;
+            };
             if (progress.running && progress.index == i) {
                 const float k = progress.total ? static_cast<float>(progress.done) / static_cast<float>(progress.total) : 0.0f;
+                dl->AddRectFilled(ImVec2(a.x + Px(12), b.y - Px(5)), ImVec2(b.x - Px(12), b.y - Px(3)), Theme::Overlay(24), Px(1));
+                dl->AddRectFilled(ImVec2(a.x + Px(12), b.y - Px(5)), ImVec2(a.x + Px(12) + (rowWidth - Px(24)) * k, b.y - Px(3)), Theme::Accent().WithAlpha(1.0f), Px(1));
                 char percent[16];
                 snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(k * 100.0f));
-                const float barW = rowWidth - Px(32), barY = b.y - Px(14);
-                dl->AddRectFilled(ImVec2(a.x + Px(16), barY), ImVec2(a.x + Px(16) + barW, barY + Px(6)), Theme::Overlay(24), Px(3));
-                dl->AddRectFilled(ImVec2(a.x + Px(16), barY), ImVec2(a.x + Px(16) + barW * k, barY + Px(6)), Theme::Accent().WithAlpha(1.0f), Px(3));
-                ImGui::TextUnformatted(percent);
-                ImGui::SameLine();
-                if (ImGui::SmallButton("отмена")) ModelStore::Cancel();
+                Widgets::Text(dl, Theme::semibold, ImVec2(b.x - bw - Px(16) - Widgets::TextSize(Theme::semibold, percent).x, ty), Theme::kInkSoft, percent);
+                if (rowButton("отмена")) ModelStore::Cancel();
             } else if (used) {
-                ImGui::TextUnformatted("работает");
+                Widgets::Text(dl, Theme::semibold, ImVec2(b.x - bw - Px(2), ty), Theme::Accent().Mix({ 255, 255, 255 }, 0.4f).WithAlpha(1.0f), Lang::Tr("работает"));
             } else if (ModelStore::Installed(i)) {
-                if (ImGui::Button("включить")) {
+                if (rowButton("включить")) {
                     if (speech) { Config::SetValue("ears", "model", model.files[0].name); Ears::ReloadModel(); }
                     else { Config::Update([&](Settings& s) { s.model = ModelStore::Path(i); }); Ai::Restart(); }
                 }
             } else {
-                ImGui::BeginDisabled(progress.running);
-                if (ImGui::Button("скачать")) ModelStore::Download(i);
-                ImGui::EndDisabled();
+                if (rowButton("скачать", progress.running)) ModelStore::Download(i);
             }
             ImGui::PopID();
-            y += rowH + Px(8);
+            if (col == cols - 1 || i == first + count - 1) y += rowH + Px(4);
         }
         if (!progress.status.empty() && progress.index >= first && progress.index < first + count) {
             ImGui::SetCursorScreenPos(ImVec2(start.x, y));
@@ -1937,7 +2314,7 @@ namespace {
             y += ImGui::GetTextLineHeightWithSpacing();
         }
         ImGui::SetCursorScreenPos(start);
-        ImGui::Dummy(ImVec2(rowWidth, y - start.y));
+        ImGui::Dummy(ImVec2(width, y - start.y));
     }
 
     void DrawTourAgain(float) { if (ImGui::Button("показать обучение")) Tour::Start(); }
@@ -1999,7 +2376,7 @@ namespace {
             { "Здесь её имя и то, как она обращается к тебе.", "Имя помощницы", nullptr, nullptr },
             { "Хочешь, чтобы она реагировала только на кнопку, а не на имя? Выключи это.", "Слушать всегда", nullptr, nullptr } };
         static const GuideRow kAppearance[] = {
-            { "Самое простое — выбрать готовый вид: тетрадка с рисунками.", "Тетрадь с рисунками", nullptr, nullptr },
+            { "Самое простое — выбрать тему, например «Домашний уют».", "Тема", nullptr, nullptr },
             { "Или поставить свою картинку на фон.", "Свои обои", nullptr, nullptr },
             { "Мелкий текст? Сделай всё крупнее.", "Размер интерфейса", nullptr, nullptr } };
         static const GuideRow kVoice[] = {
@@ -2024,9 +2401,7 @@ namespace {
             { "3. Он спросит имя. Напиши любое, например ZAVIRIA.", nullptr, nullptr, nullptr },
             { "4. Потом спросит ник. В конце обязательно bot, например sasha_zaviria_bot. Занят — придумай другой.", nullptr, nullptr, nullptr },
             { "5. Придёт сообщение с длинным кодом вида 123456:ABC… Скопируй код и вставь сюда:", "Токен бота", nullptr, nullptr },
-            { "6. Открой бота, который скажет твой номер, и нажми «Запустить».", nullptr, "https://t.me/userinfobot", "userinfobot" },
-            { "7. Скопируй цифры рядом с Id и вставь сюда:", "Кому можно", nullptr, nullptr },
-            { "8. Открой своего бота и нажми «Запустить». Всё! Слева от поля ввода появится кнопка «Пульт».", nullptr, nullptr, nullptr },
+            { "6. Нажми «Войти через Telegram» и подтверди вход. Всё! Слева от поля ввода появится кнопка «Пульт».", "Аккаунт Telegram", nullptr, nullptr },
             { "Код бота — как пароль. Никому его не показывай.", nullptr, nullptr, nullptr } };
         static const GuideRow kDiscord[] = {
             { "1. Открой страницу Discord и войди в свой аккаунт.", nullptr, "https://discord.com/developers/applications", "страницу Discord" },
@@ -2208,6 +2583,22 @@ namespace {
         return false;
     }
 
+    // Вторичные настройки: на странице раздела прячутся под строку «Дополнительно» в конце (поиск находит их как обычно).
+    bool IsSecondary(const char* title) {
+        static const char* kTitles[] = {
+            "Обучение", "Запускать сразу в фоне", "Поисковик", "Поиск файлов", "Контроль памяти", "Управление процессами",
+            "Токен бота", "Кому можно", "Код для опасных команд", "Уведомления в телеграме", "Блокировать при «Выключить»",
+            "Показывать музыку", "Показывать видео", "Телеграм: по шагам",
+            "Отвечать через облако", "Адрес API", "Ключ API", "Модель в облаке", "Проверить облако", "Освобождать видеокарту",
+            "Точный режим: температура", "База знаний", "Во время игры",
+            "Свой голос", "Пауза — конец фразы", "Реакция на кашель и чих", "Сама определять язык",
+            "Валюта курсов", "Вид виджетов", "Как переводить", "Открывать коротким нажатием",
+            "Настройки по умолчанию", "Журнал", "Удалить программу", "Внешний вид файлом", "Подложка под кнопками окна" };
+        for (const char* t : kTitles) if (!std::strcmp(t, title)) return true;
+        return false;
+    }
+    bool g_moreOpen[32] = {}; // «Дополнительно» раскрыто на странице (по номеру страницы)
+
     // видимая полоса списка карточек: края в ней растворяются (Theme::FadeEdges)
     float g_viewTop = 0.0f, g_viewBottom = 0.0f;
 
@@ -2278,7 +2669,7 @@ namespace {
     const char* GroupTitle(const char* title) {
         struct Pair { const char* item; const char* group; };
         static const Pair kGroups[] = {
-            { "Имя помощницы", "Помощница" }, { "Версия", "Обновления" }, { "Запускать вместе с Windows", "Запуск" }, { "Поисковик", "Поиск" },
+            { "Имя помощницы", "Помощница" }, { "Версия", "Обновления" }, { "Запускать вместе с Windows", "Запуск" }, { "Поисковик", "Поиск" }, { "Контроль памяти", "Память" },
             { "Телеграм-бот", "Telegram" }, { "Показывать активность в Discord", "Discord" },
             { "Характер", "Поведение" }, { "Скачать нейросеть", "Нейросеть" }, { "Отвечать через облако", "Облачный ИИ" }, { "Модель распознавания", "Распознавание" }, { "Голос", "Озвучка" },
             { "Островок «Сейчас играет»", "Музыка" }, { "Окно нагрузки", "Нагрузка" },
@@ -2294,31 +2685,92 @@ namespace {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         // без большой карточки вокруг раздела: заголовок прямо на странице, под ним — островки групп (как в Telegram и Windows 11)
         // как у Astra: раздел — одна большая карточка, внутри строки через тонкие линии
-        const float pad = Px(28), inner = width - pad * 2;
+        const float pad = Theme::Aurora() ? Px(6) : Px(18), inner = width - pad * 2; // минимализм: группы — во всю ширину колонки
         const ImVec2 start = ImGui::GetCursorScreenPos();
 
-        dl->ChannelsSplit(2);
-        dl->ChannelsSetCurrent(1);
+        dl->ChannelsSplit(3); // 0 — карточка раздела, 1 — подложки плиток, 2 — содержимое
+        dl->ChannelsSetCurrent(2);
         ImGui::SetCursorScreenPos(ImVec2(start.x + pad, start.y + pad));
         ImGui::BeginGroup();
         const ImVec2 head = ImGui::GetCursorScreenPos();
         const float tile = Px(26);
         // шапка карточки: тонкий значок, жирный заголовок, под ним пояснение моноширинным
-        Widgets::DrawIcon(dl, kInfo[section].icon, ImVec2(head.x + tile * 0.5f, head.y + Theme::title->LegacySize * 0.5f), Px(17), Theme::kInkSoft);
-        Widgets::Text(dl, Theme::title, ImVec2(head.x + tile + Px(6), head.y - Px(2)), Theme::kInk, kInfo[section].name);
-        if (section == PhoneSync) {
+        const bool pageMode = g_page >= 0 && query.empty();
+        if (!pageMode) { // в разделе-странице название уже крупно сверху
+            Widgets::DrawIcon(dl, kInfo[section].icon, ImVec2(head.x + tile * 0.5f, head.y + Theme::title->LegacySize * 0.5f), Px(17), Theme::kInkSoft);
+            Widgets::Text(dl, Theme::title, ImVec2(head.x + tile + Px(6), head.y - Px(2)), Theme::kInk, kInfo[section].name);
+        }
+        if (section == PhoneSync && !pageMode && !Theme::Aurora()) { // в минимализме плашка уже стоит в строке — вторая наезжала на название
             const float nameW = Theme::title->CalcTextSizeA(Theme::title->LegacySize, FLT_MAX, 0.0f, Lang::Tr(kInfo[section].name)).x;
             SoonBadge(dl, ImVec2(head.x + tile + Px(16) + nameW, head.y + Px(2)), Theme::semibold);
         }
-        Widgets::Text(dl, Theme::mono, ImVec2(head.x, head.y + Theme::title->LegacySize + Px(8)), Theme::kInkMuted, kInfo[section].about);
+        // описание раздела под заголовком убрано — только название (её просьба: меньше подробностей)
         // редкие настройки прячутся за стрелочкой в шапке раздела
         if (false) { // «показать редкие настройки» убрано по её просьбе: редкие настройки больше не показываются
             ImGui::SetCursorScreenPos(ImVec2(head.x + inner - ImGui::GetFrameHeight(), head.y));
             Chevron(kInfo[section].name, &g_more[section]);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip(g_more[section] ? "скрыть редкие настройки" : "показать редкие настройки");
+            if (ImGui::IsItemHovered()) Widgets::Tooltip(g_more[section] ? "скрыть редкие настройки" : "показать редкие настройки");
         }
+        // «ИИ и голос»: галочка в шапке — нейросеть вкл/выкл; выключена — раздел свёрнут под стрелочку
+        static bool s_aiOpen = false;
+        bool aiCollapsed = false;
+        if (section == AiVoice && query.empty() && (g_cardPage < 0 || g_cardPage == MAi)) {
+            bool on = Ai::Enabled();
+            const float tw = Widgets::TextSize(Theme::semibold, Lang::Tr("нейросеть")).x;
+            // переключатель — сразу за заголовком раздела, а не у правого края (её просьба: ближе к словам)
+            const float nameW = Theme::title->CalcTextSizeA(Theme::title->LegacySize, FLT_MAX, 0.0f, Lang::Tr(kInfo[section].name)).x;
+            const ImVec2 tg(pageMode ? head.x : head.x + tile + Px(6) + nameW + Px(16), head.y);
+            if (Widgets::Toggle("##aiOn", tg, &on, Theme::Accent().WithAlpha(1.0f))) { Ai::SetEnabled(on); s_aiOpen = false; }
+            Widgets::Text(dl, Theme::semibold, ImVec2(ImGui::GetItemRectMax().x + Px(8), tg.y + Px(2)), on ? Theme::kInk : Theme::kInkMuted, "нейросеть");
+            (void)tw;
+            if (!on) {
+                ImGui::SetCursorScreenPos(ImVec2(head.x + inner - ImGui::GetFrameHeight(), head.y));
+                Chevron("##aiMore", &s_aiOpen);
+                if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", Lang::Tr(s_aiOpen ? "свернуть" : "показать настройки"));
+                aiCollapsed = !s_aiOpen;
+            }
+        }
+        // «Оверлей» и «Виджеты»: переключатель в шапке — включить или выключить весь раздел разом
+        if (((section == OverlayPage && g_cardPage < 0) || section == WidgetsSection) && query.empty()) {
+            const char* sec = section == OverlayPage ? "overlay" : "widgets";
+            const char* key = section == OverlayPage ? "all" : "show";
+            bool on = Config::Value(sec, key, "1") == "1";
+            const float nameW = Theme::title->CalcTextSizeA(Theme::title->LegacySize, FLT_MAX, 0.0f, Lang::Tr(kInfo[section].name)).x;
+            const ImVec2 tg(pageMode ? head.x : head.x + tile + Px(6) + nameW + Px(16), head.y);
+            if (Widgets::Toggle(section == OverlayPage ? "##allOverlay" : "##allWidgets", tg, &on, Theme::Accent().WithAlpha(1.0f))) {
+                Config::SetValue(sec, key, on ? "1" : "0");
+                if (section == OverlayPage) { Config::ForgetSection("overlay"); Overlay::Reload(); Notch::Reload(); } // круговое меню само перечитает раз в несколько секунд
+            }
+            Widgets::Text(dl, Theme::semibold, ImVec2(ImGui::GetItemRectMax().x + Px(8), tg.y + Px(2)), on ? Theme::kInk : Theme::kInkMuted,
+                          section == OverlayPage ? "все оверлеи" : "все виджеты");
+        }
+        bool sectionCollapsed = false;
+        if (query.empty() && g_page < 0 && !(section == AiVoice && !Ai::Enabled())) {
+            bool open = !SectionCollapsed(section);
+            const float nameW = Theme::title->CalcTextSizeA(Theme::title->LegacySize, FLT_MAX, 0.0f, Lang::Tr(kInfo[section].name)).x;
+            ImGui::SetCursorScreenPos(ImVec2(head.x, head.y - Px(2)));
+            ImGui::PushID(section);
+            if (ImGui::InvisibleButton("##sectionName", ImVec2(tile + Px(6) + nameW, Theme::title->LegacySize + Px(4)))) open = !open;
+            if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetCursorScreenPos(ImVec2(head.x + inner - ImGui::GetFrameHeight(), head.y));
+            Chevron("##sectionFold", &open);
+            if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", Lang::Tr(open ? "свернуть раздел" : "развернуть раздел"));
+            ImGui::PopID();
+            if (open == SectionCollapsed(section)) SetSectionCollapsed(section, !open);
+            sectionCollapsed = !open;
+            if (sectionCollapsed) { // сколько внутри — тихой подписью у стрелочки
+                int n = 0;
+                for (const Item& it : kItems) if (it.section == section && !IsAdvanced(it.title)) ++n;
+                char line[64];
+                snprintf(line, sizeof(line), Lang::Tr("%d настроек"), n);
+                const ImVec2 ts = Widgets::TextSize(Theme::semibold, line);
+                Widgets::Text(dl, Theme::semibold, ImVec2(head.x + inner - ImGui::GetFrameHeight() - Px(10) - ts.x, head.y + Px(3)), Theme::kInkMuted, line);
+            }
+        }
+        if (sectionCollapsed) aiCollapsed = true; // дальше — тот же путь, что у свёрнутого «ИИ и голос»: только шапка
         ImGui::SetCursorScreenPos(head);
-        ImGui::Dummy(ImVec2(inner, Theme::title->LegacySize + Theme::mono->LegacySize + Px(22)));
+        const bool headToggle = (section == AiVoice && (g_cardPage < 0 || g_cardPage == MAi)) || (section == OverlayPage && g_cardPage < 0) || section == WidgetsSection;
+        ImGui::Dummy(ImVec2(inner, pageMode && !headToggle ? 0.0f : Theme::title->LegacySize + Px(8)));
         const float gridLeft = head.x;
         float gridTop = ImGui::GetCursorScreenPos().y, gridRow = 0;
         int blockIndex = 0;
@@ -2330,94 +2782,255 @@ namespace {
         std::vector<Span> islands;
         float islandTop = -1.0f;
         auto closeIsland = [&](float bottomY) { if (islandTop >= 0.0f && bottomY > islandTop + 1.0f) islands.push_back({ islandTop, bottomY }); islandTop = -1.0f; };
-        const bool cozyLines = Theme::Cozy();
-        for (const Item& item : kItems) {
-            if (item.section != section || !Matches(item, query)) continue;
-            if (Collapsed(item.title) && query.empty() && &item - kItems != g_reveal) continue;
-            if (IsAdvanced(item.title)) continue; // редкие — убраны из интерфейса
+        const bool cozyLines = Theme::Cozy(); (void)cozyLines;
+        // Настройки — плитками слева направо: сверху название, под ним (или справа, у переключателей) управление.
+        // Подробности — только во всплывающей подсказке у названия. Широкие (списки, темы, модели) — на всю строку.
+        const bool minimal = Theme::Aurora(); // «компактный минимализм»: одна колонка спокойных строк, под названием — короткое пояснение
+        const int cols = minimal ? 1 : inner >= Px(900) ? 2 : 1; // плотными строками (её выбор): название слева, управление справа
+        const float tileGap = minimal ? Px(2) : Px(6), tileW0 = (inner - tileGap * (cols - 1)) / cols, tp = minimal ? Px(11) : Px(8); // плотно: меньше пустого места
+        static std::unordered_set<std::string> s_autoWide; // управление не влезло в плитку — эта настройка на всю строку
+        auto isWide = [&](const std::string& name) {
+            return s_autoWide.count(name) || name.find("простыми словами") != std::string::npos || name.find("по шагам") != std::string::npos || name == "Как это работает" || name == "Скачать нейросеть" ||
+                   name == "Модель распознавания" || name == "Свой голос" || name == "Любимый цвет" || name == "Полная кастомизация" || 
+                   name == "Окно нагрузки" || name == "Где островок" || name == "Часто настраиваешь" || name == "Управление телефоном" || name == "Что в круговом меню";
+        };
+        // Порядок строк: основные, затем строка «Дополнительно · N», под ней (если раскрыта) вторичные.
+        // Подсвеченную («где эта настройка?») вторичную раскрываем сами.
+        std::vector<const Item*> order;
+        int moreAt = -1, moreCount = 0;
+        const int morePage = std::clamp(g_cardPage, 0, 31);
+        {
+            const bool splitMore = minimal && g_cardPage >= 0 && query.empty();
+            std::vector<const Item*> later;
+            for (const Item& it : kItems) {
+                if (it.section != section || !Matches(it, query) || (g_cardPage >= 0 && MPageOf(it) != g_cardPage)) continue;
+                if (Collapsed(it.title) && query.empty() && &it - kItems != g_reveal) continue;
+                if (IsAdvanced(it.title)) continue;
+                if (splitMore && IsSecondary(it.title)) { later.push_back(&it); if (&it - kItems == g_reveal) g_moreOpen[morePage] = true; }
+                else order.push_back(&it);
+            }
+            if (!later.empty()) {
+                moreAt = static_cast<int>(order.size());
+                moreCount = static_cast<int>(later.size());
+                if (g_moreOpen[morePage]) order.insert(order.end(), later.begin(), later.end());
+            }
+        }
+        // заранее: сколько плиток в каждом ряду — неполный ряд растягивается на всю ширину, без пустого места справа
+        std::unordered_map<const Item*, float> rowWidth;
+        {
+            std::vector<const Item*> row;
+            auto close = [&] { for (const Item* it : row) rowWidth[it] = (inner - tileGap * (row.size() - 1)) / row.size(); row.clear(); };
+            for (size_t oi = 0; oi < order.size(); ++oi) {
+                const Item& item = *order[oi];
+                if (static_cast<int>(oi) == moreAt) close();
+                if (query.empty() && GroupTitle(item.title)) close();
+                if (isWide(item.title)) { close(); continue; }
+                row.push_back(&item);
+                if (static_cast<int>(row.size()) == cols) close();
+            }
+            close();
+        }
+        int col = 0;
+        float rowMax = 0.0f;
+        int compactCol = 0; // компактные строки: колонка в сетке (0 — новая строка сетки)
+        const int compactCols = minimal && inner >= Px(600) ? 2 : 1;
+        const float compactH = Px(40), compactGap = Px(6);
+        auto closeCompact = [&] { if (compactCol > 0) { gridTop += compactH + compactGap; compactCol = 0; } };
+        struct Pending { ImVec2 a; float w; bool over; };
+        std::vector<Pending> pending;
+        auto flushRow = [&]() {
+            if (pending.empty() && col == 0) return;
+            dl->ChannelsSetCurrent(1);
+            for (const Pending& p : pending) {
+                if (p.over && !minimal) dl->AddRectFilled(p.a, ImVec2(p.a.x + p.w, p.a.y + rowMax), Theme::Overlay(10), Px(8)); // в минимализме подсветка своя, плавная // «минимализм»: подложка только под мышкой
+                dl->AddLine(ImVec2(p.a.x + Px(8), p.a.y + rowMax + Px(1)), ImVec2(p.a.x + p.w - Px(8), p.a.y + rowMax + Px(1)), Theme::Overlay(14), Px(1)); // строки — списком
+            }
+            dl->ChannelsSetCurrent(2);
+            pending.clear();
+            if (col > 0) gridTop += rowMax + tileGap;
+            col = 0; rowMax = 0.0f;
+        };
+        for (size_t oi = 0; oi <= order.size(); ++oi) {
+            if (aiCollapsed) break; // нейросеть выключена и раздел свёрнут
+            if (static_cast<int>(oi) == moreAt) { // строка «Дополнительно · N»: раскрывает вторичные настройки на месте
+                closeCompact();
+                flushRow();
+                closeIsland(gridTop);
+                gridTop += Px(14);
+                const ImVec2 m0(gridLeft, gridTop), m1(gridLeft + inner, gridTop + Px(40));
+                ImGui::SetCursorScreenPos(m0);
+                ImGui::PushID("##moreRow");
+                if (ImGui::InvisibleButton("##more", ImVec2(inner, Px(40)))) g_moreOpen[morePage] = !g_moreOpen[morePage];
+                const bool hot = ImGui::IsItemHovered();
+                ImGui::PopID();
+                if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                dl->ChannelsSetCurrent(1);
+                dl->AddRectFilled(m0, m1, Theme::Line(hot ? 0.9f : 0.45f), Px(12));
+                dl->ChannelsSetCurrent(2);
+                char label[96];
+                snprintf(label, sizeof(label), "%s · %d", Lang::Tr(g_moreOpen[morePage] ? "Скрыть дополнительные" : "Дополнительно"), moreCount);
+                const float fs = Px(14.5f);
+                dl->AddText(Theme::semibold, fs, ImVec2(m0.x + Px(18), (m0.y + m1.y) * 0.5f - fs * 0.6f), hot ? Theme::kInk : Theme::kInkSoft, label);
+                const ImVec2 c(m1.x - Px(22), (m0.y + m1.y) * 0.5f);
+                const float s = Px(4.5f), f = g_moreOpen[morePage] ? -1.0f : 1.0f;
+                dl->AddLine(ImVec2(c.x - s, c.y - s * 0.5f * f), ImVec2(c.x, c.y + s * 0.5f * f), Theme::kInkSoft, Px(1.6f));
+                dl->AddLine(ImVec2(c.x, c.y + s * 0.5f * f), ImVec2(c.x + s, c.y - s * 0.5f * f), Theme::kInkSoft, Px(1.6f));
+                gridTop = m1.y + Px(10);
+                blockIndex = 0; // первая вторичная группа — без лишнего отступа
+            }
+            if (oi == order.size()) break;
+            const Item& item = *order[oi];
             const bool glowing = &item - kItems == g_reveal;
             const std::string name = item.title;
-            const bool wide = name.find("простыми словами") != std::string::npos || name.find("по шагам") != std::string::npos || name == "Как это работает" || name == "Скачать нейросеть" ||
-                              name == "Модель распознавания" || name == "Свой голос" || name == "Полная кастомизация" || name == "Тема" || name == "Любимый цвет" || name == "Фон" || name == "Шрифт" ||
-                              name == "Кто в центре" || name == "Где островок" || name == "Рисунки на листе" || name == "Нейросеть" || name == "Голос" || name == "Характер" || name == "Свои указания" || name == "Что помнить обо мне" || name == "Часто настраиваешь" || name == "Управление телефоном" || name == "Что в круговом меню";
+            const bool wide = isWide(name);
+            const float tileW = rowWidth.count(&item) ? rowWidth[&item] : tileW0;
             if (query.empty())
                 if (const char* group = GroupTitle(item.title)) {
+                    closeCompact();
+                    flushRow();
                     closeIsland(gridTop);
-                    gridTop += blockIndex ? Px(18) : Px(4);
-                    // подпись группы — моноширинная, тихим цветом
+                    gridTop += blockIndex ? Px(10) : Px(2);
+                    if (Theme::Aurora()) { // «Аврора»: мелко, заглавными, с разрядкой
+                        gridTop += Px(6);
+                        Theme::GroupCaption(dl, ImVec2(gridLeft + Px(2), gridTop), Lang::Tr(group));
+                        gridTop += Theme::Mk(11) + Px(12);
+                    } else { // подпись группы — моноширинная, тихим цветом
                     const ImVec2 chip = Widgets::TextSize(Theme::mono, group);
                     Widgets::Text(dl, Theme::mono, ImVec2(gridLeft + Px(8), gridTop), Theme::Accent().Mix(Theme::Paper() ? Theme::Color{ 30, 18, 24 } : Theme::Color{ 255, 255, 255 }, Theme::Paper() ? 0.35f : 0.45f).WithAlpha(1.0f), group);
-                    gridTop += chip.y + Px(8);
+                    gridTop += chip.y + Px(5);
+                    }
                 }
             if (islandTop < 0.0f) islandTop = gridTop;
+            if (minimal && IsCompactRow(item.title)) { // компактно: значок 28 + название + переключатель; щелчок по всей строке
+                flushRow();
+                if (compactCol == 0) gridTop += Px(4);
+                const float cw = (inner - compactGap * (compactCols - 1)) / compactCols;
+                const ImVec2 c0(gridLeft + compactCol * (cw + compactGap), gridTop), c1(c0.x + cw, c0.y + compactH);
+                ImGui::PushID(item.title);
+                const bool cover = ImGui::IsMouseHoveringRect(c0, c1) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                static std::unordered_map<std::string, float> s_cellHot;
+                const float hot = Theme::Motion::To(s_cellHot[name], cover ? 1.0f : 0.0f, ImGui::GetIO().DeltaTime, Theme::Motion::kFast);
+                dl->ChannelsSetCurrent(1);
+                if (hot > 0.01f) dl->AddRectFilled(c0, c1, Theme::Line(0.6f * hot), Px(12));
+                dl->ChannelsSetCurrent(2);
+                Glyphs::Tone tone;
+                const Glyphs::Id gid = Glyphs::ForTitle(item.title, &tone);
+                Glyphs::Badge(dl, gid, tone, ImVec2(c0.x + Px(10) + Px(14), (c0.y + c1.y) * 0.5f), Px(28), Theme::Light() ? Theme::SurfaceSolid() : Theme::Background(0).Mix({ 255, 255, 255 }, 0.06f).WithAlpha(1.0f));
+                const std::string title = Text::Brand(item.title, Config::Get().assistant);
+                dl->AddText(Theme::semibold, Px(14), ImVec2(c0.x + Px(48), (c0.y + c1.y) * 0.5f - Px(8)), Theme::kInk, title.c_str());
+                if (cover && item.hint && *item.hint) Widgets::Tooltip("%s", Lang::Tr(item.hint));
+                Widgets::SetNextToggleHit(c0, c1);
+                ImGui::SetCursorScreenPos(ImVec2(c1.x - Px(12) - Px(34), (c0.y + c1.y) * 0.5f - Px(9)));
+                ImGui::BeginGroup();
+                item.draw(Px(34));
+                ImGui::EndGroup();
+                ImGui::PopID();
+                if (glowing) { glowMin = c0; glowMax = c1; }
+                if (++compactCol >= compactCols) { gridTop += compactH + compactGap; compactCol = 0; }
+                ++blockIndex;
+                continue;
+            }
+            closeCompact();
             static std::unordered_map<std::string, float> s_controlWidth, s_rowTall;
-            { // строки далеко за экраном не рисуем: страница длинная, а кадр должен быть лёгким
-                const float known = s_rowTall[name], top = ImGui::GetWindowPos().y, bottomEdge = top + ImGui::GetWindowHeight();
-                if (known > 0 && !glowing && (gridTop + known < top - Px(200) || gridTop > bottomEdge + Px(200))) {
-                    gridTop += known;
-                    ++blockIndex;
-                    continue;
-                }
-            }
-            const float rowPad = Px(9), side = Px(8);
-            const ImVec2 a(gridLeft, gridTop), b(gridLeft + inner, gridTop + s_rowTall[name]);
-            const bool over = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-            if (over) dl->AddRectFilled(a, b, Theme::Overlay(8), Px(12));
-            ImGui::PushID(item.title);
-            const float textWidth = wide ? inner - side * 2 : (item.inlineControl ? inner - std::min(inner * 0.44f, Px(344)) - side * 3 : inner * 0.5f - side * 2);
-            const std::string title = Text::Brand(item.title, Config::Get().assistant), hint = Lang::IsEnglish() ? std::string(Lang::Tr(item.hint)) : Text::Brand(item.hint, Config::Get().assistant);
-            float y = a.y + rowPad;
-            Widgets::Text(dl, Theme::title, ImVec2(a.x + side, y), Theme::kInk, FitLine(Theme::title, title, textWidth).c_str());
-            y += Theme::title->LegacySize + Px(2);
-            // у совсем понятных строк подпись не нужна — без неё чище
-            static const std::unordered_set<std::string> kNoHint = { "Язык", "Как тебя зовут", "Версия", "Автообновления", "Запускать вместе с Windows",
-                "Показывать виджеты", "Время", "Город", "Заметки", "Календарь", "Быстрые фразы", "Скорость речи", "Скорость анимации", "Шрифт", "Фон",
-                "Стекло", "Цвет фона", "Светлая или тёмная", "Показывать музыку", "Показывать видео", "Прозрачность окна нагрузки", "Журнал",
-                "Токен бота", "Ключ API", "Адрес API", "Модель в облаке", "Проверить облако", "Отвечать через облако", "Настроить островок", "Тема", "Любимый цвет" };
-            const std::string shortHint = kNoHint.count(item.title) ? std::string() : FitLine(Theme::mono, FirstSentence(hint), textWidth);
-            if (!shortHint.empty()) {
-                Widgets::Text(dl, Theme::mono, ImVec2(a.x + side, y + Px(2)), Theme::kInkMuted, shortHint.c_str());
-                if (ImGui::IsMouseHoveringRect(ImVec2(a.x, y), ImVec2(a.x + textWidth, y + Theme::semibold->LegacySize)) && shortHint.find("…") != std::string::npos) ImGui::SetTooltip("%s", hint.c_str());
-                y += Theme::mono->LegacySize + Px(4);
-            }
-            float bottom = y;
-            if (wide) {
-                ImGui::SetCursorScreenPos(ImVec2(a.x + side, y + Px(8)));
-                ImGui::BeginGroup();
-                item.draw(inner - side * 2);
-                ImGui::EndGroup();
-            } else if (item.inlineControl) {
+            if (wide) flushRow();
+            const float w = wide ? inner : tileW;
+            const ImVec2 a(gridLeft + (wide ? 0.0f : col * (tileW + tileGap)), gridTop);
+            float tall = s_rowTall[name];
+            const float viewTop = ImGui::GetWindowPos().y, viewBottom = viewTop + ImGui::GetWindowHeight();
+            const bool skip = tall > 0 && !glowing && (gridTop + tall < viewTop - Px(200) || gridTop > viewBottom + Px(200)); // далеко за экраном — не рисуем
+            if (!skip) {
+                const ImVec2 b(a.x + w, a.y + std::max(tall, wide ? tall : rowMax));
+                const bool over = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                ImGui::PushID(item.title);
+                const std::string title = Text::Brand(item.title, Config::Get().assistant), hint = Lang::IsEnglish() ? std::string(Lang::Tr(item.hint)) : Text::Brand(item.hint, Config::Get().assistant);
                 float& control = s_controlWidth[name];
-                ImGui::SetCursorScreenPos(ImVec2(a.x + inner - side - control, a.y + rowPad + Px(2)));
-                ImGui::BeginGroup();
-                item.draw(inner * 0.45f);
-                ImGui::EndGroup();
-                control = ImGui::GetItemRectSize().x;
-            } else {
-                const float controlWidth = inner * 0.5f - side; // кнопки и поля — правая половина, перенос по её ширине
-                ImGui::SetCursorScreenPos(ImVec2(a.x + inner - side - controlWidth, a.y + rowPad));
-                ImGui::BeginGroup();
-                item.draw(controlWidth);
-                ImGui::EndGroup();
-            }
-            bottom = std::max(bottom, ImGui::GetItemRectMax().y); 
-            ImGui::PopID();
-            const float tall = bottom + rowPad - a.y;
-            s_rowTall[name] = tall;
-            if (a.y > islandTop + 1.0f) { // разделитель между строками островка: тонкая линия с отступом, в «уюте» — карандаш
-                if (cozyLines) PencilLine(dl, a.x + side, a.x + inner - side, a.y, static_cast<float>(blockIndex));
-                else dl->AddLine(ImVec2(a.x + side + Px(4), a.y), ImVec2(a.x + inner - side - Px(4), a.y), Theme::Overlay(Theme::Paper() ? 14 : 16), Px(1));
-            }
-            if (glowing) {
-                glowMin = a; glowMax = ImVec2(a.x + inner, a.y + tall);
-                if (g_revealScroll) { // доехать, чтобы блок был в верхней трети
-                    g_scrollTo = ImGui::GetScrollY() + (a.y - ImGui::GetWindowPos().y) - ImGui::GetWindowHeight() * 0.3f;
-                    g_revealScroll = false;
+                const bool rightControl = item.inlineControl || !wide; // всё, что влезает, — справа от названия, одной строкой
+                const float iconW = minimal ? Px(52) : Px(34); // свой двухтонный значок; в минимализме — в кружке 40
+                {
+                    Glyphs::Tone tone;
+                    const Glyphs::Id gid = Glyphs::ForTitle(item.title, &tone);
+                    if (minimal) Glyphs::Badge(dl, gid, tone, ImVec2(a.x + Px(10) + Px(20), std::round(a.y + std::min(tall > 0 ? tall * 0.5f : Px(28), Px(28)))), Px(36),
+                                               Theme::Light() ? Theme::SurfaceSolid() : Theme::Background(0).Mix({ 255, 255, 255 }, 0.06f).WithAlpha(1.0f));
+                    else {
+                        const float lineMid = a.y + tp + (rightControl ? Px(5) : Px(2)) + Theme::semibold->LegacySize * 0.5f;
+                        Glyphs::Draw(dl, gid, ImVec2(a.x + tp + Px(10), lineMid), Px(20), Theme::Tone(tone).WithAlpha(1.0f), Theme::SurfaceSolid());
+                    }
+                }
+                const float titleW = (rightControl ? w - tp * 2 - control - Px(12) : w - tp * 2) - iconW;
+                const ImVec2 tpos(a.x + tp + iconW, a.y + tp);
+                float bottom = a.y + tp + Theme::semibold->LegacySize + Px(2);
+                if (minimal) { // название 15 px, под ним одна строка пояснения тише; строка под мышкой чуть подсвечена
+                    const auto fit = [](ImFont* f, float size, std::string s, float width) {
+                        while (s.size() > 1 && f->CalcTextSizeA(size, FLT_MAX, 0.0f, s.c_str()).x > width) {
+                            std::wstring ws = Text::ToWide(s);
+                            if (ws.size() < 2) break;
+                            ws.resize(ws.size() - 2);
+                            s = Text::ToUtf8(ws) + "…";
+                        }
+                        return s;
+                    };
+                    static std::unordered_map<std::string, float> s_rowHot; // наведение строки — плавно (Motion::kFast)
+                    const float hot = Theme::Motion::To(s_rowHot[name], over ? 1.0f : 0.0f, ImGui::GetIO().DeltaTime, Theme::Motion::kFast);
+                    if (hot > 0.01f && tall > 0) {
+                        dl->ChannelsSetCurrent(1);
+                        dl->AddRectFilled(ImVec2(a.x + Px(2), a.y + Px(2)), ImVec2(a.x + w - Px(2), a.y + tall - Px(2)), Theme::Line(0.55f * hot), Px(10));
+                        dl->ChannelsSetCurrent(2);
+                    }
+                    const float ts = Px(16), ss = Px(13.5f); // название 16, пояснение 13,5
+                    const std::string sub = hint.empty() ? std::string() : FirstSentence(hint);
+                    const float ty = sub.empty() ? a.y + Px(28) - ts * 0.6f : tpos.y;
+                    dl->AddText(Theme::semibold, ts, ImVec2(tpos.x, ty), Theme::kInk, fit(Theme::semibold, ts, title, titleW).c_str());
+                    if (!sub.empty()) dl->AddText(Theme::body, ss, ImVec2(tpos.x, ty + ts + Px(4)), Theme::kInkMuted, fit(Theme::body, ss, sub, titleW).c_str());
+                    if (!hint.empty() && sub != hint && ImGui::IsMouseHoveringRect(tpos, ImVec2(tpos.x + titleW, ty + ts + ss + Px(8))))
+                        Widgets::Tooltip("%s", hint.c_str());
+                    bottom = std::max(ty + ts + (sub.empty() ? Px(4) : ss + Px(6)), a.y + Px(56) - tp); // строка не ниже 56
+                } else {
+                Widgets::Text(dl, Theme::semibold, ImVec2(tpos.x, tpos.y + (rightControl ? Px(5) : Px(2))), over ? Theme::kInk : Theme::kInkSoft, FitLine(Theme::semibold, title, titleW).c_str()); // в строке — по середине управления
+                if (!hint.empty() && ImGui::IsMouseHoveringRect(tpos, ImVec2(tpos.x + titleW, tpos.y + Theme::semibold->LegacySize + Px(6))))
+                    Widgets::Tooltip("%s", hint.c_str()); // подробности — по наведению, а не текстом
+                }
+                if (rightControl) {
+                    ImGui::SetCursorScreenPos(ImVec2(a.x + w - (minimal ? Px(18) : tp) - control, minimal ? a.y + Px(28) - (item.inlineControl ? Px(9) : Px(17)) : a.y + tp + (item.inlineControl ? Px(3) : Px(-4)))); // по середине строки
+                    ImGui::BeginGroup();
+                    if (minimal) ImGui::PushFont(Theme::body, Px(Theme::kControlText)); // минимализм: текст в управлении — Theme::kControlText
+                    item.draw(item.inlineControl ? w * 0.5f : std::min(w * 0.5f, Px(320)));
+                    if (minimal) ImGui::PopFont();
+                    ImGui::EndGroup();
+                    { // ширина управления только растёт: если от места зависит перенос кнопок, строка иначе дрожит кадр за кадром
+                        const float measured = ImGui::GetItemRectSize().x;
+                        if (measured > control || measured < control - Px(80)) control = measured;
+                    }
+                    if (!wide && control > w - tp * 2 - Px(110)) s_autoWide.insert(name); // названию не остаётся места — на всю строку
+                    bottom = std::max(bottom, ImGui::GetItemRectMax().y);
+                } else {
+                    ImGui::SetCursorScreenPos(ImVec2(a.x + tp, bottom + Px(6)));
+                    ImGui::BeginGroup();
+                    if (minimal) ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+                    item.draw(w - tp * 2);
+                    if (minimal) ImGui::PopFont();
+                    ImGui::EndGroup();
+                    bottom = std::max(bottom, ImGui::GetItemRectMax().y);
+                    if (!wide && ImGui::GetItemRectMax().x > a.x + w - Px(2)) s_autoWide.insert(name);
+                }
+                ImGui::PopID();
+                tall = bottom + tp - a.y;
+                s_rowTall[name] = tall;
+                if (wide && over && !minimal) { dl->ChannelsSetCurrent(1); dl->AddRectFilled(a, ImVec2(a.x + w, a.y + tall), Theme::Overlay(10), Px(10)); dl->ChannelsSetCurrent(2); }
+                else pending.push_back({ a, w, over });
+                if (glowing) {
+                    glowMin = a; glowMax = ImVec2(a.x + w, a.y + tall);
+                    if (g_revealScroll) { // доехать, чтобы блок был в верхней трети
+                        g_scrollTo = ImGui::GetScrollY() + (a.y - ImGui::GetWindowPos().y) - ImGui::GetWindowHeight() * 0.3f;
+                        g_revealScroll = false;
+                    }
                 }
             }
-            gridTop += tall;
+            if (wide) gridTop += tall + tileGap;
+            else { rowMax = std::max(rowMax, tall); if (++col >= cols) flushRow(); }
             ++blockIndex;
         }
+        closeCompact();
+        flushRow();
         closeIsland(gridTop);
         {
             ImGui::SetCursorScreenPos(ImVec2(gridLeft, gridTop + gridRow + Px(10)));
@@ -2427,8 +3040,15 @@ namespace {
 
         const ImVec2 cardMax(start.x + width, ImGui::GetItemRectMax().y + pad - Px(14));
         dl->ChannelsSetCurrent(0);
-        GlassPanel(dl, start, cardMax, Px(28), true); // одна большая карточка на раздел
-        (void)islands;
+        // вариант A: у каждой группы свой островок (как в Telegram), без большой карточки вокруг раздела
+        for (const Span& s : islands)
+            if (!minimal) Theme::Plate(dl, ImVec2(gridLeft - Px(6), s.top - Px(4)), ImVec2(gridLeft + inner + Px(6), s.bottom - Px(2)), Theme::Surface(0.9f), Px(16));
+            else {
+                const ImVec2 g0(gridLeft - Px(6), s.top - Px(4)), g1(gridLeft + inner + Px(6), s.bottom - Px(2));
+                dl->AddRectFilled(g0, g1, Theme::Light() ? Theme::SurfaceSolid() : IM_COL32(255, 255, 255, 11), Px(20));
+                dl->AddRect(g0, g1, Theme::Line(Theme::Light() ? 0.9f : 1.0f), Px(20), 0, Px(1));
+            }
+        (void)&GlassPanel;
         if (glowMax.x > glowMin.x) { // оранжевое свечение: пульсирует и плавно гаснет
             const float t = g_revealTime;
             const float fade = std::min(1.0f, t * 4.0f) * std::clamp((kRevealSeconds - t) / 1.5f, 0.0f, 1.0f);
@@ -2441,6 +3061,203 @@ namespace {
         }
         dl->ChannelsMerge();
         ImGui::SetCursorScreenPos(ImVec2(start.x, cardMax.y + Px(16)));
+        ImGui::Dummy(ImVec2(width, 0));
+    }
+
+    // ---------------------------------------------------------------- главная настроек (её выбор — вариант F):
+    // сверху быстрые плитки-переключатели, как шторка телефона, ниже — разделы островком с цветными значками и подсказкой, что внутри
+    // item — где эта настройка (ПКМ по плитке открывает раздел и подсвечивает её); section — если отдельной строки нет
+    struct QuickTile { const char* name; Icon icon; bool (*get)(); void (*set)(bool); const char* item; int section; };
+    bool IniOn(const char* s, const char* k, const char* d) { return Config::Value(s, k, d) == "1"; }
+    const QuickTile kQuick[] = {
+        { "Нейросеть", Icon::Spark, [] { return Ai::Enabled(); }, [](bool on) { Ai::SetEnabled(on); }, "Нейросеть", AiVoice },
+        { "Слушать всегда", Icon::Wave, [] { return Config::Get().wakeWord; }, [](bool on) { Config::Update([&](Settings& x) { x.wakeWord = on; }); }, nullptr, -1 },
+        { "Островок", Icon::Layers, [] { return IniOn("overlay", "notch", "1"); }, [](bool on) { Config::SetValue("overlay", "notch", on ? "1" : "0"); Overlay::Reload(); }, "Островок Ани у края экрана", OverlayPage },
+        { "Окно нагрузки", Icon::Grid, [] { return IniOn("overlay", "res", "0"); }, [](bool on) { Config::SetValue("overlay", "res", on ? "1" : "0"); Overlay::Reload(); }, "Окно нагрузки", OverlayPage },
+        { "Круговое меню", Icon::Spark, [] { return IniOn("pie", "enabled", "1"); }, [](bool on) { Config::SetValue("pie", "enabled", on ? "1" : "0"); }, "Круговое меню", OverlayPage },
+        { "Виджеты", Icon::Home, [] { return IniOn("widgets", "show", "1"); }, [](bool on) { Config::SetValue("widgets", "show", on ? "1" : "0"); }, nullptr, WidgetsSection },
+        { "Тёмная тема", Icon::Sun, [] { return Theme::Mode() == 0; },
+          [](bool on) { Theme::SetMode(on ? 0 : 1); Theme::ReloadOptions(); }, "Готовые варианты", Appearance },
+        { "Контроль памяти", Icon::Layers, [] { return IniOn("memory", "cap", "0"); }, [](bool on) { Config::SetValue("memory", "cap", on ? "1" : "0"); }, "Контроль памяти", General },
+        { "Автозапуск", Icon::Play, [] { return Autostart::Enabled(); }, [](bool on) { Autostart::Set(on); }, "Запускать вместе с Windows", General },
+        { "Фоновый режим", Icon::Minimize, [] { return Config::Get().tray; }, [](bool on) { Config::Update([&](Settings& x) { x.tray = on; }); }, "Фоновый режим", General },
+        { "Облачный ИИ", Icon::Spark, [] { return CloudToggle(); }, [](bool on) { Config::SetValue("ai", "cloud", on ? "1" : "0"); Ai::CloudChanged(); }, "Отвечать через облако", AiVoice },
+        { "Кашель и чих", Icon::Wave, [] { return Config::Get().bodySounds; }, [](bool on) { Config::Update([&](Settings& x) { x.bodySounds = on; }); }, "Реакция на кашель и чих", AiVoice },
+        { "Перевод экрана", Icon::Search, [] { return IniOn("translate", "enabled", "1"); }, [](bool on) { Config::SetValue("translate", "enabled", on ? "1" : "0"); ScreenTranslate::Reload(); }, "Перевод области экрана", OverlayPage },
+        { "Часы на главной", Icon::Home, [] { return IniOn("widgets", "clock", "1"); }, [](bool on) { Config::SetValue("widgets", "clock", on ? "1" : "0"); }, "Время", WidgetsSection },
+    };
+    constexpr int kQuickSlots = 8;
+    const char* kQuickDefault = "Нейросеть|Слушать всегда|Островок|Окно нагрузки|Круговое меню|Виджеты|Тёмная тема|Контроль памяти";
+    std::vector<int> QuickChosen() { // какие плитки стоят — [settings] quick, через «|»
+        std::vector<int> out;
+        const std::string s = Config::Value("settings", "quick", kQuickDefault);
+        size_t p = 0;
+        while (p <= s.size()) {
+            const size_t e = std::min(s.find('|', p), s.size());
+            const std::string name = s.substr(p, e - p);
+            for (int i = 0; i < static_cast<int>(std::size(kQuick)); ++i)
+                if (name == kQuick[i].name && std::find(out.begin(), out.end(), i) == out.end() && static_cast<int>(out.size()) < kQuickSlots) out.push_back(i);
+            p = e + 1;
+        }
+        return out;
+    }
+    void QuickStore(const std::vector<int>& list) {
+        std::string s;
+        for (int i : list) s += (s.empty() ? "" : "|") + std::string(kQuick[i].name);
+        Config::SetValue("settings", "quick", s);
+    }
+    void RevealSetting(const QuickTile& q) { // ПКМ по плитке: открыть раздел и подсветить строку
+        if (q.section < 0) return;
+        g_page = q.section; g_section = q.section; g_contentAnim = 0.35f; g_sectionDir = 1; g_scrollTo = 0.0f;
+        if (!q.item) return;
+        for (int i = 0; i < static_cast<int>(std::size(kItems)); ++i)
+            if (kItems[i].section == q.section && !strcmp(kItems[i].title, q.item)) { g_reveal = i; g_revealTime = 0.0f; g_revealScroll = true; break; }
+    }
+    const Theme::Color kSectionColor[kSections] = { { 127, 119, 221 }, { 55, 138, 221 }, { 136, 135, 128 }, { 212, 83, 126 },
+                                                   { 29, 158, 117 }, { 55, 138, 221 }, { 216, 90, 48 }, { 136, 135, 128 } };
+
+    void DrawSettingsHome(float width, float dt) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 o = ImGui::GetCursorScreenPos();
+        // плитки: 4 в ряд (в узком окне — 2); какие — выбирает сама (8 мест), ПКМ — показать, где эта настройка
+        static bool s_edit = false;
+        std::vector<int> chosen = QuickChosen();
+        const int cols = width >= Px(760) ? 4 : 2;
+        const float gap = Px(10), tw = (width - gap * (cols - 1)) / cols, th = Px(76);
+        static float s_on[std::size(kQuick)] = {}, s_hover[std::size(kQuick)] = {};
+        static bool s_init = false;
+        const int slots = s_edit ? kQuickSlots : static_cast<int>(chosen.size());
+        int removeAt = -1;
+        for (int slot = 0; slot < slots; ++slot) {
+            const ImVec2 a(o.x + (slot % cols) * (tw + gap), o.y + (slot / cols) * (th + gap)), b(a.x + tw, a.y + th);
+            ImGui::SetCursorScreenPos(a);
+            ImGui::PushID(slot);
+            if (slot >= static_cast<int>(chosen.size())) { // пустое место — «+», выбрать плитку
+                const bool clicked = ImGui::InvisibleButton("##add", ImVec2(tw, th));
+                const bool hover = ImGui::IsItemHovered();
+                dl->AddRect(a, b, hover ? Theme::kInkSoft : Theme::Overlay(40), Px(16), 0, Px(1.5f));
+                const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+                dl->AddLine(ImVec2(c.x - Px(8), c.y), ImVec2(c.x + Px(8), c.y), Theme::kInkSoft, Px(2));
+                dl->AddLine(ImVec2(c.x, c.y - Px(8)), ImVec2(c.x, c.y + Px(8)), Theme::kInkSoft, Px(2));
+                if (clicked) ImGui::OpenPopup("##addTile");
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(8), Px(8)));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, Px(2)));
+                ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, Px(14));
+                if (Widgets::BeginPopupAnimated("##addTile")) { // список плиток: значок в кружке и название, подсветка строки под мышкой
+                    ImDrawList* pd = ImGui::GetWindowDrawList();
+                    const float rowW = Px(230), rowH2 = Px(36);
+                    const ImVec2 hp = ImGui::GetCursorScreenPos();
+                    pd->AddText(Theme::semibold, Theme::semibold->LegacySize * 0.85f, ImVec2(hp.x + Px(8), hp.y + Px(2)), Theme::kInkMuted, Lang::Tr("добавить плитку"));
+                    ImGui::Dummy(ImVec2(rowW, Px(24)));
+                    for (int i = 0; i < static_cast<int>(std::size(kQuick)); ++i) {
+                        if (std::find(chosen.begin(), chosen.end(), i) != chosen.end()) continue;
+                        const ImVec2 rp = ImGui::GetCursorScreenPos();
+                        ImGui::PushID(i);
+                        if (ImGui::InvisibleButton("##pick", ImVec2(rowW, rowH2))) { chosen.push_back(i); QuickStore(chosen); ImGui::CloseCurrentPopup(); }
+                        const bool rh = ImGui::IsItemHovered();
+                        ImGui::PopID();
+                        if (rh) pd->AddRectFilled(rp, ImVec2(rp.x + rowW, rp.y + rowH2), Theme::Overlay(16), Px(10));
+                        const ImVec2 ic(rp.x + Px(22), rp.y + rowH2 * 0.5f);
+                        pd->AddCircleFilled(ic, Px(12), Theme::Accent().WithAlpha(rh ? 0.9f : 0.55f), 24);
+                        Widgets::DrawIcon(pd, kQuick[i].icon, ic, Px(12), IM_COL32(255, 255, 255, 255));
+                        Widgets::Text(pd, Theme::semibold, ImVec2(rp.x + Px(42), rp.y + (rowH2 - Theme::semibold->LegacySize) * 0.5f), rh ? Theme::kInk : Theme::kInkSoft, kQuick[i].name);
+                    }
+                    Widgets::EndPopupAnimated();
+                }
+                ImGui::PopStyleVar(3);
+                ImGui::PopID();
+                continue;
+            }
+            const int i = chosen[slot];
+            const QuickTile& q = kQuick[i];
+            const bool on = q.get();
+            if (!s_init) s_on[i] = on ? 1.0f : 0.0f;
+            if (ImGui::InvisibleButton("##quick", ImVec2(tw, th), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight)) {
+                if (s_edit) removeAt = slot;                                   // правка: щелчок убирает плитку
+                else if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) RevealSetting(q);
+                else q.set(!on);
+            }
+            const bool hover = ImGui::IsItemHovered();
+            if (hover) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (!s_edit && q.section >= 0) Widgets::Tooltip("%s", Lang::Tr("правая кнопка — показать, где эта настройка"));
+                if (!s_edit && q.section < 0) Widgets::Tooltip("%s", Lang::Tr("ещё есть на главной, под полем ввода"));
+            }
+            ImGui::PopID();
+            s_on[i] += ((on ? 1.0f : 0.0f) - s_on[i]) * Theme::Ease(dt, 14.0f);
+            s_hover[i] += ((hover ? 1.0f : 0.0f) - s_hover[i]) * Theme::Ease(dt, 12.0f);
+            const Theme::Color acc = Theme::Accent();
+            // выключена — тихая подложка, включена — цвет акцента; переход плавный
+            dl->AddRectFilled(a, b, Theme::Overlay(static_cast<int>(10 + 8 * s_hover[i])), Px(16));
+            if (s_on[i] > 0.01f) dl->AddRectFilled(a, b, acc.WithAlpha(0.82f * s_on[i]), Px(16));
+            const ImU32 ink = s_on[i] > 0.5f ? IM_COL32(255, 255, 255, 255) : Theme::kInk;
+            const ImU32 soft = s_on[i] > 0.5f ? IM_COL32(255, 255, 255, 190) : Theme::kInkMuted;
+            const ImVec2 ic(a.x + Px(26), a.y + Px(24));
+            dl->AddCircleFilled(ic, Px(13), s_on[i] > 0.5f ? IM_COL32(255, 255, 255, 46) : Theme::Overlay(14), 24);
+            Widgets::DrawIcon(dl, q.icon, ic, Px(14), ink);
+            Widgets::Text(dl, Theme::semibold, ImVec2(a.x + Px(14), a.y + Px(44)), ink, q.name);
+            if (s_edit) { // крестик — убрать
+                const ImVec2 xc(b.x - Px(18), a.y + Px(18));
+                dl->AddCircleFilled(xc, Px(10), IM_COL32(232, 72, 104, 230), 20);
+                dl->AddLine(ImVec2(xc.x - Px(4), xc.y - Px(4)), ImVec2(xc.x + Px(4), xc.y + Px(4)), IM_COL32_WHITE, Px(1.6f));
+                dl->AddLine(ImVec2(xc.x - Px(4), xc.y + Px(4)), ImVec2(xc.x + Px(4), xc.y - Px(4)), IM_COL32_WHITE, Px(1.6f));
+            } else {
+                const char* state = Lang::Tr(on ? "вкл" : "выкл");
+                const float sw = Widgets::TextSize(Theme::semibold, state).x;
+                Widgets::Text(dl, Theme::semibold, ImVec2(b.x - Px(14) - sw, a.y + Px(14)), soft, state);
+            }
+        }
+        s_init = true;
+        if (removeAt >= 0) { chosen.erase(chosen.begin() + removeAt); QuickStore(chosen); }
+        const int rows = (slots + cols - 1) / cols;
+        { // «изменить плитки» / «готово» — тихой надписью под ними справа
+            const char* label = Lang::Tr(s_edit ? "готово" : "изменить плитки");
+            const ImVec2 ls = Widgets::TextSize(Theme::semibold, label);
+            const ImVec2 lp(o.x + width - ls.x - Px(4), o.y + rows * (th + gap) - Px(2));
+            ImGui::SetCursorScreenPos(lp);
+            if (ImGui::InvisibleButton("##editTiles", ls)) s_edit = !s_edit;
+            const bool lh = ImGui::IsItemHovered();
+            if (lh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            Widgets::Text(dl, Theme::semibold, lp, lh || s_edit ? Theme::kInk : Theme::kInkMuted, label);
+        }
+        float y = o.y + rows * (th + gap) + Px(26);
+
+        // разделы — один островок, строки с цветным квадратиком, названием, подсказкой и «›»
+        const float rowH = Px(58);
+        const ImVec2 ia(o.x, y), ib(o.x + width, y + rowH * kSections);
+        Theme::Plate(dl, ia, ib, Theme::Surface(0.9f), Px(16));
+        static float s_rowHover[kSections] = {};
+        for (int s = 0; s < kSections; ++s) {
+            const ImVec2 a(ia.x, y + s * rowH), b(ib.x, a.y + rowH);
+            ImGui::SetCursorScreenPos(a);
+            ImGui::PushID(1000 + s);
+            if (ImGui::InvisibleButton("##section", ImVec2(width, rowH))) { g_page = s; g_section = s; g_contentAnim = 0.35f; g_sectionDir = 1; g_scrollTo = 0.0f; }
+            const bool hover = ImGui::IsItemHovered();
+            if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::PopID();
+            s_rowHover[s] += ((hover ? 1.0f : 0.0f) - s_rowHover[s]) * Theme::Ease(dt, 12.0f);
+            const float r = s == 0 ? Px(16) : 0.0f, rb = s == kSections - 1 ? Px(16) : 0.0f;
+            if (s_rowHover[s] > 0.01f)
+                dl->AddRectFilled(a, b, Theme::Overlay(static_cast<int>(10 * s_rowHover[s])), std::max(r, rb),
+                                  s == 0 ? ImDrawFlags_RoundCornersTop : s == kSections - 1 ? ImDrawFlags_RoundCornersBottom : ImDrawFlags_RoundCornersNone);
+            if (s) dl->AddLine(ImVec2(a.x + Px(58), a.y), ImVec2(b.x - Px(14), a.y), Theme::Overlay(14), Px(1));
+            const ImVec2 sq(a.x + Px(16), a.y + (rowH - Px(30)) * 0.5f);
+            {
+                Glyphs::Tone tone;
+                const Glyphs::Id gid = Glyphs::ForTitle(kInfo[s].name, &tone);
+                Glyphs::Badge(dl, gid, tone, ImVec2(sq.x + Px(15), sq.y + Px(15)), Px(30), Theme::SurfaceSolid()); // значок раздела в кружке
+            }
+            Widgets::Text(dl, Theme::semibold, ImVec2(a.x + Px(60), a.y + Px(10)), Theme::kInk, kInfo[s].name);
+            dl->AddText(Theme::semibold, Theme::semibold->LegacySize * 0.86f, ImVec2(a.x + Px(60), a.y + Px(32)), Theme::kInkMuted, Lang::Tr(kInfo[s].about));
+            if (s == PhoneSync) SoonBadge(dl, ImVec2(a.x + Px(70) + Widgets::TextSize(Theme::semibold, Lang::Tr(kInfo[s].name)).x, a.y + Px(10)), Theme::semibold);
+            { // «›» — откроется своей страницей
+                const ImVec2 c(b.x - Px(24), (a.y + b.y) * 0.5f);
+                const ImU32 cc = hover ? Theme::kInk : Theme::kInkMuted;
+                dl->AddLine(ImVec2(c.x - Px(3), c.y - Px(6)), ImVec2(c.x + Px(3), c.y), cc, Px(1.8f));
+                dl->AddLine(ImVec2(c.x + Px(3), c.y), ImVec2(c.x - Px(3), c.y + Px(6)), cc, Px(1.8f));
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(o.x, ib.y + Px(8)));
         ImGui::Dummy(ImVec2(width, 0));
     }
 
@@ -2466,14 +3283,826 @@ namespace {
     }
 }
 
+
+// ---------------------------------------------------------------- «компактный минимализм»: новые настройки по её мокапу
+namespace {
+    float RowHover(ImGuiID id, bool hovered) { // плавное наведение строк и карточек (Motion::kFast)
+        static std::unordered_map<ImGuiID, float> s_hover;
+        return Theme::Motion::To(s_hover[id], hovered ? 1.0f : 0.0f, ImGui::GetIO().DeltaTime, Theme::Motion::kFast);
+    }
+    ImU32 WithA(ImU32 c, float k) { return (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(((c >> IM_COL32_A_SHIFT) & 0xFF) * std::clamp(k, 0.0f, 1.0f)) << IM_COL32_A_SHIFT); }
+    ImU32 GroupFill() { return Theme::Light() ? Theme::SurfaceSolid() : IM_COL32(255, 255, 255, 11); }
+    ImU32 BadgeUnder() { return Theme::Light() ? Theme::SurfaceSolid() : Theme::Background(0).Mix({ 255, 255, 255 }, 0.06f).WithAlpha(1.0f); } // что примерно под кружком значка (группа поверх фона)
+    ImU32 CtlFill() { return Theme::Light() ? Theme::Overlay(9) : IM_COL32(255, 255, 255, 9); }
+    void Txt(ImDrawList* dl, ImFont* f, float size, ImVec2 p, ImU32 c, const char* t) { dl->AddText(f, size, p, c, t); }
+    float TxtW(ImFont* f, float size, const char* t) { return f->CalcTextSizeA(size, FLT_MAX, 0.0f, t).x; }
+    std::string Fit(ImFont* f, float size, std::string s, float width) {
+        while (s.size() > 1 && TxtW(f, size, s.c_str()) > width) {
+            std::wstring w = Text::ToWide(s);
+            if (w.size() < 2) break;
+            w.resize(w.size() - 2);
+            s = Text::ToUtf8(w) + "…";
+        }
+        return s;
+    }
+    void Chevron(ImDrawList* dl, ImVec2 c, ImU32 col) {
+        const float s = Px(4.5f);
+        dl->AddLine(ImVec2(c.x - s * 0.5f, c.y - s), ImVec2(c.x + s * 0.5f, c.y), col, Px(1.7f));
+        dl->AddLine(ImVec2(c.x + s * 0.5f, c.y), ImVec2(c.x - s * 0.5f, c.y + s), col, Px(1.7f));
+    }
+    void SetOverlay(const char* key, bool on) {
+        Config::SetValue("overlay", key, on ? "1" : "0");
+        Config::ForgetSection("overlay");
+        Overlay::Reload();
+        Notch::Reload();
+    }
+
+    // Группа строк: подпись 12 px заглавными, скруглённая поверхность (20) и тонкие линии между строками
+    struct MGroup {
+        ImDrawList* dl; float x, w; ImVec2 start; int rows = 0; float rowTop = 0;
+        MGroup(ImDrawList* d, const char* caption, float left, float width) : dl(d), x(left), w(width) {
+            float y = ImGui::GetCursorScreenPos().y;
+            if (caption) { Theme::GroupCaption(dl, ImVec2(x + Px(6), y), Lang::Tr(caption)); y += Px(12) + Px(12); }
+            start = ImVec2(x, y);
+            ImGui::SetCursorScreenPos(start);
+            dl->ChannelsSplit(2);
+            dl->ChannelsSetCurrent(1); // строки сверху, поверхность группы — под ними (слой 0)
+        }
+        ImVec2 Row(float h, bool divider, bool* hovered = nullptr) { // строка высотой h: линия сверху (кроме первой) и мягкая подсветка под мышью
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            rowTop = p.y;
+            const ImVec2 b(x + w, p.y + h);
+            const bool over = ImGui::IsMouseHoveringRect(p, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            static int s_frame = -1, s_seq = 0; // номер строки за кадр — порядок строк одинаковый, наведение у каждой своё
+            if (s_frame != ImGui::GetFrameCount()) { s_frame = ImGui::GetFrameCount(); s_seq = 0; }
+            const float k = RowHover(0x5E770000u + static_cast<ImGuiID>(s_seq++), over);
+            if (k > 0.01f) dl->AddRectFilled(ImVec2(p.x + Px(4), p.y + Px(4)), ImVec2(b.x - Px(4), b.y - Px(4)), WithA(Theme::Overlay(Theme::Light() ? 6 : 8), k), Px(14));
+            if (divider && rows++) dl->AddLine(ImVec2(x + Px(68), p.y), ImVec2(x + w - Px(18), p.y), Theme::Line(), Px(1));
+            if (hovered) *hovered = over;
+            return p;
+        }
+        void End(float h) { ImGui::SetCursorScreenPos(ImVec2(x, rowTop + h)); }
+        ~MGroup() {
+            const ImVec2 end(x + w, ImGui::GetCursorScreenPos().y);
+            dl->ChannelsSetCurrent(0);
+            dl->AddRectFilled(start, end, GroupFill(), Px(20));
+            dl->AddRect(start, end, Theme::Line(Theme::Light() ? 0.9f : 1.0f), Px(20), 0, Px(1));
+            dl->ChannelsMerge();
+            ImGui::SetCursorScreenPos(ImVec2(x, end.y + Px(22)));
+            ImGui::Dummy(ImVec2(w, 0));
+            ImGui::SetCursorScreenPos(ImVec2(x, end.y + Px(22)));
+        }
+    };
+
+    constexpr float kRowH = 56; // строка с описанием или управлением (было 64 — его просьба «компактнее»)
+
+    // значок в кружке 40, название 16, под ним описание 13,5; возвращает, где кончается текст справа
+    void RowLabel(ImDrawList* dl, ImVec2 p, float h, Glyphs::Id glyph, Glyphs::Tone tone, const char* title, const char* about, float maxW) {
+        Glyphs::Badge(dl, glyph, tone, ImVec2(p.x + Px(18) + Px(20), p.y + h * 0.5f), Px(40), BadgeUnder());
+        const float x = p.x + Px(68), ts = Px(16), ds = Px(13.5f);
+        const bool two = about && *about;
+        const float ty = two ? p.y + h * 0.5f - (ts + ds + Px(4)) * 0.5f - Px(1) : p.y + (h - ts) * 0.5f - Px(1);
+        Txt(dl, Theme::semibold, ts, ImVec2(x, ty), Theme::kInk, Fit(Theme::semibold, ts, Lang::Tr(title), maxW).c_str());
+        if (two) Txt(dl, Theme::body, ds, ImVec2(x, ty + ts + Px(4)), Theme::kInkMuted, Fit(Theme::body, ds, Lang::Tr(about), maxW).c_str());
+    }
+
+    // строка-ссылка: значок, название и описание, справа значение 14 и «>»
+    bool NavRow(MGroup& g, Glyphs::Id glyph, Glyphs::Tone tone, const char* title, const char* about, const std::string& value) {
+        const float h = Px(kRowH);
+        bool over = false;
+        const ImVec2 p = g.Row(h, true, &over);
+        ImGui::PushID(title);
+        const bool clicked = ImGui::InvisibleButton("##nav", ImVec2(g.w, h));
+        ImGui::PopID();
+        if (over) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const float vs = Px(14);
+        const std::string v = Fit(Theme::body, vs, value, g.w * 0.34f);
+        const float vw = v.empty() ? 0.0f : TxtW(Theme::body, vs, v.c_str());
+        RowLabel(g.dl, p, h, glyph, tone, title, about, g.w - Px(68) - vw - Px(64));
+        if (!v.empty()) Txt(g.dl, Theme::body, vs, ImVec2(p.x + g.w - Px(40) - vw, p.y + (h - vs) * 0.5f - Px(1)), Theme::InkFaint(), v.c_str());
+        Chevron(g.dl, ImVec2(p.x + g.w - Px(22), p.y + h * 0.5f), over ? Theme::kInkSoft : Theme::InkFaint());
+        g.End(h);
+        return clicked;
+    }
+
+    // строка-раскрывашка: щелчок открывает содержимое прямо под ней (вторичные настройки не мешают, пока не нужны)
+    bool ExpandRow(MGroup& g, Glyphs::Id glyph, Glyphs::Tone tone, const char* title, const char* about, const std::string& value, bool* open) {
+        const float h = Px(kRowH);
+        bool over = false;
+        const ImVec2 p = g.Row(h, true, &over);
+        ImGui::PushID(title);
+        const bool clicked = ImGui::InvisibleButton("##exp", ImVec2(g.w, h));
+        ImGui::PopID();
+        if (clicked) *open = !*open;
+        if (over) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const float vs = Px(14);
+        const std::string v = Fit(Theme::body, vs, value, g.w * 0.34f);
+        const float vw = v.empty() ? 0.0f : TxtW(Theme::body, vs, v.c_str());
+        RowLabel(g.dl, p, h, glyph, tone, title, about, g.w - Px(68) - vw - Px(64));
+        if (!v.empty()) Txt(g.dl, Theme::body, vs, ImVec2(p.x + g.w - Px(40) - vw, p.y + (h - vs) * 0.5f - Px(1)), Theme::InkFaint(), v.c_str());
+        { // стрелка вниз / вверх
+            const ImVec2 c(p.x + g.w - Px(22), p.y + h * 0.5f);
+            const float s = Px(4.5f), f = *open ? -1.0f : 1.0f;
+            const ImU32 col = over ? Theme::kInkSoft : Theme::InkFaint();
+            g.dl->AddLine(ImVec2(c.x - s, c.y - s * 0.5f * f), ImVec2(c.x, c.y + s * 0.5f * f), col, Px(1.6f));
+            g.dl->AddLine(ImVec2(c.x, c.y + s * 0.5f * f), ImVec2(c.x + s, c.y - s * 0.5f * f), col, Px(1.6f));
+        }
+        g.End(h);
+        return clicked;
+    }
+
+    // строка с переключателем (щелчок по всей строке переключает)
+    bool SwitchRow(MGroup& g, Glyphs::Id glyph, Glyphs::Tone tone, const char* title, const char* about, bool* on) {
+        const float h = Px(kRowH);
+        const ImVec2 p = g.Row(h, true);
+        RowLabel(g.dl, p, h, glyph, tone, title, about, g.w - Px(68) - Px(70));
+        ImGui::PushID(title);
+        Widgets::SetNextToggleHit(p, ImVec2(p.x + g.w, p.y + h));
+        const bool changed = Widgets::Toggle("##sw", ImVec2(p.x + g.w - Px(18) - Px(34), p.y + (h - Px(18)) * 0.5f), on, Theme::Accent().WithAlpha(1.0f));
+        ImGui::PopID();
+        g.End(h);
+        return changed;
+    }
+
+    // сегменты (13 px): выбранная подложка переезжает пружиной; возвращает выбранный или −1
+    int Segments(ImDrawList* dl, ImVec2 rightTop, float h, const char* const* names, int count, int current, const char* id, bool alignRight = true) {
+        const float fs = Px(13), pad = Px(12);
+        float total = Px(4);
+        for (int i = 0; i < count; ++i) total += TxtW(Theme::semibold, fs, Lang::Tr(names[i])) + pad * 2;
+        const ImVec2 a(alignRight ? rightTop.x - total : rightTop.x, rightTop.y), b(a.x + total, a.y + h);
+        dl->AddRectFilled(a, b, CtlFill(), h * 0.5f);
+        int picked = -1;
+        float xs[8] = {}, ws[8] = {};
+        {
+            float x = a.x + Px(2);
+            for (int i = 0; i < count && i < 8; ++i) { xs[i] = x; ws[i] = TxtW(Theme::semibold, fs, Lang::Tr(names[i])) + pad * 2; x += ws[i]; }
+        }
+        static std::unordered_map<ImGuiID, Theme::Motion::Spring> s_pos;
+        const ImGuiID key = ImGui::GetID(id);
+        auto found = s_pos.find(key);
+        if (found == s_pos.end()) found = s_pos.emplace(key, Theme::Motion::Spring{ static_cast<float>(current), 0.0f }).first;
+        const float at = found->second.Step(static_cast<float>(std::clamp(current, 0, count - 1)), ImGui::GetIO().DeltaTime, Theme::Motion::kNormal);
+        {
+            const int i0 = std::clamp(static_cast<int>(std::floor(at)), 0, count - 1), i1 = std::min(i0 + 1, count - 1);
+            const float f = std::clamp(at - i0, 0.0f, 1.0f);
+            const float sx = xs[i0] + (xs[i1] - xs[i0]) * f, sw = ws[i0] + (ws[i1] - ws[i0]) * f;
+            const ImVec2 s0(sx, a.y + Px(2)), s1(sx + sw, b.y - Px(2));
+            if (Theme::Light()) Theme::SoftShadow(dl, s0, s1, (s1.y - s0.y) * 0.5f, Px(1), Px(4), Theme::ShadowColor(1.6f));
+            dl->AddRectFilled(s0, s1, Theme::Light() ? Theme::SurfaceSolid() : IM_COL32(255, 255, 255, 26), (s1.y - s0.y) * 0.5f);
+        }
+        for (int i = 0; i < count && i < 8; ++i) {
+            const char* name = Lang::Tr(names[i]);
+            const ImVec2 s0(xs[i], a.y + Px(2)), s1(xs[i] + ws[i], b.y - Px(2));
+            ImGui::SetCursorScreenPos(s0);
+            ImGui::PushID(id); ImGui::PushID(i);
+            if (ImGui::InvisibleButton("##seg", ImVec2(ws[i], s1.y - s0.y))) picked = i;
+            const bool hot = ImGui::IsItemHovered();
+            const float hk = RowHover(ImGui::GetItemID(), hot && i != current);
+            ImGui::PopID(); ImGui::PopID();
+            if (hot && i != current) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (hk > 0.01f) dl->AddRectFilled(s0, s1, WithA(Theme::Overlay(6), hk), (s1.y - s0.y) * 0.5f);
+            const float on = std::clamp(1.0f - std::fabs(at - i), 0.0f, 1.0f); // цвет подписи перетекает вместе с подложкой
+            const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(Theme::kInkSoft), c1 = ImGui::ColorConvertU32ToFloat4(Theme::kInk);
+            const ImU32 ink = ImGui::ColorConvertFloat4ToU32(ImVec4(c0.x + (c1.x - c0.x) * on, c0.y + (c1.y - c0.y) * on, c0.z + (c1.z - c0.z) * on, c0.w + (c1.w - c0.w) * on));
+            Txt(dl, Theme::semibold, fs, ImVec2(s0.x + pad, (s0.y + s1.y - fs) * 0.5f - Px(1)), ink, name);
+        }
+        return picked;
+    }
+    float SegmentsWidth(const char* const* names, int count) {
+        float total = Px(4);
+        for (int i = 0; i < count; ++i) total += TxtW(Theme::semibold, Px(13), Lang::Tr(names[i])) + Px(24);
+        return total;
+    }
+
+    int SegRow(MGroup& g, Glyphs::Id glyph, Glyphs::Tone tone, const char* title, const char* about, const char* const* names, int count, int current) {
+        const float h = Px(kRowH);
+        const ImVec2 p = g.Row(h, true);
+        const float segW = SegmentsWidth(names, count);
+        RowLabel(g.dl, p, h, glyph, tone, title, about, g.w - Px(68) - segW - Px(30));
+        const int picked = Segments(g.dl, ImVec2(p.x + g.w - Px(14), p.y + (h - Px(34)) * 0.5f), Px(34), names, count, current, title);
+        g.End(h);
+        return picked;
+    }
+
+    // компактный список: строка 40, значок в кружке 28, название 14, справа маленький переключатель; от 600 px — в две колонки
+    struct Compact { Glyphs::Id glyph; Glyphs::Tone tone; const char* title; bool on; };
+    int CompactGrid(ImDrawList* dl, float x, float w, const Compact* items, int count) { // возвращает номер переключённого или −1
+        const int cols = w >= Px(600) ? 2 : 1;
+        const float gap = Px(8), cw = (w - gap * (cols - 1)) / cols, ch = Px(40);
+        const ImVec2 top = ImGui::GetCursorScreenPos();
+        const int rows = (count + cols - 1) / cols;
+        const ImVec2 g0(x, top.y), g1(x + w, top.y + rows * (ch + Px(2)) + Px(12));
+        dl->AddRectFilled(g0, g1, GroupFill(), Px(20));
+        dl->AddRect(g0, g1, Theme::Line(Theme::Light() ? 0.9f : 1.0f), Px(20), 0, Px(1));
+        int toggled = -1;
+        for (int i = 0; i < count; ++i) {
+            const int r = i / cols, c = i % cols; // читаем по строкам: слева направо, потом вниз
+            const ImVec2 c0(x + Px(6) + c * (cw + gap), top.y + Px(6) + r * (ch + Px(2))), c1(c0.x + cw - Px(12) / cols, c0.y + ch);
+            const bool over = ImGui::IsMouseHoveringRect(c0, c1) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            const float hk = RowHover(ImGui::GetID(items[i].title), over);
+            if (hk > 0.01f) dl->AddRectFilled(c0, c1, WithA(Theme::Overlay(Theme::Light() ? 6 : 8), hk), Px(12));
+            Glyphs::Badge(dl, items[i].glyph, items[i].tone, ImVec2(c0.x + Px(8) + Px(14), (c0.y + c1.y) * 0.5f), Px(28), BadgeUnder());
+            Txt(dl, Theme::semibold, Px(14), ImVec2(c0.x + Px(44), (c0.y + c1.y) * 0.5f - Px(8.5f)), Theme::kInk, Fit(Theme::semibold, Px(14), Lang::Tr(items[i].title), cw - Px(100)).c_str());
+            bool on = items[i].on;
+            ImGui::PushID(items[i].title);
+            Widgets::SetNextToggleHit(c0, c1);
+            if (Widgets::Toggle("##c", ImVec2(c1.x - Px(10) - Px(34), (c0.y + c1.y) * 0.5f - Px(9)), &on, Theme::Accent().WithAlpha(1.0f))) toggled = i;
+            ImGui::PopID();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(x, g1.y + Px(22)));
+        ImGui::Dummy(ImVec2(w, 0));
+        ImGui::SetCursorScreenPos(ImVec2(x, g1.y + Px(22)));
+        return toggled;
+    }
+
+    // «кейкап» — сочетание клавиш
+    float Keycap(ImDrawList* dl, ImVec2 rightCenter, const std::string& text) {
+        const float fs = Px(12.5f);
+        const std::string t = Fit(Theme::semibold, fs, text, Px(150));
+        const float w = TxtW(Theme::semibold, fs, t.c_str()) + Px(18), h = Px(26);
+        const ImVec2 a(rightCenter.x - w, rightCenter.y - h * 0.5f), b(rightCenter.x, rightCenter.y + h * 0.5f);
+        dl->AddRectFilled(ImVec2(a.x, a.y + Px(2)), ImVec2(b.x, b.y + Px(1)), Theme::Line(1.8f), Px(7));
+        dl->AddRectFilled(a, b, Theme::Light() ? Theme::SurfaceSolid() : IM_COL32(255, 255, 255, 16), Px(7));
+        dl->AddRect(a, b, Theme::Line(1.4f), Px(7), 0, Px(1));
+        Txt(dl, Theme::semibold, fs, ImVec2(a.x + Px(9), (a.y + b.y - fs) * 0.5f - Px(1)), Theme::kInkSoft, t.c_str());
+        return w;
+    }
+
+    std::string VoiceShort() {
+        std::string v = Text::ToUtf8(Config::Get().voice);
+        const size_t dash = v.find(" — ");
+        if (dash != std::string::npos) v = v.substr(0, dash);
+        return v.empty() ? std::string("Ави") : v;
+    }
+
+    // карточка Ави: логотип в круге 52, имя, строка о голосе, справа вход через Telegram
+    void AviCard(ImDrawList* dl, float x, float w) {
+        const ImVec2 a = ImGui::GetCursorScreenPos(), b(x + w, a.y + Px(88));
+        dl->AddRectFilled(ImVec2(x, a.y), b, GroupFill(), Px(20));
+        dl->AddRect(ImVec2(x, a.y), b, Theme::Line(), Px(20), 0, Px(1));
+        const ImVec2 c(x + Px(18) + Px(26), (a.y + b.y) * 0.5f);
+        dl->AddCircleFilled(c, Px(26), Theme::AccentSoft(1.4f), 40);
+        Logo::DrawPlain(dl, ImVec2(c.x - Px(18), c.y - Px(18)), Px(36));
+        const TelegramLogin::State st = TelegramLogin::Current();
+        const std::string account = TelegramLogin::Account();
+        float rightW = 0;
+        const float by = (a.y + b.y) * 0.5f - Px(18);
+        if (st.phase == TelegramLogin::Phase::Waiting || st.phase == TelegramLogin::Phase::Checking) {
+            const char* t = Lang::Tr(st.phase == TelegramLogin::Phase::Waiting ? "Подтверди вход в Telegram…" : "Проверяю вход…");
+            rightW = TxtW(Theme::body, Px(14), t);
+            Txt(dl, Theme::body, Px(14), ImVec2(b.x - Px(18) - rightW, by + Px(9)), Theme::InkSoft2(), t);
+            if (ImGui::IsMouseHoveringRect(ImVec2(b.x - Px(18) - rightW, by), ImVec2(b.x, by + Px(36)))) Widgets::Tooltip("%s", Lang::Tr("нажми — отменить вход"));
+            ImGui::SetCursorScreenPos(ImVec2(b.x - Px(18) - rightW, by));
+            if (ImGui::InvisibleButton("##tgCancel", ImVec2(rightW, Px(36)))) TelegramLogin::Cancel();
+        } else if (!account.empty()) {
+            const char* out = Lang::Tr("Выйти");
+            const float ow = TxtW(Theme::semibold, Px(13), out) + Px(28);
+            const ImVec2 o0(b.x - Px(18) - ow, by), o1(b.x - Px(18), by + Px(36));
+            ImGui::SetCursorScreenPos(o0);
+            if (ImGui::InvisibleButton("##tgOut", ImVec2(ow, Px(36)))) TelegramLogin::SignOut();
+            const bool hot = ImGui::IsItemHovered();
+            dl->AddRectFilled(o0, o1, hot ? Theme::Overlay(12) : CtlFill(), Px(12));
+            Txt(dl, Theme::semibold, Px(13), ImVec2(o0.x + Px(14), by + Px(10)), Theme::kInk, out);
+            const std::string name = Fit(Theme::body, Px(14), account, w * 0.3f);
+            const float nw = TxtW(Theme::body, Px(14), name.c_str());
+            Txt(dl, Theme::body, Px(14), ImVec2(o0.x - Px(12) - nw, by + Px(9)), Theme::InkSoft2(), name.c_str());
+            rightW = ow + Px(12) + nw;
+            if (void* avatar = TelegramLogin::Avatar()) { // кружок с аватаром Telegram слева от имени
+                const float r = Px(14), ax = o0.x - Px(12) - nw - Px(10) - r * 2;
+                dl->AddImageRounded(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(avatar))), ImVec2(ax, by + Px(18) - r),
+                                    ImVec2(ax + r * 2, by + Px(18) + r), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, r);
+                rightW += Px(10) + r * 2;
+            }
+        } else if (TelegramLogin::Available()) { // фирменный цвет Telegram (#2AABEE), белые значок и подпись
+            const char* label = Lang::Tr("Войти через Telegram");
+            const float fs = Px(13.5f), ic = Px(18), bw = Px(14) + ic + Px(8) + TxtW(Theme::semibold, fs, label) + Px(16);
+            const ImVec2 t0(b.x - Px(18) - bw, by), t1(b.x - Px(18), by + Px(36));
+            ImGui::SetCursorScreenPos(t0);
+            const bool clicked = ImGui::InvisibleButton("##tgLoginCard", ImVec2(bw, Px(36)));
+            const bool hot = ImGui::IsItemHovered();
+            if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const Theme::Color tg{ 42, 171, 238 };
+            const ImU32 fill = tg.Mix({ 0, 0, 0 }, hot ? 0.08f : 0.0f).WithAlpha(1.0f);
+            dl->AddRectFilled(t0, t1, fill, Px(12));
+            Glyphs::Draw(dl, Glyphs::Id::Telegram, ImVec2(t0.x + Px(14) + ic * 0.5f, by + Px(18)), ic, IM_COL32(252, 252, 254, 255), fill);
+            Txt(dl, Theme::semibold, fs, ImVec2(t0.x + Px(14) + ic + Px(8), by + Px(9)), IM_COL32(252, 252, 254, 255), label);
+            if (clicked) TelegramLogin::Begin();
+            rightW = bw;
+        }
+        const float tx = c.x + Px(26) + Px(16), textW = b.x - Px(18) - rightW - Px(16) - tx;
+        const std::string name = Config::Get().assistant.empty() ? std::string("Ави") : Config::Get().assistant;
+        Txt(dl, Theme::semibold, Px(18), ImVec2(tx, c.y - Px(21)), Theme::kInk, Fit(Theme::semibold, Px(18), name, textW).c_str());
+        const std::string line = std::string(Lang::Tr("Твоя помощница")) + " · " + Lang::Tr("отвечает голосом") + " «" + VoiceShort() + "»";
+        Txt(dl, Theme::body, Px(13.5f), ImVec2(tx, c.y + Px(3)), Theme::kInkMuted, Fit(Theme::body, Px(13.5f), line, textW).c_str());
+        ImGui::SetCursorScreenPos(ImVec2(x, b.y + Px(26)));
+        ImGui::Dummy(ImVec2(w, 0));
+        ImGui::SetCursorScreenPos(ImVec2(x, b.y + Px(26)));
+    }
+
+    std::string MValue(int page) {
+        switch (page) {
+        case MVoice: return VoiceShort();
+        case MAi: return !Ai::Enabled() ? Lang::Tr("выключена") : Config::Value("ai", "cloud", "0") == "1" ? Lang::Tr("в облаке") : Lang::Tr("на компьютере");
+        case MAppearance: return Lang::Tr(Theme::Mode() == 1 ? "светлая" : Theme::Mode() == 2 ? "как в Windows" : "тёмная");
+        case MWidgets: return Lang::Tr(Config::Value("widgets", "show", "1") == "1" ? "включены" : "выключены");
+        case MPhone: return Lang::Tr("скоро");
+        case MSecurity: return TelegramLogin::Account().empty() ? std::string() : "Telegram · " + TelegramLogin::Account();
+        case MAbout: return std::string(Lang::Tr("версия")) + " " + kVersion;
+        case MLoad: return Lang::Tr(Config::Value("overlay", "res", "0") == "1" ? "включено" : "выключено");
+        default: return {};
+        }
+    }
+    bool PageRow(MGroup& g, int page, int tab) {
+        const MPageInfo& info = kMPage[page];
+        if (!NavRow(g, info.glyph, info.tone, info.name, info.about, MValue(page))) return false;
+        OpenMPage(page, tab);
+        return true;
+    }
+
+    // карточка инструмента «Поверх экрана»: значок в кружке 48, название 16 и описание 13,5, справа кейкап, переключатель и «>»
+    void ToolCard(ImDrawList* dl, float x, float w, int page, const std::string& keys, bool on, void (*set)(bool)) {
+        const MPageInfo& info = kMPage[page];
+        const float h = Px(80);
+        const ImVec2 a = ImGui::GetCursorScreenPos(), b(x + w, a.y + h);
+        const bool over = ImGui::IsMouseHoveringRect(ImVec2(x, a.y), b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        dl->AddRectFilled(ImVec2(x, a.y), b, GroupFill(), Px(20));
+        if (const float k = RowHover(ImGui::GetID(page + 9000), over); k > 0.01f) dl->AddRectFilled(ImVec2(x, a.y), b, WithA(Theme::Overlay(Theme::Light() ? 5 : 7), k), Px(20));
+        dl->AddRect(ImVec2(x, a.y), b, Theme::Line(), Px(20), 0, Px(1));
+        Glyphs::Badge(dl, info.glyph, info.tone, ImVec2(x + Px(18) + Px(24), a.y + h * 0.5f), Px(48), BadgeUnder());
+        float r = b.x - Px(18);
+        Chevron(dl, ImVec2(r - Px(4), a.y + h * 0.5f), over ? Theme::kInkSoft : Theme::InkFaint());
+        r -= Px(24);
+        bool value = on;
+        ImGui::PushID(page);
+        if (Widgets::Toggle("##tool", ImVec2(r - Px(34), a.y + (h - Px(18)) * 0.5f), &value, Theme::Accent().WithAlpha(1.0f))) set(value);
+        ImGui::PopID();
+        r -= Px(34) + Px(16);
+        if (!keys.empty() && w > Px(520)) r -= Keycap(dl, ImVec2(r, a.y + h * 0.5f), keys) + Px(14);
+        const float tx = x + Px(18) + Px(48) + Px(16), tw = r - tx;
+        Txt(dl, Theme::semibold, Px(16), ImVec2(tx, a.y + h * 0.5f - Px(20)), Theme::kInk, Fit(Theme::semibold, Px(16), Lang::Tr(info.name), tw).c_str());
+        Txt(dl, Theme::body, Px(13.5f), ImVec2(tx, a.y + h * 0.5f + Px(3)), Theme::kInkMuted, Fit(Theme::body, Px(13.5f), Lang::Tr(info.about), tw).c_str());
+        ImGui::SetCursorScreenPos(ImVec2(x, a.y)); // вся карточка — кнопка (после переключателя: он забирает наведение первым)
+        ImGui::PushID(page + 100);
+        if (ImGui::InvisibleButton("##card", ImVec2(w, h))) OpenMPage(page, 1);
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(ImVec2(x, b.y + Px(14)));
+    }
+
+    std::string FirstTrigger(const char* section, const char* key, const char* def) {
+        std::string all = Config::Value(section, key, def);
+        const size_t semi = all.find(';');
+        if (semi != std::string::npos) all = all.substr(0, semi);
+        return all.empty() ? std::string() : PieMenu::TriggerName(all);
+    }
+
+    void DrawAppHome(ImDrawList* dl, float x, float w) {
+        AviCard(dl, x, w);
+        { MGroup g(dl, "Основное", x, w); for (int p : { MVoice, MAi, MAppearance, MWidgets }) PageRow(g, p, 0); }
+        // короткие независимые группы — рядом, если ширина позволяет (меньше листать)
+        const bool sideBySide = w >= Px(700);
+        const float gw = sideBySide ? (w - Px(20)) * 0.5f : w;
+        const float y0 = ImGui::GetCursorScreenPos().y;
+        { MGroup g(dl, "Связь", x, gw); for (int p : { MPhone, MSecurity }) PageRow(g, p, 0); }
+        float bottom = ImGui::GetCursorScreenPos().y;
+        if (sideBySide) ImGui::SetCursorScreenPos(ImVec2(x + gw + Px(20), y0));
+        { MGroup g(dl, "Ещё", sideBySide ? x + gw + Px(20) : x, gw); for (int p : { MGeneral, MAbout }) PageRow(g, p, 0); }
+        bottom = std::max(bottom, ImGui::GetCursorScreenPos().y);
+        ImGui::SetCursorScreenPos(ImVec2(x, bottom));
+    }
+
+    void DrawOverlayHome(ImDrawList* dl, float x, float w) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        Theme::GroupCaption(dl, ImVec2(x + Px(6), p.y), Lang::Tr("Инструменты поверх других окон"));
+        ImGui::SetCursorScreenPos(ImVec2(x, p.y + Px(24)));
+        ToolCard(dl, x, w, MIsland, "", Config::Value("overlay", "notch", "1") == "1", [](bool on) { SetOverlay("notch", on); });
+        ToolCard(dl, x, w, MPie, FirstTrigger("pie", "trigger", "0|m|3"), Config::Value("pie", "enabled", "1") == "1", [](bool on) { Config::SetValue("pie", "enabled", on ? "1" : "0"); });
+        ToolCard(dl, x, w, MTranslate, FirstTrigger("translate", "hotkey", "2|k|84"), Config::Value("translate", "enabled", "1") == "1",
+                 [](bool on) { Config::SetValue("translate", "enabled", on ? "1" : "0"); ScreenTranslate::Reload(); });
+        ToolCard(dl, x, w, MSearch, FirstTrigger("search", "hotkey", ScreenTranslate::kSearchHotkeyDefault), Config::Value("search", "enabled", "1") == "1",
+                 [](bool on) { Config::SetValue("search", "enabled", on ? "1" : "0"); ScreenTranslate::Reload(); });
+        ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + Px(12)));
+        { MGroup g(dl, "Общее", x, w);
+          bool all = Config::Value("overlay", "all", "1") == "1";
+          if (SwitchRow(g, Glyphs::Id::Layers, Glyphs::Tone::Amb, "Все инструменты поверх окон", "Выключено — островок, окно нагрузки и круговое меню прячутся разом", &all)) SetOverlay("all", all);
+          PageRow(g, MLoad, 1); }
+    }
+
+    // ---------------------------------------------------------------- страница «Островок»
+    void* g_islandTex = nullptr;
+    int g_islandTexW = 0, g_islandTexH = 0, g_islandShown = -1, g_islandState = 0;
+    double g_islandAsked = -10.0;
+    void DrawIslandPreview(ImDrawList* dl, float x, float w) {
+        // свежий кадр: при смене состояния сразу, иначе раз в 1,5 с (размер, глазки, музыка меняются на лету)
+        if ((ImGui::GetTime() - g_islandAsked > 1.5 || g_islandShown != g_islandState) && ImGui::GetTime() - g_islandAsked > 0.2) {
+            Notch::RequestPreview(g_islandState);
+            g_islandAsked = ImGui::GetTime();
+        }
+        int state = -1, tw = 0, th = 0;
+        std::vector<unsigned char> px;
+        if (Notch::TakePreview(&state, &px, &tw, &th) && tw > 0 && th > 0) {
+            if (g_islandTex) static_cast<IUnknown*>(g_islandTex)->Release();
+            g_islandTex = Graphics::CreateTexture(px.data(), tw, th);
+            g_islandTexW = tw; g_islandTexH = th; g_islandShown = state;
+        }
+        const float h = Px(150);
+        const ImVec2 a = ImGui::GetCursorScreenPos(), b(x + w, a.y + h);
+        dl->AddRectFilled(ImVec2(x, a.y), b, Theme::Light() ? Theme::Background(1).Mix({ 0, 0, 0 }, 0.03f).WithAlpha(1.0f) : IM_COL32(0, 0, 0, 60), Px(20));
+        dl->AddRect(ImVec2(x, a.y), b, Theme::Line(), Px(20), 0, Px(1));
+        dl->AddLine(ImVec2(x + Px(18), a.y + Px(14)), ImVec2(b.x - Px(18), a.y + Px(14)), Theme::Line(2.0f), Px(1)); // край экрана
+        if (g_islandTex && g_islandTexW > 0) {
+            float iw = static_cast<float>(g_islandTexW), ih = static_cast<float>(g_islandTexH);
+            const float k = std::min({ 1.0f, (w - Px(40)) / iw, (h - Px(60)) / ih });
+            iw *= k; ih *= k;
+            const ImVec2 i0(std::round(x + (w - iw) * 0.5f), a.y + Px(14));
+            dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_islandTex))), i0, ImVec2(i0.x + iw, i0.y + ih));
+        } else {
+            const char* t = Lang::Tr("рисую островок…");
+            Txt(dl, Theme::body, Px(13.5f), ImVec2(x + (w - TxtW(Theme::body, Px(13.5f), t)) * 0.5f, a.y + h * 0.45f), Theme::InkFaint(), t);
+        }
+        static const char* kStates[] = { "Покой", "Слушает", "Музыка" };
+        const int picked = Segments(dl, ImVec2(b.x - Px(12), b.y - Px(12) - Px(32)), Px(32), kStates, 3, g_islandState, "##islandState");
+        if (picked >= 0) g_islandState = picked;
+        ImGui::SetCursorScreenPos(ImVec2(x, b.y + Px(26)));
+    }
+
+    // Порядок блоков раскрытого островка: мини-полоска из трёх частей (ширины как у настоящего), часть тянут мышью влево-вправо
+    void IslandBlocksRow(MGroup& g) {
+        struct Blk { const char* key; const char* name; Theme::ToneId tone; float w; };
+        static const Blk kBlk[] = { { "lyrics", "Текст", Theme::ToneId::Blu, 170 }, { "media", "Медиа", Theme::ToneId::Ros, 292 }, { "dock", "Док", Theme::ToneId::Vio, 110 } };
+        int order[3] = { 0, 1, 2 };
+        { // разбор [overlay] notch_blocks; испорчено — по умолчанию
+            const std::string v = Config::Value("overlay", "notch_blocks", "lyrics,media,dock");
+            int n = 0, seen = 0;
+            size_t p = 0;
+            while (p <= v.size() && n < 3) {
+                const size_t e = std::min(v.find(',', p), v.size());
+                const std::string t = v.substr(p, e - p);
+                for (int i = 0; i < 3; ++i) if (t == kBlk[i].key && !(seen & (1 << i))) { order[n++] = i; seen |= 1 << i; }
+                p = e + 1;
+            }
+            if (n != 3) { order[0] = 0; order[1] = 1; order[2] = 2; }
+        }
+        const float h = Px(kRowH), stripW = std::min(Px(320), g.w * 0.5f), stripH = Px(34);
+        const ImVec2 p = g.Row(h, true);
+        RowLabel(g.dl, p, h, Glyphs::Id::Layers, Glyphs::Tone::Vio, "Порядок блоков", "Потяни часть полоски влево или вправо", g.w - Px(68) - stripW - Px(30));
+        const ImVec2 a(p.x + g.w - Px(14) - stripW, p.y + (h - stripH) * 0.5f);
+        const float total = kBlk[0].w + kBlk[1].w + kBlk[2].w, gap = Px(4);
+        static int s_drag = -1;     // какой блок тянут (номер в kBlk)
+        static float s_from = 0;    // откуда начали тянуть (x мыши)
+        float x = a.x;
+        bool changed = false;
+        for (int slot = 0; slot < 3; ++slot) {
+            const int b = order[slot];
+            const float bw = (stripW - gap * 2) * kBlk[b].w / total;
+            const ImVec2 s0(std::round(x), a.y), s1(std::round(x + bw), a.y + stripH);
+            ImGui::SetCursorScreenPos(s0);
+            ImGui::PushID("islandBlocks"); ImGui::PushID(b);
+            ImGui::InvisibleButton("##blk", ImVec2(s1.x - s0.x, stripH));
+            const bool hot = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
+            ImGui::PopID(); ImGui::PopID();
+            if (hot || active) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            if (ImGui::IsItemActivated()) { s_drag = b; s_from = ImGui::GetIO().MousePos.x; }
+            if (active && s_drag == b && !changed) {
+                const float dx = ImGui::GetIO().MousePos.x - s_from;
+                const int to = dx > Px(28) ? slot + 1 : dx < -Px(28) ? slot - 1 : slot;
+                if (to != slot && to >= 0 && to < 3) { std::swap(order[slot], order[to]); s_from = ImGui::GetIO().MousePos.x; changed = true; }
+            }
+            const Theme::Color c = Theme::Tone(kBlk[b].tone);
+            g.dl->AddRectFilled(s0, s1, c.WithAlpha(active ? 0.42f : hot ? 0.32f : 0.22f), Px(8));
+            g.dl->AddRect(s0, s1, c.WithAlpha(0.6f), Px(8), 0, Px(1));
+            const char* name = Lang::Tr(kBlk[b].name);
+            const float tw = TxtW(Theme::semibold, Px(13), name);
+            if (tw < s1.x - s0.x - Px(6)) Txt(g.dl, Theme::semibold, Px(13), ImVec2(std::round((s0.x + s1.x - tw) * 0.5f), std::round(a.y + (stripH - Px(13)) * 0.5f - Px(1))), Theme::kInk, name);
+            x += bw + gap;
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) s_drag = -1;
+        if (changed) {
+            std::string v;
+            for (int i = 0; i < 3; ++i) v += (i ? "," : "") + std::string(kBlk[order[i]].key);
+            Config::SetValue("overlay", "notch_blocks", v);
+            Config::ForgetSection("overlay");
+            Notch::Reload();
+        }
+        g.End(h);
+    }
+
+    void DrawIslandPage(ImDrawList* dl, float x, float w) {
+        DrawIslandPreview(dl, x, w);
+        { MGroup g(dl, nullptr, x, w);
+          bool on = Config::Value("overlay", "notch", "1") == "1";
+          if (SwitchRow(g, Glyphs::Id::Island, Glyphs::Tone::Pea, "Показывать островок", "Подведи мышку к краю экрана — раскроется", &on)) SetOverlay("notch", on);
+          const int edge = std::clamp(std::atoi(Config::Value("overlay", "notch_edge", "0").c_str()), 0, 3);
+          const int along = std::clamp(std::atoi(Config::Value("overlay", "notch_along", "500").c_str()), 0, 1000);
+          static const char* kWhereH[] = { "Слева", "По центру", "Справа" };
+          static const char* kWhereV[] = { "Сверху", "По центру", "Снизу" };
+          const int where = along < 250 ? 0 : along > 750 ? 2 : 1;
+          const int pw = SegRow(g, Glyphs::Id::Pin, Glyphs::Tone::Ros, "Где на экране", nullptr, edge >= 2 ? kWhereV : kWhereH, 3, where);
+          if (pw >= 0) { Config::SetValue("overlay", "notch_along", pw == 0 ? "0" : pw == 2 ? "1000" : "500"); Config::ForgetSection("overlay"); Notch::Reload(); }
+          const int scale = std::clamp(std::atoi(Config::Value("overlay", "notch_scale", "100").c_str()), 70, 150);
+          static const char* kSize[] = { "Компактный", "Обычный", "Крупный" };
+          static const char* kSizePct[] = { "88", "100", "115" };
+          const int ps = SegRow(g, Glyphs::Id::Ruler, Glyphs::Tone::Tea, "Размер", nullptr, kSize, 3, scale < 94 ? 0 : scale >= 108 ? 2 : 1);
+          if (ps >= 0) { Config::SetValue("overlay", "notch_scale", kSizePct[ps]); Config::ForgetSection("overlay"); Notch::Reload(); }
+          IslandBlocksRow(g);
+          static bool s_place = false;
+          static const char* kEdges[] = { "верх", "низ", "лево", "право" };
+          ExpandRow(g, Glyphs::Id::Compass, Glyphs::Tone::Blu, "Край и точное место", "Перетащи островок на мини-экране к любому краю", Lang::Tr(kEdges[edge]), &s_place);
+          if (s_place) {
+              const float ph = IslandSettings::PlacePickerHeight(w - Px(20));
+              const ImVec2 q = g.Row(ph, true);
+              ImGui::SetCursorScreenPos(ImVec2(q.x + Px(10), q.y));
+              IslandSettings::PlacePicker(dl, w - Px(20));
+              g.End(ph);
+          }
+          if (Config::Value("overlay", "notch_eyes", "1") == "1") {
+              static bool s_eyes = false;
+              static const char* kShapes[] = { "овалы", "сердечки", "звёздочки", "стрелочки", "плюсики", "искры" };
+              const int shape = std::clamp(std::atoi(Config::Value("overlay", "notch_eye_shape", "0").c_str()), 0, 5);
+              ExpandRow(g, Glyphs::Id::Eye, Glyphs::Tone::Pea, "Форма глазок", nullptr, Lang::Tr(kShapes[shape]), &s_eyes);
+              if (s_eyes) {
+                  const float eh = IslandSettings::EyeShapesHeight(w - Px(36)) + Px(16);
+                  const ImVec2 q = g.Row(eh, true);
+                  ImGui::SetCursorScreenPos(ImVec2(q.x + Px(18), q.y + Px(12)));
+                  IslandSettings::EyeShapes(dl, w - Px(36));
+                  g.End(eh);
+              }
+          } }
+        struct Mod { Glyphs::Id glyph; Glyphs::Tone tone; const char* title; const char* key; const char* def; };
+        static const Mod kMods[] = {
+            { Glyphs::Id::Music, Glyphs::Tone::Ros, "Музыка", "notch_music", "1" }, { Glyphs::Id::Lyrics, Glyphs::Tone::Vio, "Текст песен", "notch_lyrics", "1" },
+            { Glyphs::Id::Download, Glyphs::Tone::Tea, "Загрузки", "notch_downloads", "1" }, { Glyphs::Id::Timer, Glyphs::Tone::Blu, "Секундомер", "notch_stopwatch", "1" },
+            { Glyphs::Id::Trash, Glyphs::Tone::Ros, "Удаление файлов", "notch_shelf", "1" },
+            { Glyphs::Id::Keys, Glyphs::Tone::Vio, "Раскладка клавиатуры", "notch_layout", "1" }, { Glyphs::Id::Battery, Glyphs::Tone::Tea, "Заряд", "notch_power", "1" },
+            { Glyphs::Id::Clock, Glyphs::Tone::Blu, "Часы в покое", "notch_idle", "1" }, { Glyphs::Id::Wave, Glyphs::Tone::Ros, "Волна музыки", "notch_wave", "1" },
+            { Glyphs::Id::Eye, Glyphs::Tone::Pea, "Глазки", "notch_eyes", "1" },
+        };
+        Compact items[IM_ARRAYSIZE(kMods)];
+        for (int i = 0; i < IM_ARRAYSIZE(kMods); ++i) items[i] = { kMods[i].glyph, kMods[i].tone, kMods[i].title, Config::Value("overlay", kMods[i].key, kMods[i].def) == "1" };
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        Theme::GroupCaption(dl, ImVec2(x + Px(6), p.y), Lang::Tr("Что показывать"));
+        ImGui::SetCursorScreenPos(ImVec2(x, p.y + Px(24)));
+        const int t = CompactGrid(dl, x, w, items, IM_ARRAYSIZE(kMods));
+        if (t >= 0) SetOverlay(kMods[t].key, !items[t].on);
+    }
+
+    // ---------------------------------------------------------------- страница «Внешний вид»: всё главное на одном экране без прокрутки
+    void DrawAppearancePage(ImDrawList* dl, float x, float w) {
+        { MGroup g(dl, nullptr, x, w);
+          // тема: сегменты в строке, под ними — плитки атмосфер в один ряд
+          const float h = Px(kRowH), previewW = std::min(Px(150), (w - Px(68) - Px(18) - Px(28)) / 3.0f), tilesH = std::round(previewW * 0.62f) + Px(Theme::kControlText) + Px(26);
+          const ImVec2 p = g.Row(h + tilesH, true);
+          static const char* kModes[] = { "Как в системе", "Светлая", "Тёмная" };
+          const int mode = Theme::Mode(), shown = mode == 2 ? 0 : mode == 1 ? 1 : 2;
+          const float segW = SegmentsWidth(kModes, 3);
+          RowLabel(dl, p, h, Glyphs::Id::Theme, Glyphs::Tone::Vio, "Тема", nullptr, w - Px(68) - segW - Px(30));
+          const int pm = Segments(dl, ImVec2(p.x + w - Px(14), p.y + (h - Px(34)) * 0.5f), Px(34), kModes, 3, shown, "##themeMode");
+          if (pm >= 0) { Theme::SetMode(pm == 0 ? 2 : pm == 1 ? 1 : 0); Theme::ReloadOptions(); }
+          ThemeChoice(ImVec2(p.x + Px(68), p.y + h - Px(6)), previewW);
+          g.End(h + tilesH);
+
+          // любимый цвет: кружки 24 в той же строке справа
+          { const ImVec2 q = g.Row(h, true);
+            const int presets = Theme::kAccentPresets;
+            const float r = Px(12), step = Px(32);
+            const float rowW = step * presets + Px(8);
+            RowLabel(dl, q, h, Glyphs::Id::Heart, Glyphs::Tone::Ros, "Любимый цвет", nullptr, w - Px(68) - rowW - Px(30));
+            const Settings s = Config::Get();
+            for (int i = 0; i < presets; ++i) {
+                ImGui::PushID(i);
+                if (Widgets::Swatch("##accent", ImVec2(q.x + w - Px(18) - r - (presets - 1 - i) * step, q.y + h * 0.5f), r, Theme::AccentPreset(i).WithAlpha(1.0f), s.accent == i))
+                    Config::Update([&](Settings& x2) { x2.accent = i; });
+                ImGui::PopID();
+            }
+            g.End(h); }
+
+          // фон: «Дыхание / Шёлк / Голос» и выключатель
+          { static const char* kNames[] = { "Сакура", "Звезда", "Нити", "Вуаль", "Каракули" }; // остальные фоны — в «Все настройки вида»
+            static const int kValues[] = { 25, 26, 27, 28, 23 };
+            const bool on = Config::Value("look", "backdrop_on", "1") == "1";
+            int cur = -1;
+            for (int i = 0; i < 5; ++i) if (kValues[i] == static_cast<int>(Config::Get().backdrop)) cur = i;
+            const char* kWith[] = { "Нет", kNames[0], kNames[1], kNames[2], kNames[3], kNames[4] };
+            const int ps = SegRow(g, Glyphs::Id::Wallpaper, Glyphs::Tone::Blu, "Фон", "Живой фон главного экрана", kWith, 6, on ? cur + 1 : 0);
+            if (ps == 0) Config::SetValue("look", "backdrop_on", "0");
+            else if (ps > 0) { Config::SetValue("look", "backdrop_on", "1"); Config::Update([&](Settings& x2) { x2.backdrop = static_cast<Backdrop>(kValues[ps - 1]); }); } }
+
+          // «Каракули» — свои настройки под стрелочкой (его просьба 28.11): узор-тетрадь, сколько, размер, яркость, где, какие, движение
+          if (Config::Value("look", "backdrop_on", "1") == "1" && Config::Get().backdrop == Backdrop::Doodles) {
+            static bool s_open = false;
+            { const ImVec2 q = g.Row(h, true);
+              RowLabel(dl, q, h, Glyphs::Id::Heart, Glyphs::Tone::Ros, "Каракули", s_open ? "Узор, сколько, где и какие" : "Нажми, чтобы настроить", w - Px(120));
+              ImGui::SetCursorScreenPos(q);
+              if (ImGui::InvisibleButton("##doodlesOpen", ImVec2(w, h))) s_open = !s_open;
+              if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+              static float s_arrow = 0;
+              Theme::Motion::To(s_arrow, s_open ? 1.0f : 0.0f, ImGui::GetIO().DeltaTime, Theme::Motion::kFast);
+              const ImVec2 ac(q.x + w - Px(30), q.y + h * 0.5f);
+              const float r = Px(5), an = s_arrow * 1.5708f; // стрелка вправо → вниз
+              const auto R = [&](float x, float y) { return ImVec2(ac.x + x * std::cos(an) - y * std::sin(an), ac.y + x * std::sin(an) + y * std::cos(an)); };
+              dl->AddPolyline(std::vector<ImVec2>{ R(-r * 0.5f, -r), R(r * 0.5f, 0), R(-r * 0.5f, r) }.data(), 3, Theme::kInkSoft, 0, Px(1.8f));
+              g.End(h); }
+            if (s_open) {
+              const auto num = [](const char* key, const char* def) { return std::atoi(Config::Value("doodles", key, def).c_str()); };
+              static const char* kPattern[] = { "Каракули", "Клетка", "Линейка", "Точки" };
+              const int pp = SegRow(g, Glyphs::Id::Doc, Glyphs::Tone::Vio, "Узор", "Основа под рисунками", kPattern, 4, std::clamp(num("pattern", "0"), 0, 3));
+              if (pp >= 0) Config::SetValue("doodles", "pattern", std::to_string(pp));
+              struct SliderDef { const char* key; const char* def; const char* title; const char* about; int lo, hi; const char* fmt; };
+              static const SliderDef kSliders[] = {
+                  { "amount", "100", "Сколько", "0 — только узор, без рисунков", 0, 200, "%d%%" },
+                  { "size", "100", "Размер", nullptr, 50, 200, "%d%%" },
+                  { "bright", "100", "Заметность", nullptr, 30, 250, "%d%%" } };
+              for (const SliderDef& sd : kSliders) {
+                const ImVec2 q = g.Row(h, true);
+                const float sw = std::min(Px(260), w * 0.38f);
+                RowLabel(dl, q, h, Glyphs::Id::Sliders, Glyphs::Tone::Blu, sd.title, sd.about, w - Px(68) - sw - Px(40));
+                int value = std::clamp(num(sd.key, sd.def), sd.lo, sd.hi);
+                ImGui::SetCursorScreenPos(ImVec2(q.x + w - Px(18) - sw, q.y + h * 0.5f - Px(12)));
+                ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+                ImGui::PushID(sd.key);
+                if (Widgets::Slider("##v", &value, sd.lo, sd.hi, sd.fmt, sw)) Config::SetValue("doodles", sd.key, std::to_string(value));
+                ImGui::PopID();
+                ImGui::PopFont();
+                g.End(h);
+              }
+              static const char* kPlace[] = { "Везде", "По краям", "В углах" };
+              const int pl = SegRow(g, Glyphs::Id::Layers, Glyphs::Tone::Tea, "Где", "Под полем ввода рисунки всегда тише", kPlace, 3, std::clamp(num("place", "0"), 0, 2));
+              if (pl >= 0) Config::SetValue("doodles", "place", std::to_string(pl));
+              { // какие рисунки: шесть слов-переключателей
+                const ImVec2 q = g.Row(h, true);
+                static const char* kKinds[] = { "звёзды", "сердца", "спирали", "волны", "плюсы", "искры" };
+                int kinds = std::clamp(num("kinds", "63"), 0, 63);
+                float totalW = 0;
+                for (const char* k : kKinds) totalW += TxtW(Theme::semibold, Px(13), Lang::Tr(k)) + Px(24) + Px(6);
+                RowLabel(dl, q, h, Glyphs::Id::Star, Glyphs::Tone::Amb, "Какие", nullptr, w - Px(68) - totalW);
+                float x = q.x + w - Px(14) - totalW;
+                for (int k = 0; k < 6; ++k) {
+                  const char* label = Lang::Tr(kKinds[k]);
+                  const float cw = TxtW(Theme::semibold, Px(13), label) + Px(24);
+                  const ImVec2 c0(x, q.y + h * 0.5f - Px(15)), c1(x + cw, q.y + h * 0.5f + Px(15));
+                  const bool on = (kinds >> k) & 1;
+                  ImGui::SetCursorScreenPos(c0);
+                  ImGui::PushID(k);
+                  if (ImGui::InvisibleButton("##kind", ImVec2(cw, c1.y - c0.y))) { kinds ^= 1 << k; Config::SetValue("doodles", "kinds", std::to_string(kinds)); }
+                  const bool hov = ImGui::IsItemHovered();
+                  ImGui::PopID();
+                  if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                  dl->AddRectFilled(c0, c1, on ? Theme::Accent().WithAlpha(Theme::Light() ? 0.16f : 0.24f) : Theme::Overlay(hov ? 10 : 5), Px(15));
+                  Txt(dl, Theme::semibold, Px(13), ImVec2(c0.x + Px(12), (c0.y + c1.y - Px(13)) * 0.5f - Px(1)), on ? Theme::kInk : Theme::kInkSoft, label);
+                  x += cw + Px(6);
+                }
+                g.End(h);
+              }
+              { const ImVec2 q = g.Row(h, true);
+                RowLabel(dl, q, h, Glyphs::Id::Wave, Glyphs::Tone::Pea, "Покачиваются", nullptr, w - Px(120));
+                bool motion = Config::Value("doodles", "motion", "1") == "1";
+                Widgets::SetNextToggleHit(q, ImVec2(q.x + w, q.y + h));
+                if (Widgets::Toggle("##doodleMotion", ImVec2(q.x + w - Px(18) - Px(34), q.y + h * 0.5f - Px(9)), &motion, Theme::Accent().WithAlpha(1.0f)))
+                  Config::SetValue("doodles", "motion", motion ? "1" : "0");
+                g.End(h); }
+            }
+          }
+
+          // размер интерфейса: 80–120 %
+          { const ImVec2 q = g.Row(h, true);
+            const float sw = std::min(Px(260), w * 0.38f);
+            RowLabel(dl, q, h, Glyphs::Id::Search, Glyphs::Tone::Tea, "Размер интерфейса", "Текст и блоки вместе", w - Px(68) - sw - Px(40));
+            static int s_scale = -1;
+            if (s_scale < 0) s_scale = Theme::FontScale();
+            ImGui::SetCursorScreenPos(ImVec2(q.x + w - Px(18) - sw, q.y + h * 0.5f - Px(12)));
+            ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+            Widgets::Slider("##fontSizeMin", &s_scale, 80, 120, "%d%%", sw);
+            ImGui::PopFont();
+            if (ImGui::IsItemDeactivatedAfterEdit()) Theme::SetFont(Theme::FontIndex(), s_scale); // шрифты грузим, когда ползунок отпустили
+            g.End(h); }
+
+          // шрифт
+          { const ImVec2 q = g.Row(h, true);
+            const float cw = std::min(Px(260), w * 0.38f);
+            RowLabel(dl, q, h, Glyphs::Id::Font, Glyphs::Tone::Amb, "Шрифт", nullptr, w - Px(68) - cw - Px(40));
+            ImGui::SetCursorScreenPos(ImVec2(q.x + w - Px(18) - cw, q.y + h * 0.5f - Px(17)));
+            ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+            DrawFontFace(cw);
+            ImGui::PopFont();
+            g.End(h); }
+          PageRow(g, MLookMore, 0); }
+    }
+
+    // ---------------------------------------------------------------- вся страница
+    void DrawMinimal(ImVec2 origin, ImVec2 size, float dt) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float w = std::min(Px(760), size.x - Px(48)), x = std::round(origin.x + (size.x - w) * 0.5f);
+        const float y0 = origin.y + Px(10);
+        bool searched = false;
+        Tour::Mark("search", ImVec2(x, y0), ImVec2(x + w, y0 + Px(46)));
+        if (DrawSearchField(dl, ImVec2(x, y0), w)) searched = true; // поиск 46 / 15 px
+        const std::wstring query = Lower(Text::Trim(g_query).c_str());
+        const float y1 = y0 + Px(46) + Px(14);
+        if (g_mpage < 0) { // переключатель «Приложение / Поверх экрана» на всю ширину (38 / 14,5)
+            const float h = Px(38);
+            const ImVec2 a(x, y1), b(x + w, y1 + h);
+            dl->AddRectFilled(a, b, CtlFill(), h * 0.5f);
+            static Theme::Motion::Spring s_tabSpring{ static_cast<float>(g_tab), 0.0f };
+            const float s_pos = std::clamp(s_tabSpring.Step(static_cast<float>(g_navPending && g_navPage < 0 ? g_navTab : g_tab), dt, Theme::Motion::kNormal), 0.0f, 1.0f);
+            const float half = (w - Px(8)) * 0.5f;
+            const ImVec2 s0(a.x + Px(4) + half * s_pos, a.y + Px(4)), s1(s0.x + half, b.y - Px(4));
+            if (Theme::Light()) Theme::SoftShadow(dl, s0, s1, (s1.y - s0.y) * 0.5f, Px(1), Px(5), Theme::ShadowColor(1.8f));
+            dl->AddRectFilled(s0, s1, Theme::Light() ? Theme::SurfaceSolid() : IM_COL32(255, 255, 255, 26), (s1.y - s0.y) * 0.5f);
+            static const Glyphs::Id kGlyph[] = { Glyphs::Id::Gear, Glyphs::Id::Overlay };
+            static const char* kName[] = { "Приложение", "Поверх экрана" };
+            for (int i = 0; i < 2; ++i) {
+                const ImVec2 h0(a.x + Px(4) + half * i, a.y), h1(h0.x + half, b.y);
+                ImGui::SetCursorScreenPos(h0);
+                ImGui::PushID(i);
+                if (ImGui::InvisibleButton("##tab", ImVec2(half, h))) { if (g_tab != i || g_navPending) OpenMPage(-1, i); g_query[0] = 0; }
+                if (ImGui::IsItemHovered() && g_tab != i) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::PopID();
+                const char* name = Lang::Tr(kName[i]);
+                const float fs = Px(14.5f), tw = Px(18) + Px(8) + TxtW(Theme::semibold, fs, name), tx = std::round((h0.x + h1.x - tw) * 0.5f);
+                const float on = std::clamp(1.0f - std::fabs(s_pos - i), 0.0f, 1.0f);
+                const ImU32 ink = on > 0.5f ? Theme::kInk : Theme::kInkSoft;
+                Glyphs::Draw(dl, kGlyph[i], ImVec2(tx + Px(9), (a.y + b.y) * 0.5f), Px(18), ink, on > 0.5f && Theme::Light() ? Theme::SurfaceSolid() : (Theme::Light() ? Theme::Background(0).WithAlpha(1.0f) : IM_COL32(48, 42, 60, 255)));
+                Txt(dl, Theme::semibold, fs, ImVec2(tx + Px(26), (a.y + b.y - fs) * 0.5f - Px(1)), ink, name);
+            }
+        } else { // «< Настройки» и заголовок страницы 30
+            const char* back = Lang::Tr("Настройки");
+            const float fs = Px(14), bw = Px(16) + TxtW(Theme::body, fs, back);
+            ImGui::SetCursorScreenPos(ImVec2(x - Px(4), y1 - Px(4)));
+            if (ImGui::InvisibleButton("##mBack", ImVec2(bw + Px(8), Px(26)))) { OpenMPage(-1, g_tab); g_query[0] = 0; }
+            const bool hot = ImGui::IsItemHovered();
+            if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const ImU32 col = hot ? Theme::kInk : Theme::InkSoft2();
+            const float cy = y1 + Px(9);
+            dl->AddLine(ImVec2(x + Px(6), cy - Px(5)), ImVec2(x + Px(1), cy), col, Px(1.7f));
+            dl->AddLine(ImVec2(x + Px(1), cy), ImVec2(x + Px(6), cy + Px(5)), col, Px(1.7f));
+            Txt(dl, Theme::body, fs, ImVec2(x + Px(14), cy - fs * 0.6f), col, back);
+            if (g_mpage >= 0) Txt(dl, Theme::semibold, Px(30), ImVec2(x, y1 + Px(22)), Theme::kInk, Lang::Tr(kMPage[g_mpage].name));
+        }
+        const float contentTop = y1 + Px(54);
+
+        // прокрутка — на всю ширину окна (полоса у края), содержимое — колонкой по центру
+        if (g_lastShown == -1) { ImGui::SetNextWindowScroll(ImVec2(0, 0)); g_lastShown = 0; }
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, contentTop));
+        ImGui::BeginChild("##settingsMinimal", ImVec2(size.x - Px(6), origin.y + size.y - contentTop), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+        ImDrawList* cl = ImGui::GetWindowDrawList();
+        const int vtx0 = cl->VtxBuffer.Size;
+        const ImVec2 bodyPos = ImGui::GetWindowPos(), bodySize = ImGui::GetWindowSize();
+        g_viewTop = bodyPos.y; g_viewBottom = bodyPos.y + bodySize.y;
+        Widgets::SmoothScroll(&g_scrollTo);
+        if (g_navPending && (g_leaveT += dt / Theme::Motion::kFast) >= 1.0f) { g_navPending = false; ApplyMPage(g_navPage, g_navTab); ImGui::SetScrollY(0.0f); }
+        const float leave = g_navPending ? Theme::Motion::Out(g_leaveT) : 0.0f;
+        if (!g_navPending) Theme::Motion::To(g_contentAnim, 1.0f, dt, Theme::Motion::kLarge);
+        const float appear = g_navPending ? 1.0f : Theme::Motion::Out(std::min(1.0f, g_contentAnim * 1.05f));
+        const float pageTop = g_mpage >= 0 ? Px(18) : Px(26); // под заголовком 30 — без пустой полосы (компактнее)
+        ImGui::SetCursorScreenPos(ImVec2(x, bodyPos.y - ImGui::GetScrollY() + pageTop + std::round((1.0f - appear) * Px(24) * g_sectionDir - leave * Px(12))));
+        if (!query.empty()) { // поиск — по всем разделам, строки как на страницах
+            bool any = false;
+            for (int s = 0; s < kSections; ++s) {
+                if (!std::any_of(std::begin(kItems), std::end(kItems), [&](const Item& it) { return it.section == s && Matches(it, query) && !IsAdvanced(it.title); })) continue;
+                any = true;
+                DrawCard(static_cast<Section>(s), query, w);
+                ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y));
+            }
+            if (!any) {
+                const std::string empty = std::string(Lang::Tr("ничего не нашла по")) + " «" + Text::Trim(g_query) + "»";
+                Txt(cl, Theme::body, Px(14), ImVec2(x + (w - TxtW(Theme::body, Px(14), empty.c_str())) * 0.5f, ImGui::GetCursorScreenPos().y + Px(30)), Theme::InkFaint(), empty.c_str());
+                ImGui::Dummy(ImVec2(w, Px(60)));
+            }
+        } else if (g_mpage < 0) {
+            if (g_tab == 0) DrawAppHome(cl, x, w); else DrawOverlayHome(cl, x, w);
+        } else if (g_mpage == MIsland) {
+            DrawIslandPage(cl, x, w);
+        } else if (g_mpage == MAppearance) {
+            DrawAppearancePage(cl, x, w);
+        } else {
+            g_page = g_section = kMPage[g_mpage].section;
+            g_cardPage = g_mpage;
+            DrawCard(kMPage[g_mpage].section, query, w);
+            g_cardPage = -1;
+        }
+        ImGui::Dummy(ImVec2(w, Px(16)));
+        Theme::FadeEdges(cl, vtx0, bodyPos.y, bodyPos.y + bodySize.y, Px(24));
+        if (const float alpha = appear * (1.0f - leave); alpha < 0.999f) // уезжающая гаснет, новая проявляется
+            for (int i = vtx0; i < cl->VtxBuffer.Size; ++i) {
+                ImU32& c = cl->VtxBuffer[i].col;
+                c = (c & 0x00FFFFFFu) | (static_cast<ImU32>((c >> 24) * alpha) << 24);
+            }
+        ImGui::EndChild();
+        if (searched) { g_lastShown = -1; g_contentAnim = 0.3f; }
+    }
+}
+
 void SettingsPage::Open(int section) {
     static const int kFromOldSections[13] = { 0, 6, 3, 3, 3, 0, 4, 5, 2, 2, 0, 0, 0 }; // обучение и проверки зовут разделы старыми номерами
     if (section >= 0 && section < 13) section = kFromOldSections[section];
     if (section >= 0 && section < kSections) {
         g_section = section;
-        g_scrollToSection = section;
+        g_page = section; // сразу этот раздел
+        const int mp = MPageForSection(section);
+        OpenMPage(mp, section == OverlayPage ? 1 : 0);
+        g_scrollTo = 0.0f;
         g_holdSectionUntil = ImGui::GetTime() + 0.8;
-    }
+    } else if (!g_open) { g_page = -1; g_mpage = -1; } // просто открыли — главная настроек
     if (g_open) return;
     LoadBuffers();
     g_open = true;
@@ -2482,24 +4111,45 @@ void SettingsPage::Open(int section) {
 }
 
 void SettingsPage::Close() { g_open = false; }
+void SettingsPage::OpenIsland() { g_islandRequest = true; } // откроется в PollReveal — там же закрываются другие страницы
+void SettingsPage::OpenTab(int tab, int page) { Open(-1); OpenMPage(page >= 0 && page < kMPages ? page : -1, tab ? 1 : 0); }
 bool SettingsPage::IsOpen() { return g_open; }
+// В минимализме место в настройках — страница (g_mpage) и вкладка списка: page ≥ 0 — страница, −1 — список «Приложение», −2 — «Поверх экрана».
+int SettingsPage::Page() { return Theme::Aurora() ? (g_navPending ? (g_navPage >= 0 ? g_navPage : -1 - g_navTab) : g_mpage >= 0 ? g_mpage : -1 - g_tab) : g_page; }
+bool SettingsPage::Back() {
+    if (!Theme::Aurora()) { if (g_page < 0) return false; SetPage(-1); return true; }
+    const int page = g_navPending ? g_navPage : g_mpage;
+    if (page < 0) return false;
+    OpenMPage(-1, page >= MIsland ? 1 : 0); // наверх — к списку своей вкладки
+    return true;
+}
+void SettingsPage::SetPage(int page) {
+    if (Theme::Aurora()) { OpenMPage(page >= 0 && page < kMPages ? page : -1, page >= 0 ? (page >= MIsland ? 1 : 0) : (page == -2 ? 1 : 0)); return; }
+    if (page == g_page) return;
+    g_sectionDir = page > g_page ? 1 : -1;
+    g_page = page >= 0 && page < kSections ? page : -1;
+    if (g_page >= 0) g_section = g_page;
+    if (g_page < 0) g_mpage = -1; else if (g_mpage < 0 || kMPage[g_mpage].section != g_page) g_mpage = MPageForSection(g_page);
+    g_contentAnim = 0.35f;
+    g_scrollTo = 0.0f;
+}
 bool SettingsPage::Covers() { return g_open && g_anim > 0.97f; }
 float SettingsPage::Visibility() { return g_anim; }
 
 void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
     g_anim += ((g_open ? 1.0f : 0.0f) - g_anim) * Theme::Ease(dt, g_open ? 13.0f : 24.0f); // старая страница исчезает сразу, не наезжая на новую
     if (g_anim < 0.04f) return;
-    const float ease = 1.0f - std::pow(1.0f - g_anim, 3.0f);
+    const float ease = Theme::PageAlpha(g_anim, g_open);
     const float slide = (1.0f - ease) * Px(14); // въезжает чуть снизу
 
-    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_open, g_anim, screen.x), top)); // правее панели вкладок
+    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_slide, g_open, g_anim, screen.x), top)); // правее панели вкладок
     ImGui::SetNextWindowSize(ImVec2(screen.x - Theme::railWidth, screen.y - top));
     if (g_justOpened) ImGui::SetNextWindowFocus();
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ease);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, PageColor(Config::Get().glass ? 0.22f : 0.5f)); // лёгкое затемнение, фон Ани виден целиком
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, PageColor(Config::Get().glass ? 0.7f : 0.85f)); // фон Ани виден, но не мешает читать (3D-фоны яркие)
     if (g_reveal >= 0 && (g_revealTime += dt) > kRevealSeconds) g_reveal = -1;
     ImGui::Begin("##settingsPage", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -2510,26 +4160,43 @@ void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
     const float margin = Px(16);
 
     // разделы слева — плавающая карточка (в узком окне — только значки)
-    const float sideDefault = size.x < Px(760) ? Px(54) : Px(224); // «Безопасность и связь» целиком помещается
-    const float sideWidth = std::clamp(sideDefault * HomeLayout::Scale("set_side"), Px(54), std::max(Px(54), size.x - Px(40)));
-    const float headerY = origin.y + Px(24);
+    const float headerY = origin.y + Px(8); // заголовок и поиск — повыше, настройкам больше места
 
-    // колонка настроек — по центру окна, но не наезжая на меню слева
-    const float sideRight = origin.x + Px(20) + sideDefault + Px(28);
-    float columnWidth = std::min(Px(900), origin.x + size.x - margin - Px(12) - sideRight);
-    float left = std::max(origin.x + (size.x - columnWidth) * 0.5f, sideRight);
+    // разделы — плитками столбиком слева, колонка настроек — правее, широкая (до 1280)
+    // «компактный минимализм»: слева узкая колонка (поиск + разделы с эмодзи), справа — открытый раздел строками
+    const bool minimal = Theme::Aurora();
+    if (minimal) { // «компактный минимализм»: колонка по центру, вкладки «Приложение / Поверх экрана», страницы разделов
+        DrawMinimal(origin, size, dt);
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(4);
+        g_justOpened = false;
+        if (g_colorDirty && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) { Config::Save(); g_colorDirty = false; }
+        return;
+    }
+    const float sideW = std::clamp(size.x * 0.2f, Px(200), Px(240)), sideX = origin.x + Px(20);
+    const float tilesW = minimal ? sideW : 0.0f; // в прежнем виде меню разделов слева нет: разделы — на главной настроек (вариант F)
+    const float sideRight = minimal ? sideX + sideW + Px(32) : origin.x + margin;
+    float columnWidth = std::min(minimal ? Px(860) : Px(1100), origin.x + size.x - margin - Px(12) - sideRight);
+    const float left = minimal ? sideRight : std::max(sideRight, origin.x + (size.x - columnWidth) * 0.5f);
     columnWidth = std::min(columnWidth, origin.x + size.x - margin - Px(12) - left);
     const float right = left + columnWidth;
 
-    const float titleWidth = Widgets::TextSize(Theme::hero, "Настройки").x;
-    float searchWidth = std::min(Px(320), columnWidth - titleWidth - Px(24));
-    ImVec2 searchPos(right - searchWidth, headerY);
-    float contentTop = headerY + Px(64);
-    if (searchWidth < Px(180)) { // не влезает рядом с заголовком — под ним во всю ширину
+    const char* pageTitle = g_page >= 0 ? kInfo[g_page].name : "Настройки";
+    const float backW = g_page >= 0 && !minimal ? Px(44) : 0.0f; // в разделе — стрелка «назад» перед названием
+    const float titleSize = Px(26), aboutSize = Px(14);
+    const float titleWidth = minimal
+        ? std::max(Theme::semibold->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, Lang::Tr(pageTitle)).x, Theme::body->CalcTextSizeA(aboutSize, FLT_MAX, 0.0f, Lang::Tr(kInfo[g_page].about)).x)
+        : Widgets::TextSize(Theme::hero, Lang::Tr(pageTitle)).x + backW;
+    float searchWidth = minimal ? sideW : std::min(Px(320), columnWidth - titleWidth - Px(24));
+    ImVec2 searchPos = minimal ? ImVec2(sideX, headerY + Px(4)) : ImVec2(right - searchWidth, headerY);
+    float contentTop = headerY + (minimal ? Px(70) : Px(56));
+    if (!minimal && searchWidth < Px(180)) { // не влезает рядом с заголовком — под ним во всю ширину
         searchWidth = right - left;
         searchPos = ImVec2(left, contentTop);
         contentTop += Px(52);
     }
+    const float tilesTop = contentTop, tilesH = Px(37) * kSections + Px(14);
 
     // «Редактирование»: заголовок, поиск, разделы и карточки двигаются. Пока ничего не трогали — всё как задумано;
     // иначе прокрутка на всю страницу, а заголовок, поиск и разделы рисуются в ней поверх карточек (иначе под прокруткой их не нажать)
@@ -2547,7 +4214,20 @@ void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
         HomeLayout::SetArea(pageMin, pageMax);
         const ImVec2 ts = HomeLayout::Shift("set_title", screen);
         const ImVec2 title(left + ts.x, headerY + ts.y);
-        Widgets::Text(dl, Theme::hero, title, Theme::kInk, "Настройки");
+        if (g_page >= 0 && !minimal) { // назад — на главную настроек
+            ImGui::SetCursorScreenPos(ImVec2(title.x - Px(4), title.y + Px(8)));
+            if (ImGui::InvisibleButton("##settingsBack", ImVec2(Px(36), Px(36)))) { g_page = -1; g_contentAnim = 0.35f; g_sectionDir = -1; g_scrollTo = 0.0f; }
+            const bool bh = ImGui::IsItemHovered();
+            if (bh) { dl->AddRectFilled(ImVec2(title.x - Px(4), title.y + Px(8)), ImVec2(title.x + Px(32), title.y + Px(44)), Theme::Overlay(14), Px(10)); Widgets::Tooltip("%s", Lang::Tr("все настройки")); }
+            const ImVec2 c(title.x + Px(14), title.y + Px(26));
+            dl->AddLine(ImVec2(c.x + Px(4), c.y - Px(8)), ImVec2(c.x - Px(4), c.y), bh ? Theme::kInk : Theme::kInkSoft, Px(2));
+            dl->AddLine(ImVec2(c.x - Px(4), c.y), ImVec2(c.x + Px(4), c.y + Px(8)), bh ? Theme::kInk : Theme::kInkSoft, Px(2));
+        }
+        if (minimal) { // название раздела и одна строка пояснения — без плиток и градиентов
+            dl->AddText(Theme::semibold, titleSize, ImVec2(title.x, title.y + Px(2)), Theme::kInk, Lang::Tr(pageTitle));
+            dl->AddText(Theme::body, aboutSize, ImVec2(title.x + Px(1), title.y + titleSize + Px(8)), Theme::InkSoft2(), Lang::Tr(kInfo[g_page].about));
+        } else
+        Widgets::Text(dl, Theme::hero, ImVec2(title.x + backW, title.y), Theme::kInk, pageTitle);
         HomeLayout::Report("set_title", "заголовок", ImVec2(title.x - Px(8), title.y - Px(6)), ImVec2(title.x + titleWidth + Px(8), title.y + Px(52)), HomeLayout::kFixed);
 
         const ImVec2 ss = HomeLayout::Shift("set_search", screen);
@@ -2557,12 +4237,8 @@ void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
         if (DrawSearchField(dl, search, searchW)) searched = true;
         HomeLayout::Report("set_search", "поиск", ImVec2(search.x - Px(4), search.y - Px(4)), ImVec2(search.x + searchW + Px(4), search.y + Px(42)), HomeLayout::kWidth);
 
-        const ImVec2 sd = HomeLayout::Shift("set_side", screen);
-        const ImVec2 side(origin.x + Px(20) + sd.x, contentTop + sd.y);
-        const ImVec2 sideMax(side.x + sideWidth, side.y + Px(37) * kSections + Px(14));
-        Tour::Mark("sidebar", side, sideMax);
-        DrawSidebar(dl, side, sideWidth); // верх меню — на одной линии с карточкой настроек
-        HomeLayout::Report("set_side", "разделы", side, sideMax, HomeLayout::kWidth);
+        if (minimal) DrawSidebar(dl, ImVec2(sideX, searchPos.y + Px(50)), tilesW); // разделы — под поиском
+        (void)tilesTop; (void)tilesH; (void)tilesW; (void)&DrawSidebar; // в прежнем виде панель разделов слева не рисуется
         HomeLayout::ClearArea();
     };
     Tour::Mark("content", ImVec2(left, contentTop), ImVec2(right, std::min(origin.y + size.y - Px(12), contentTop + Px(520))));
@@ -2591,12 +4267,14 @@ void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
     const float appear = 1.0f - std::pow(1.0f - g_contentAnim, 3.0f);
     ImGui::PushClipRect(ImVec2(bodyPos.x, cardsTop), ImVec2(bodyPos.x + bodySize.x, cardsBottom), true);
     // следующий раздел приезжает снизу, предыдущий — сверху
-    ImGui::SetCursorPos(ImVec2(left - bodyLeft, contentTop - bodyTop + Px(28) + std::round((1.0f - appear) * Px(70) * g_sectionDir)));
+    ImGui::SetCursorPos(ImVec2(left - bodyLeft, contentTop - bodyTop + Px(10) + std::round((1.0f - appear) * Px(70) * g_sectionDir)));
     // сдвинутая карточка оставляет своё место пустым — соседи не прыгают
     HomeLayout::SetArea(ImVec2(bodyPos.x + Px(4), bodyPos.y - ImGui::GetScrollY() + Px(2)), ImVec2(bodyPos.x + bodySize.x - Px(10), 1e6f));
     const float widest = bodySize.x - Px(14);
     bool any = false;
-    for (int s = 0; s < kSections; ++s) {
+    if (query.empty() && g_page < 0) { DrawSettingsHome(std::min(columnWidth, widest), dt); any = true; }
+    for (int s = 0; s < kSections && !(query.empty() && g_page < 0); ++s) {
+        if (query.empty() && s != g_page) continue; // открыт один раздел; при поиске — все, где нашлось
         const bool show = std::any_of(std::begin(kItems), std::end(kItems), [&](const Item& item) {
             return item.section == s && Matches(item, query);
         });
@@ -2615,10 +4293,9 @@ void SettingsPage::Draw(ImVec2 screen, float top, float dt) {
     }
     HomeLayout::ClearArea();
     if (query.empty()) {
-        if (g_scrollToSection >= 0) { g_scrollTo = g_scrollToSection == 0 ? 0.0f : std::max(0.0f, g_sectionTop[g_scrollToSection] - Px(40)); g_scrollToSection = -1; }
-        else if (ImGui::GetTime() > g_holdSectionUntil) { // пункт меню следует за прокруткой
-            for (int s = 0; s < kSections; ++s) if (g_sectionTop[s] <= ImGui::GetScrollY() + Px(90)) g_section = s;
-            if (ImGui::GetScrollMaxY() > 0 && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - Px(4)) g_section = kSections - 1;
+        if (g_scrollToSection >= 0) { g_scrollTo = 0.0f; g_scrollToSection = -1; } // раздел открывается своей страницей — сверху
+        else if (ImGui::GetTime() > g_holdSectionUntil) { // плитка следует за прокруткой
+            if (g_page >= 0) g_section = g_page;
         }
     }
     if (!any) {
@@ -2715,9 +4392,11 @@ std::optional<SettingsPage::Found> SettingsPage::Reveal(const std::string& quest
 }
 
 bool SettingsPage::PollReveal() {
+    if (g_islandRequest.exchange(false)) { Open(OverlayPage); OpenMPage(MIsland, 1); g_query[0] = '\0'; return true; }
     const int index = g_revealRequest.exchange(-1);
     if (index < 0) return false;
     Open(kItems[index].section);
+    OpenMPage(MPageOf(kItems[index]), 0); // минимализм: страница, где эта строка
     if (IsAdvanced(kItems[index].title)) g_more[kItems[index].section] = true;
     g_query[0] = '\0';
     g_reveal = index;

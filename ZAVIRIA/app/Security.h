@@ -5,7 +5,7 @@
 
 // Защита программы: шифрование секретов, проверка своих файлов, второй фактор для бота
 namespace Security {
-    // Секреты в anya.ini шифруются ключом текущего пользователя Windows
+    // Секреты в zaviria.ini шифруются ключом текущего пользователя Windows
     bool IsProtected(const std::string& stored);
     std::string Protect(const std::string& plain);
     std::string Unprotect(const std::string& stored); // пусто — расшифровать нельзя (другой компьютер или пользователь)

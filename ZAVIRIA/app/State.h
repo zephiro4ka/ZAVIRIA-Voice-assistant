@@ -49,7 +49,7 @@ namespace Caption {
 }
 
 // История сообщений на экране
-enum class Role { User, Anya, System };
+enum class Role { User, Assistant, System };
 struct ChatMessage {
     Role role;
     std::string text;
@@ -61,6 +61,7 @@ namespace Chat {
     void Update(size_t index, Role role, const std::string& text);
     std::vector<ChatMessage> Snapshot();
     void Clear();
+    unsigned Version(); // растёт при каждом изменении — чтобы сохранять чат, только когда он поменялся
 }
 
 // Контекст диалога для ИИ

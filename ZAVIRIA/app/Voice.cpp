@@ -1,10 +1,13 @@
 #include "Voice.h"
+#include "Log.h"
 
 #include "Platform.h"
 #include "AudioOut.h"
 #include "Lang.h"
 #include "NeuralVoice.h"
+#include "EspeechVoice.h"
 #include "SileroVoice.h"
+#include "ChatterboxVoice.h"
 #include "Settings.h"
 #include "State.h"
 #include "TextUtils.h"
@@ -152,6 +155,35 @@ namespace {
         return true;
     }
 
+    // ================================================================ Chatterbox (второй голос)
+    bool SpeakChatterbox(const std::string& text) {
+        ChatterboxVoice::Start();
+        // не ждём: пока Chatterbox грузится (видеокарта занята — он может уйти на процессор и грузиться минутами),
+        // фразу говорит Ави (ESpeech), а Chatterbox догружается в фоне
+        if (!ChatterboxVoice::IsReady()) return false;
+        std::vector<float> wav = ChatterboxVoice::Synthesize(Text::LatinToCyrillic(Text::NumbersToWords(text)));
+        if (wav.empty()) return false;
+        if (g_stop) return true;
+        MarkFirstSound();
+        AudioOut::Push(wav, ChatterboxVoice::kSampleRate);
+        return true;
+    }
+
+    // ================================================================ ESpeech (голос Ави)
+    bool SpeakEspeech(const std::string& text) {
+        EspeechVoice::Start();
+        // голос ещё грузится — ждать его, а не говорить голосом Windows (её жалоба: «всегда первым — оригинальная озвучка»).
+        // Остановили фразу, пока ждали, — просто не говорим её. Голос Windows — только если сервер Ави не запустился совсем.
+        for (int i = 0; i < 1800 && !EspeechVoice::IsReady() && !EspeechVoice::Failed() && g_app.running && !g_stop; ++i) Sleep(100);
+        if (!EspeechVoice::IsReady()) return !EspeechVoice::Failed() && g_stop;
+        std::vector<float> wav = EspeechVoice::Synthesize(Text::LatinToCyrillic(Text::NumbersToWords(text)));
+        if (wav.empty()) return false;
+        if (g_stop) return true;
+        MarkFirstSound();
+        AudioOut::Push(wav, EspeechVoice::kSampleRate); // громкость и мягкость уже выровнены на сервере
+        return true;
+    }
+
     // ================================================================ голоса Windows (SAPI)
     constexpr float kVisemeOpenness[22] = { 0.0f, 0.85f, 1.0f, 0.9f, 0.7f, 0.6f, 0.5f, 0.45f, 0.8f, 0.95f, 0.8f,
                                             0.9f, 0.35f, 0.4f, 0.3f, 0.3f, 0.3f, 0.35f, 0.2f, 0.4f, 0.3f, 0.1f };
@@ -246,49 +278,22 @@ namespace {
             const ULONGLONG interest = SPFEI(SPEI_VISEME) | SPFEI(SPEI_WORD_BOUNDARY) | SPFEI(SPEI_END_INPUT_STREAM);
             sapi->SetInterest(interest, interest);
         }
-        SileroVoice::Start(); // грузится в фоне ~10 с; пока не готов — говорим голосом Windows
-        const bool speakers = AudioOut::Start(SileroVoice::kSampleRate);
-        // Supertonic (~400 МБ памяти) грузим, только если его выбрали в настройках
-        bool neuralLoaded = false;
-        auto neuralReady = [&] {
-            if (!neuralLoaded && speakers) neuralLoaded = NeuralVoice::Load();
-            return neuralLoaded;
-        };
-        if (Config::Get().voice.rfind(L"neural:", 0) == 0 && neuralReady()) NeuralVoice::Synthesize("Привет", "F1", 1.0f, 0.0f); // прогрев
-
+        const bool speakers = AudioOut::Start(EspeechVoice::kSampleRate);
+        // Голос один — Ави (его решение: остальные модели удалены, Ави стоит всегда и не сбивается).
+        // Голос Windows — только запасной, если сервер Ави не поднялся; в списке его нет.
+        constexpr const wchar_t* kAvi = L"Ави — живой голос (ESpeech)";
+        constexpr const wchar_t* kChatterbox = L"Chatterbox — новый голос Ави";
+        if (Config::Get().voice != kAvi && !(Config::Get().voice == kChatterbox && ChatterboxVoice::Installed()))
+            Config::Update([&](Settings& s) { s.voice = kAvi; });
+        if (EspeechVoice::Installed()) EspeechVoice::Start();
+        if (Config::Get().voice == kChatterbox && ChatterboxVoice::Installed()) ChatterboxVoice::Start(); // прогрев заранее // грузим сразу при запуске, чтобы первая фраза не ждала
+        std::vector<Voice::Info> fallback;
+        EnumerateSapi(SPCAT_VOICES, fallback);
+        EnumerateSapi(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices", fallback);
         {
-            std::vector<Voice::Info> voices;
-            if (speakers) { // Silero — самые живые голоса, поэтому первыми (и по умолчанию)
-                static const std::pair<const char*, const wchar_t*> kSilero[] = {
-                    { "xenia", L"Silero — Ксения (живой)" }, { "baya", L"Silero — Байя (живой)" },
-                    { "aidar", L"Silero — Айдар (живой, мужской)" }, { "eugene", L"Silero — Евгений (живой, мужской)" } };
-                for (const auto& [speaker, name] : kSilero) voices.push_back({ name, L"silero:" + Text::ToWide(speaker), true, true, speaker[0] == 'x' || speaker[0] == 'b' });
-            }
-            if (speakers) { // в списке — всегда; модель загрузится, когда голос выберут
-                for (const auto& style : NeuralVoice::Styles()) {
-                    const bool blend = style.find('+') != std::string::npos;
-                    const bool male = style[0] == 'M';
-                    const bool builtIn = blend || (style.size() == 2 && (style[0] == 'F' || style[0] == 'M') && style[1] >= '1' && style[1] <= '5');
-                    const std::wstring name = !builtIn ? L"Свой голос — " + Text::ToWide(style)
-                                            : blend ? L"Нейроголос — милый" : L"Нейроголос " + Text::ToWide(style.substr(1)) + (male ? L" (живой, мужской)" : L" (живой)");
-                    voices.push_back({ name, L"neural:" + Text::ToWide(style), true, true, !male });
-                }
-            }
-            EnumerateSapi(SPCAT_VOICES, voices); // классические голоса Windows
-            EnumerateSapi(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices", voices);
-            std::vector<Voice::Info> unique; // один и тот же голос Windows числится в двух списках
-            std::vector<std::wstring> seen;
-            for (const auto& v : voices) {
-                std::wstring key = v.name;
-                if (key.rfind(L"Microsoft ", 0) == 0) key.erase(0, 10);
-                key = key.substr(0, key.find(L" - "));
-                if (const size_t at = key.find(L" Desktop"); at != std::wstring::npos) key.erase(at);
-                if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-                seen.push_back(key);
-                unique.push_back(v);
-            }
             std::lock_guard lock(g_voicesMutex);
-            g_voices = std::move(unique);
+            g_voices = { { kAvi, L"espeech:avi", true, true, true } };
+            if (ChatterboxVoice::Installed()) g_voices.push_back({ kChatterbox, L"chatterbox:avi", true, true, true });
         }
         if (!speakers && !sapi) {
             Chat::Add(Role::System, "Не удалось запустить ни один голос.");
@@ -315,18 +320,14 @@ namespace {
                 g_queue.pop_front();
             }
 
-            Voice::Info chosen;
-            {
-                std::lock_guard lock(g_voicesMutex);
-                if (const Voice::Info* v = Voice::Choose(g_voices, Config::Get().voice)) chosen = *v;
-            }
-            const bool silero = chosen.id.rfind(L"silero:", 0) == 0;
-            if (silero && SpeakSilero(text, Text::ToUtf8(chosen.id.substr(7)))) {
-                // сказали голосом Silero
-            } else if (chosen.id.rfind(L"neural:", 0) == 0 && neuralReady()) {
-                SpeakNeural(text, Text::ToUtf8(chosen.id.substr(7)));
-            } else {
-                SpeakSapi(sapi.p, text, &chosen);
+            const bool chatterbox = Config::Get().voice == kChatterbox;
+            if (chatterbox && SpeakChatterbox(text)) {
+                // сказали голосом Chatterbox
+            } else if (!SpeakEspeech(text)) { // Ави не ответила (сервер не поднялся) — запасной русский женский голос Windows
+                const Voice::Info* chosen = nullptr;
+                for (const auto& v : fallback) if (v.female && v.russian) { chosen = &v; break; }
+                g_voiceDirty = true;
+                SpeakSapi(sapi.p, text, chosen);
             }
 
             if (QueueEmpty()) WaitPlaybackOrNext();
@@ -345,11 +346,15 @@ namespace {
     }
 }
 
-void Voice::Start() { g_thread = std::thread(Run); }
+namespace { std::atomic<bool> g_runDone{ false }; } // поток озвучки закончился — выход может его дождаться
+void Voice::Start() { g_runDone = false; g_thread = std::thread([] { Run(); g_runDone = true; }); }
 
 void Voice::Shutdown() {
     g_cv.notify_all();
-    if (g_thread.joinable()) g_thread.join();
+    if (!g_thread.joinable()) return;
+    for (int i = 0; i < 50 && !g_runDone.load(); ++i) Sleep(20); // не дольше 1 с: фраза или сервер голоса не держат выход
+    if (g_runDone.load()) g_thread.join();
+    else { Log::Write("выход: озвучка не успела остановиться — не ждём"); g_thread.detach(); }
 }
 
 void Voice::SetReplyLoudness(int mode) { g_replyMode = mode; }

@@ -20,6 +20,8 @@ namespace PieMenu {
     void Preview();                                  // показать меню у курсора (кнопка в настройках)
     // Картинка круга для настроек: уровень по пути path (номера папок), BGRA сверху вниз, сторона size
     std::vector<unsigned char> RenderPicture(const std::vector<int>& path, int size);
+    // настоящий значок пункта (программа, файл) для редактора в настройках: BGRA без умножения на прозрачность; пусто — нет значка
+    std::vector<unsigned char> IconPicture(const Node& n, int size, int& width, int& height);
     void Dump(const std::string& file, int hover);   // DevProbe: открыть меню и сохранить кадр в .bmp
 
     // Чем открывать: [pie] trigger = «моды|m|кнопка» (мышь: 1 левая, 2 правая, 3 колёсико, 4/5 боковые) или «моды|k|код клавиши»;

@@ -7,9 +7,14 @@
 // Настройки: [overlay] notch=1, notch_idle=1.
 
 #include <string>
+#include <vector>
 
 namespace Notch {
     void Start();
     void Reload(); // перечитать настройки островка сразу (место у края двигают в настройках)
     void Dump(const std::string& folder); // DevProbe: картинки всех состояний в папку
+    // живой пример для настроек: 0 покой, 1 слушает, 2 музыка — островок рисует кадр в своём потоке,
+    // TakePreview отдаёт его (BGRA, обычная альфа, обрезан по островку) один раз
+    void RequestPreview(int state);
+    bool TakePreview(int* state, std::vector<unsigned char>* bgra, int* width, int* height);
 }

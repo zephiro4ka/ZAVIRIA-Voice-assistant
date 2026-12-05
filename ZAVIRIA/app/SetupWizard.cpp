@@ -53,7 +53,7 @@ namespace {
     void Finish() {
         const std::string assistant = Text::Trim(g_assistant), name = Text::Trim(g_name), spoken = Text::Trim(g_spoken);
         Config::Update([&](Settings& s) {
-            s.assistant = assistant.empty() ? "Аня" : assistant;
+            s.assistant = assistant.empty() ? "Ави" : assistant;
             s.name = name.empty() ? "друг" : name;
             s.spokenName = spoken;
             s.wakeWord = g_wake;
@@ -69,7 +69,7 @@ namespace {
         DiscordRpc::Reload();
         if (const std::string city = Text::Trim(g_city); !city.empty() && city != Config::Value("weather", "city", ""))
             std::thread([city] { if (const auto found = Weather::FindCity(city)) Weather::SetCity(*found); }).detach(); // поиск города — по сети
-        Config::SetValue("anya", "setup", "1");
+        Config::SetValue("app", "setup", "1");
         g_open = false;
     }
 
@@ -101,7 +101,7 @@ namespace {
     }
 }
 
-bool SetupWizard::Needed() { return Config::Value("anya", "setup", "0") != "1"; }
+bool SetupWizard::Needed() { return Config::Value("app", "setup", "0") != "1"; }
 
 void SetupWizard::Open() {
     Load();
@@ -179,9 +179,9 @@ void SetupWizard::Draw(ImVec2 screen, float top, float dt) {
         ImGui::TextDisabled("Как будут звать помощницу и как ей обращаться к тебе. Имя слышно в голосе, в окне, в Discord и телеграме.");
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, Px(12)));
-        if (Field("Имя помощницы — на него она отзывается", "##wAssistant", g_assistant, sizeof(g_assistant), "Аня", inner)) {
+        if (Field("Имя помощницы — на него она отзывается", "##wAssistant", g_assistant, sizeof(g_assistant), "Ави", inner)) {
             const std::string typed = Text::Trim(g_assistant); // имя в шапке окна меняется сразу, пока печатаешь
-            Config::Update([&](Settings& x) { x.assistant = typed.empty() ? "Аня" : typed; }, false);
+            Config::Update([&](Settings& x) { x.assistant = typed.empty() ? "Ави" : typed; }, false);
         }
         Field("Как тебя зовут", "##wName", g_name, sizeof(g_name), "например, Саша", inner);
         Field("Как произносить твоё имя вслух (если это ник)", "##wSpoken", g_spoken, sizeof(g_spoken), "необязательно", inner);
@@ -204,7 +204,7 @@ void SetupWizard::Draw(ImVec2 screen, float top, float dt) {
         ImGui::Dummy(ImVec2(0, Px(12)));
         Field("Твой город", "##wCity", g_city, sizeof(g_city), "например, Москва", inner);
         ImGui::Dummy(ImVec2(0, Px(4)));
-        ToggleRow(("Слушать всегда — ждать слово «" + (Text::Trim(g_assistant).empty() ? std::string("Аня") : Text::Trim(g_assistant)) + "»").c_str(),
+        ToggleRow(("Слушать всегда — ждать слово «" + (Text::Trim(g_assistant).empty() ? std::string("Ави") : Text::Trim(g_assistant)) + "»").c_str(),
                   "##wWake", &g_wake, inner);
         ToggleRow("Запускать вместе с Windows (тихо, в трее)", "##wAuto", &g_autostart, inner);
         break;
@@ -223,7 +223,7 @@ void SetupWizard::Draw(ImVec2 screen, float top, float dt) {
         ToggleRow("Показывать активность в Discord", "##wDiscordOn", &g_discordOn, inner); // встроенное приложение ZAVIRIA — ничего вводить не нужно
         break;
     default: {
-        const std::string me = Text::Trim(g_assistant).empty() ? "Аня" : Text::Trim(g_assistant);
+        const std::string me = Text::Trim(g_assistant).empty() ? "Ави" : Text::Trim(g_assistant);
         ImGui::TextUnformatted(("Скажи «" + me + "» и что нужно — или нажми на сферу. Например:").c_str());
         ImGui::Dummy(ImVec2(0, Px(8)));
         for (const char* example : { "«…, открой Steam»", "«…, какая погода завтра?»", "«…, создай сценарий уютный вечер»", "«…, где настройка голоса?»" }) {
@@ -250,7 +250,7 @@ void SetupWizard::Draw(ImVec2 screen, float top, float dt) {
         if (ImGui::Button("  назад  ")) Go(g_step - 1);
     } else if (ImGui::Button("пропустить")) {
         Config::Save(); // что успел вписать (имя помощницы) — остаётся, остальное по умолчанию
-        Config::SetValue("anya", "setup", "1");
+        Config::SetValue("app", "setup", "1");
         g_open = false;
     }
     const char* next = g_step == kSteps - 1 ? "  начать  " : g_step == 2 && !g_token[0] && !g_discord[0] ? "  пропустить  " : "  далее  ";

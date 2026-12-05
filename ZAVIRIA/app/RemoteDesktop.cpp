@@ -396,7 +396,7 @@ namespace {
             return r;
         }
         if (method == "GET" && (path == "/phone/apk/info" || path == "/phone/apk")) { // свежая версия приложения для телефона лежит рядом с программой
-            const std::wstring folder = Text::ExecutableDirectory() + L"\\phone\\";
+            const std::wstring folder = Text::RuntimeDirectory() + L"\\phone\\";
             int version = 0;
             if (FILE* f = _wfopen((folder + L"version.txt").c_str(), L"rb")) { if (fscanf(f, "%d", &version) != 1) version = 0; fclose(f); }
             if (path == "/phone/apk/info") { r.body = json({ { "version", version } }).dump(); return r; }
@@ -480,7 +480,7 @@ namespace {
         }
         if (method == "GET" && (path == "/phone/get" || (path.rfind("/phone/i/", 0) == 0 && path.find("/ZAVIRIA.apk") != std::string::npos))) { // сам файл: в нём нет ничего личного, ключ — только после привязки
             std::string apk;
-            if (FILE* f = _wfopen((Text::ExecutableDirectory() + L"\\phone\\zaviria.apk").c_str(), L"rb")) {
+            if (FILE* f = _wfopen((Text::RuntimeDirectory() + L"\\phone\\zaviria.apk").c_str(), L"rb")) {
                 char buf[65536];
                 size_t n;
                 while ((n = fread(buf, 1, sizeof(buf), f)) > 0) apk.append(buf, n);
@@ -828,7 +828,7 @@ namespace {
     }
 
     std::wstring FindCloudflared() {
-        std::vector<std::wstring> places = { Text::ExecutableDirectory() + L"\\cloudflared.exe" };
+        std::vector<std::wstring> places = { Text::RuntimeDirectory() + L"\\cloudflared.exe" };
         wchar_t path[MAX_PATH] = {};
         if (GetEnvironmentVariableW(L"ProgramFiles(x86)", path, MAX_PATH)) places.push_back(std::wstring(path) + L"\\cloudflared\\cloudflared.exe");
         if (GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH)) places.push_back(std::wstring(path) + L"\\cloudflared\\cloudflared.exe");

@@ -10,7 +10,6 @@
 #include <mutex>
 #include <unordered_map>
 
-extern bool (*GImTranslate)(const char** begin, const char** end);
 
 namespace {
     bool g_english = false;
@@ -45,14 +44,14 @@ namespace {
             { "Высота нейроголоса", "Neural voice pitch" }, { "Высота голосов Windows", "Windows voice pitch" }, { "Освобождать видеокарту", "Free the graphics card" },
             { "Островок «Сейчас играет»", "Now playing island" }, { "Где появляется островок", "Island position" }, { "Окно нагрузки", "System load window" }, { "Закрепить окно нагрузки", "Pin load window" }, { "Прозрачность окна нагрузки", "Load window opacity" },
             { "Показывать виджеты", "Show widgets" }, { "Время", "Clock" }, { "Погода", "Weather" }, { "Город", "City" }, { "Заметки", "Notes" }, { "Календарь", "Calendar" }, { "Курсы валют", "Currency rates" }, { "Валюта курсов", "Rate currency" }, { "Мониторинг системы", "System monitor" }, { "Быстрые фразы", "Quick phrases" },
-            { "Свои обои", "Custom wallpaper" }, { "Цвета по обоям", "Colours from wallpaper" }, { "Затемнение обоев", "Wallpaper dimming" }, { "Скорость анимации", "Animation speed" }, { "Домашний уют", "Cozy" }, { "Тетрадь с рисунками", "Doodle notebook" }, { "Системная", "System" }, { "Свои цвета", "Custom colours" }, { "Тёмная тетрадь", "Dark notebook" }, { "Кто в центре", "Who is in the centre" }, { "Рисунки на листе", "Page doodles" },
+            { "Свои обои", "Custom wallpaper" }, { "Цвета по обоям", "Colours from wallpaper" }, { "Затемнение обоев", "Wallpaper dimming" }, { "Скорость анимации", "Animation speed" }, { "Домашний уют", "Cozy" }, { "Тетрадь с рисунками", "Doodle notebook" }, { "Системная", "System" }, { "Свои цвета", "Custom colours" }, { "Тёмная тетрадь", "Dark notebook" }, { "прошлые чаты", "past chats" }, { "пока пусто — чаты сохранятся сами", "nothing yet — chats are saved automatically" }, { "переименовать", "rename" }, { "удалить", "delete" }, { "нажми ещё раз — удалить насовсем", "click again to delete for good" }, { "Самое простое — выбрать тему, например «Домашний уют».", "The easiest way: pick a theme, for example Cozy." }, { "Кто в центре", "Who is in the centre" }, { "Рисунки на листе", "Page doodles" },
             { "Тема", "Theme" }, { "Любимый цвет", "Favourite colour" }, { "Цвет фона", "Background colour" }, { "Цвет анимации", "Animation colour" }, { "Эффект окна", "Window effect" }, { "Плотность фона", "Background density" }, { "Стекло", "Glass" }, { "Подложка под кнопками окна", "Window button backing" },
             { "Шрифт", "Font" }, { "Размер интерфейса", "Interface size" }, { "Полная кастомизация", "Full customisation" }, { "О программе", "About ZAVIRIA" }, { "Настройки по умолчанию", "Default settings" }, { "Удалить программу", "Uninstall" }, { "Как это работает", "How it works" },
             // кнопки
             { "показать обучение", "show tutorial" }, { "проверить обновления", "check for updates" }, { "проверяю…", "checking…" }, { "страница релизов", "releases page" }, { "установить сейчас", "install now" }, { "подключить телефон", "connect phone" }, { "отвязать телефон", "unlink phone" },
             { "заблокировать", "lock" }, { "где телефон", "find phone" }, { "сирена", "siren" }, { "выключить сирену", "stop siren" }, { "показать на карте", "show on map" }, { "подключить аккаунт", "connect account" }, { "разрешить", "allow" }, { "отклонить", "decline" },
             { "настроить код", "set up code" }, { "выключить", "turn off" }, { "скопировать ключ", "copy key" }, { "подтвердить", "confirm" }, { "показать как это сделать", "show how to do it" }, { "скрыть инструкцию", "hide instructions" },
-            { "найти", "find" }, { "другая картинка…", "another picture…" }, { "убрать", "remove" }, { "скачать", "download" }, { "открыть папку с голосами", "open voices folder" }, { "послушать", "preview" }, { "сохранить", "save" }, { "изменить", "edit" }, { "сбросить", "reset" }, { "очистить", "clear" }, { "очистить журнал", "clear log" }, { "отмена", "cancel" }, { "включить", "turn on" },
+            { "найти", "find" }, { "другая картинка…", "another picture…" }, { "убрать", "remove" }, { "скачать", "download" }, { "открыть папку с голосами", "open voices folder" }, { "послушать", "preview" }, { "проверить голос", "test voice" }, { "копировать", "copy" }, { "все оверлеи", "all overlays" }, { "все виджеты", "all widgets" }, { "свернуть раздел", "collapse section" }, { "развернуть раздел", "expand section" }, { "скопировано ✓", "copied ✓" }, { "мин", "min" }, { "сохранить", "save" }, { "изменить", "edit" }, { "сбросить", "reset" }, { "очистить", "clear" }, { "очистить журнал", "clear log" }, { "отмена", "cancel" }, { "включить", "turn on" },
             { "вернуть всё по умолчанию", "reset everything" }, { "всё по умолчанию", "reset everything" }, { "удалить программу полностью", "remove completely" }, { "страница на GitHub", "GitHub page" }, { "перезапустить нейросеть", "restart model" },
             // главный экран
             { "виджеты", "widgets" }, { "оптимизировать память", "optimise memory" }, { "оптимизирую…", "optimising…" }, { "пока пусто", "empty" }, { "разговор", "conversation" }, { "отдыхаю", "resting" }, { "слушаю", "listening" }, { "думаю", "thinking" }, { "говорю", "speaking" }, { "разбираю речь", "transcribing" }, { "микрофон выключен", "microphone off" }, { "секундочку…", "one moment…" },
@@ -67,7 +66,7 @@ namespace {
     const std::string* Fragments(std::string_view text) {
         struct Pair { const char* from; const char* to; bool needsDigit; };
         static const Pair kPairs[] = {
-            { "процессов · обновляется каждые 2 секунды", "processes · updates every 2 seconds", false }, { "авто (Silero — Ксения)", "auto (Silero — Xenia)", false }, { "Нейроголос — милый", "Neural voice, sweet", false }, { "слушать всегда (на «", "always listen (for «", false },
+            { "процессов · обновляется каждые 2 секунды", "processes · updates every 2 seconds", false }, { "авто (Silero — Ксения)", "auto (Silero — Xenia)", false }, { "авто (Ави)", "auto (Avi)", false }, { "Нейроголос — милый", "Neural voice, sweet", false }, { "слушать всегда (на «", "always listen (for «", false },
             { "ощущается как", "feels like", false }, { "сегодня от", "today from", false }, { "влажность", "humidity", false }, { "ветер", "wind", false }, { "км/ч", "km/h", false },
             { "ГБ видеопамяти", "GB VRAM", false }, { "МБ/с", "MB/s", false }, { "КБ/с", "KB/s", false }, { "ГГц", "GHz", false }, { "МГц", "MHz", false }, { "ГБ", "GB", false }, { "МБ", "MB", false }, { "КБ", "KB", false }, { " Вт", " W", false },
             { "потоков", "threads", false }, { "чтение", "read", false }, { "запись", "write", false }, { "свободно", "free", false }, { "занято", "used", false }, { "процессов", "processes", false }, { "вентилятор", "fan", false },
@@ -116,11 +115,11 @@ namespace {
 }
 
 void Lang::Reload() {
-    GImTranslate = Translate;
-    const std::string choice = Config::Value("anya", "lang", "system");
+    (void)&Translate; // раньше — хук перевода ImGui; в Qt перевод QML — qsTr(), строки ядра — Lang::Tr
+    const std::string choice = Config::Value("app", "lang", "system");
     if (choice == "ru") g_english = false;
     else if (choice == "en") g_english = true;
-    else g_english = PRIMARYLANGID(GetUserDefaultUILanguage()) != LANG_RUSSIAN;
+    else g_english = !Os::UiIsRussian();
 }
 
 bool Lang::IsEnglish() { return g_english; }
@@ -129,7 +128,16 @@ namespace {
     std::atomic<int> g_replyEnglish{ -1 }; // -1 — как интерфейс
 }
 
-bool Lang::AutoSpeech() { return Config::Value("ears", "autolang", "1") == "1"; }
+bool Lang::AutoSpeech() {
+    // По умолчанию — только язык интерфейса: с выбором «ru|en» тихая речь издалека и шум превращались в английскую ерунду
+    // («I'm just gonna…» в журнале). Один раз переводим старое autolang=1 в 0; включить обратно — [ears] autolang=1.
+    static const bool migrated = [] {
+        if (Config::Value("ears", "autolang_v2", "0") != "1") { Config::SetValue("ears", "autolang_v2", "1"); Config::SetValue("ears", "autolang", "0"); }
+        return true;
+    }();
+    (void)migrated;
+    return Config::Value("ears", "autolang", "0") == "1";
+}
 
 bool Lang::IsEnglishText(const std::string& text) {
     if (!AutoSpeech()) return g_english;

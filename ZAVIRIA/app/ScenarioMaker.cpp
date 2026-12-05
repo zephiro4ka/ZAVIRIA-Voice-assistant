@@ -3,8 +3,8 @@
 #include "LocalAi.h"
 #include "Log.h"
 #include "Scenarios.h"
-#include "ScenariosPage.h"
-#include "SettingsPage.h"
+#include "UiHooks.h"
+
 #include "State.h"
 #include "Voice.h"
 #include "TextUtils.h"

@@ -1,4 +1,5 @@
 #include "Json.h"
+#include "Platform.h"
 
 #include <cstdint>
 #include <cstdio>

@@ -30,8 +30,9 @@ if (-not $NoBuild) {
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-# сама программа и её библиотеки — личное (anya.ini, scenarios.json, журналы) НЕ копируем
+# сама программа и её библиотеки — личное (zaviria.ini, scenarios.json, журналы) НЕ копируем
 Copy-Item (Join-Path $release 'ZAVIRIA.exe') $dist
+Copy-Item (Join-Path $release 'ZaviriaGuard.exe') $dist # страж глубокого управления процессами
 Get-ChildItem $release -Filter 'onnxruntime*.dll' | Copy-Item -Destination $dist
 Copy-Item (Join-Path $project 'third_party\llama.cpp') (Join-Path $dist 'llama.cpp') -Recurse
 Copy-Item (Join-Path $project 'fonts') (Join-Path $dist 'fonts') -Recurse # Comfortaa и Neucha (OFL) для стилей «капли» и «стикеры»
@@ -52,7 +53,7 @@ if ($WithModels) {
 }
 
 # на всякий случай: в папке не должно быть личного
-$leaks = Get-ChildItem $dist -Recurse -Include 'anya.ini', 'scenarios.json', 'pult.json', 'pie.json', '*.log', 'devprobe.txt'
+$leaks = Get-ChildItem $dist -Recurse -Include 'zaviria.ini', 'scenarios.json', 'pult.json', 'pie.json', '*.log', 'devprobe.txt', 'tg-avatar.jpg'
 if ($leaks) { $leaks | Remove-Item -Force; Write-Host "убрала личные файлы: $($leaks.Name -join ', ')" }
 
 $zip = Join-Path $root 'dist\ZAVIRIA.zip'

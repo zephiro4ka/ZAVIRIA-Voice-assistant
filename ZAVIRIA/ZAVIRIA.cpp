@@ -5,7 +5,7 @@
 //    Ui        — экран: шапка, сфера, поле ввода, история, настройки
 //    WeatherWidget — погода слева: 4 часа, при наведении — весь день
 //    SettingsPage — настройки на всё окно: разделы, поиск, карточки
-//    DevProbe  — проверка интерфейса по сценарию и замер кадров ([debug] в anya.ini)
+//    DevProbe  — проверка интерфейса по сценарию и замер кадров ([debug] в zaviria.ini)
 //    SystemMonitor — мини-диспетчер задач: загрузка и температура железа
 //    MediaNow  — что сейчас играет (любой плеер Windows) и кнопки управления
 //    HomeWidgets — карточки главного экрана: система и музыка
@@ -37,11 +37,13 @@
 //    Fuzzy     — нечёткое сравнение услышанного с названиями
 //    Weather   — погода: сейчас, в колледж, на день и завтра, когда будет дождь (фоновое обновление)
 //    Input     — печать текста и нажатия клавиш
-//    Log       — журнал anya.log: что услышала и что сделала
+//    Log       — журнал zaviria.log: что услышала и что сделала
 //    LocalAi   — нейросеть из файла .gguf: скрыто запускает llama.cpp на видеокарте
 //    Settings / State / TextUtils / Json — общие вещи
 // =====================================================================
 #include "app/Uninstall.h"
+#include "app/ChatHistory.h"
+#include "app/Log.h"
 #include "app/Scenarios.h"
 #include "app/Security.h"
 #include "app/Updater.h"
@@ -60,6 +62,8 @@
 #include "app/State.h"
 #include "app/Theme.h"
 #include "app/IslandSettings.h"
+#include "app/Lyrics.h"
+#include "app/SettingsPage.h"
 #include "app/Ui.h"
 #include "app/Voice.h"
 #include "app/Autostart.h"
@@ -73,7 +77,9 @@
 #include "app/ScreenTranslate.h"
 #include "app/PowerMode.h"
 #include "app/ProcessMonitor.h"
+#include "app/ProcessGovernor.h"
 #include "app/SystemMonitor.h"
+#include "app/Notifications.h"
 #include "app/Telegram.h"
 #include "app/Weather.h"
 
@@ -102,7 +108,7 @@ namespace {
     constexpr UINT kTrayMessage = WM_APP + 7;
     constexpr UINT kStandbyMessage = WM_APP + 8; // ярлык «Выключить (Аня на связи)» → уже запущенной Ане
     constexpr UINT kShowMessage = WM_APP + 9;    // Аню запустили второй раз — показать первую
-    constexpr UINT kWakeMessage = WM_APP + 10;   // «Anya.exe --wake» — включить экран и звук обратно
+    constexpr UINT kWakeMessage = WM_APP + 10;   // «ZAVIRIA.exe --wake» — включить экран и звук обратно
     bool g_trayIcon = false;
     bool g_quitting = false; // «Выход» из меню трея — закрыться по-настоящему
 
@@ -245,6 +251,13 @@ namespace {
             break;
         case WM_NCHITTEST:
             return HitTest(window, lParam);
+        default:
+            if (static const UINT kSaveNow = RegisterWindowMessageW(L"ZAVIRIA.SaveNow"); msg == kSaveNow) {
+                ChatHistory::SaveNow();
+                Config::SaveIfDirty(true); // скрипт установки просит дописать настройки, прежде чем закрыть программу
+                return 1;
+            }
+            break;
         case WM_CLOSE:
             if (Config::Get().tray && !g_quitting) { // крестик — в трей, Аня продолжает слушать
                 TrayIcon(window, true);
@@ -252,6 +265,13 @@ namespace {
                 return 0;
             }
             break;
+        case WM_QUERYENDSESSION:
+            ChatHistory::SaveNow();
+            Config::SaveIfDirty(true); // Windows выключается или перезагружается — дописать настройки сразу
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wParam) { ChatHistory::SaveNow(); Config::SaveIfDirty(true); } // после этого Windows закроет программу без выхода из главного цикла
+            return 0;
         case WM_WTSSESSION_CHANGE: // Win+L, блокировка из телеграма, вход обратно
             if (wParam == WTS_SESSION_LOCK) Telegram::OnLockChanged(true);
             if (wParam == WTS_SESSION_UNLOCK) Telegram::OnLockChanged(false);
@@ -262,9 +282,9 @@ namespace {
         case kShowMessage:
             RestoreFromTray(window);
             return 0;
-        case IslandSettings::kChangedMessage: // окно настроек островка что-то поменяло — забыть кэш и перечитать
-            Config::ForgetSection("overlay");
-            Notch::Reload();
+        case IslandSettings::kOpenPageMessage: // шестерёнка в островке — настройки островка в главном окне
+            RestoreFromTray(window);
+            SettingsPage::OpenIsland();
             return 0;
         case kWakeMessage:
             PowerMode::Wake();
@@ -315,7 +335,7 @@ namespace {
     HWND CreateMainWindow(HINSTANCE instance, WNDCLASSEXW& wc) {
         wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, instance,
                LoadIconW(instance, MAKEINTRESOURCEW(IDI_ZAVIRIA)), LoadCursorW(nullptr, IDC_ARROW),
-               nullptr, nullptr, L"AnyaWindow", LoadIconW(instance, MAKEINTRESOURCEW(IDI_SMALL)) };
+               nullptr, nullptr, L"ZaviriaWindow", LoadIconW(instance, MAKEINTRESOURCEW(IDI_SMALL)) };
         RegisterClassExW(&wc);
 
         const float scale = GetDpiForSystem() / 96.0f;
@@ -342,13 +362,14 @@ namespace {
     }
 }
 
+
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int showCommand) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const std::wstring args = commandLine ? commandLine : L"";
     const bool autostart = args.find(Autostart::kFlag) != std::wstring::npos;
-    Autostart::Migrate(); // запись автозапуска от старого Anya.exe
+    Autostart::Migrate(); // запись автозапуска от старого ZAVIRIA.exe
+    if (args.find(Lyrics::kTestFlag) != std::wstring::npos) return Lyrics::RunTest(args); // проверка поиска текстов песен
     if (args.find(L"--clean-memory") != std::wstring::npos) return ProcessMonitor::CleanAsAdmin(); // окно UAC → только очистка ОЗУ
-    if (args.find(IslandSettings::kFlag) != std::wstring::npos) return IslandSettings::Run(instance); // отдельное окно настроек островка
     if (args.find(Uninstall::kUninstallFlag) != std::wstring::npos) return Uninstall::RunUninstall(); // «Удалить» в параметрах Windows
     std::thread(Uninstall::RegisterApp).detach(); // ярлык в «Пуске» и строка в «Установленных приложениях»
 
@@ -362,7 +383,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     }
 
     // Аня уже запущена: ярлык «Выключить (Аня на связи)» передаёт ей команду, обычный запуск — показывает её окно
-    if (const HWND running = FindWindowW(L"AnyaWindow", nullptr)) {
+    if (const HWND running = FindWindowW(L"ZaviriaWindow", nullptr)) {
         const UINT message = args.find(L"--standby") != std::wstring::npos ? kStandbyMessage
                            : args.find(L"--wake") != std::wstring::npos ? kWakeMessage : kShowMessage;
         PostMessageW(running, message, 0, 0);
@@ -388,12 +409,13 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     SetWindowIcons(window, instance);
     DragAcceptFiles(window, TRUE);
     WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION); // узнавать о блокировке Windows
-    if (autostart || Config::Value("anya", "start_hidden", "0") == "1") {
+    if (autostart || Config::Value("app", "start_hidden", "0") == "1") {
         TrayIcon(window, true); // вместе с Windows — тихо, в трее
-    } else {
-        ShowWindow(window, showCommand == SW_SHOWMINIMIZED || showCommand == SW_SHOWMINNOACTIVE ? showCommand : SW_SHOWMAXIMIZED); // сразу на весь экран, но как обычное окно
-        UpdateWindow(window);
     }
+    // Окно показываем только после первого нарисованного кадра заставки и без системной анимации Windows:
+    // раньше сначала мелькала анимация открытия пустого окна, а потом начиналась заставка (её жалоба «две анимации»)
+    bool pendingShow = !(autostart || Config::Value("app", "start_hidden", "0") == "1");
+    if (pendingShow) { const BOOL off = TRUE; DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off)); }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -410,6 +432,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     Launcher::Start();
     Weather::Start(); // прогноз качается в фоне — для виджета и мгновенных ответов
     SystemMonitor::Start();
+    Notifications::Start(); // колонка уведомлений на главной
+    ProcessMonitor::StartMemoryGuard(); // «контроль памяти»: работает, только если включён
+    ProcessGovernor::Start();           // глубокое управление процессами: связь со стражем, если включено
     MediaNow::Start();
     Overlay::Start();
     Notch::Start();
@@ -430,11 +455,15 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     };
 
     while (PumpMessages()) {
+        ChatHistory::Tick(); // разговор дописывается в «прошлые чаты»
         Config::SaveIfDirty(); // ползунки и палитры: записать в файл через секунду после последнего движения
-        if (IsIconic(window) || !IsWindowVisible(window)) { // свёрнуто или в трее — не рисуем
+        static bool s_wasHidden = false;
+        if (!pendingShow && (IsIconic(window) || !IsWindowVisible(window))) { // свёрнуто или в трее — не рисуем
+            s_wasHidden = true;
             Sleep(30);
             continue;
         }
+        if (s_wasHidden) { s_wasHidden = false; Ui::WindowAppear(); } // развернули — короткое проявление
         // окно не в фокусе и Аня ничего не делает — фон замер, хватает ~20 кадров в секунду: видеокарта отдыхает
         const bool active = GetForegroundWindow() == window;
         const bool busy = g_app.speaking || g_app.thinking || g_app.transcribing || g_app.capturing || g_app.pttArmed;
@@ -455,6 +484,8 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
         ImGui::NewFrame();
         Ui::Frame(std::min(ImGui::GetIO().DeltaTime, 0.05f), active);
         ImGui::Render();
+        Ui::ApplyIdle(ImGui::GetDrawData());
+        Ui::ApplyWindowAnim(ImGui::GetDrawData());
         if (ImDrawData* data = ImGui::GetDrawData(); data && ImGui_ImplWin32_InsetX + ImGui_ImplWin32_InsetBottom > 0) { // сдвиг внутрь невидимой рамки
             data->DisplayPos = ImVec2(-ImGui_ImplWin32_InsetX, -ImGui_ImplWin32_InsetTop);
             data->DisplaySize = ImVec2(data->DisplaySize.x + ImGui_ImplWin32_InsetX * 2, data->DisplaySize.y + ImGui_ImplWin32_InsetTop + ImGui_ImplWin32_InsetBottom);
@@ -472,9 +503,23 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
         DevProbe::AfterRender();
         DevProbe::FrameTime(msSince(frameStart), interval);
         Graphics::Present();
+        if (pendingShow) { // первый кадр готов — теперь окно
+            pendingShow = false;
+            ShowWindow(window, showCommand == SW_SHOWMINIMIZED || showCommand == SW_SHOWMINNOACTIVE ? showCommand : SW_SHOWMAXIMIZED); // сразу на весь экран, но как обычное окно
+            UpdateWindow(window);
+            const BOOL on = FALSE;
+            DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof(on)); // дальше сворачивание/разворачивание — как обычно
+        }
     }
 
     g_app.running = false;
+    Log::Write("выход: начинаю");
+    std::thread([] { // страховка: если какой-то поток не отпускает выход, через 3 с закрываемся сами
+        Sleep(3000);
+        Log::Write("выход: завис дольше 3 с — закрываюсь принудительно");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
+    ChatHistory::SaveNow();
     Config::SaveIfDirty(true); // при выходе — ничего не потерять
     EcoMode::Shutdown(); // выход с включённой экономией — всё вернуть
     Voice::Stop();
@@ -490,5 +535,6 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     Graphics::Destroy();
     DestroyWindow(window);
     UnregisterClassW(wc.lpszClassName, instance);
+    Log::Write("выход: всё остановлено");
     ExitProcess(0); // фоновые запросы к ИИ не должны задерживать выход
 }

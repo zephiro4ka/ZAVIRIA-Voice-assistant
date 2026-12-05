@@ -44,7 +44,7 @@ namespace {
     const char* L(const char* ru, const char* en) { return Lang::IsEnglish() ? en : ru; }
     std::string Lower(const std::string& s) { return Text::ToUtf8(Text::LowerRu(Text::ToWide(s))); }
 
-    std::filesystem::path File() { return std::filesystem::path(Text::ExecutableDirectory()) / "scenarios.json"; }
+    std::filesystem::path File() { return std::filesystem::path(Text::DataFile(L"scenarios.json")); }
 
     // Мониторы слева направо: 1 — самый левый … (основной обычно первый)
     std::vector<RECT> Monitors() {
@@ -108,7 +108,7 @@ namespace {
             blocks.push_back({ { "step", static_cast<int>(b.step) }, { "text", b.text }, { "monitor", b.monitor }, { "position", b.position }, { "number", b.number },
                                { "id", b.id }, { "x", b.x }, { "y", b.y }, { "next", b.next }, { "color", b.color }, { "sides", b.sides }, { "title", b.title },
                                { "extra", b.extra }, { "alt", alt } });
-            if (!b.shape.empty()) { blocks.back()["shape"] = b.shape; blocks.back()["outline"] = b.outline; }
+            if (!b.shape.empty()) { blocks.back()["shape"] = b.shape; blocks.back()["outline"] = b.outline; if (b.shapeW > 0) { blocks.back()["shape_w"] = b.shapeW; blocks.back()["shape_h"] = b.shapeH; } }
         }
         // link_style — для прошлых версий: там 0 кривые, 1 косые, 2 прямые
         return { { "name", s.name }, { "enabled", s.enabled }, { "blocks", blocks }, { "canvas", true },
@@ -141,6 +141,8 @@ namespace {
                 for (const auto& v : b["shape"]) if (v.is_number()) block.shape.push_back(std::clamp(v.get<float>(), 0.0f, 1.0f));
             if (block.shape.size() % 2) block.shape.pop_back();
             block.outline = b.value("outline", true);
+            block.shapeW = std::max(0.0f, b.value("shape_w", 0.0f));
+            block.shapeH = std::max(0.0f, b.value("shape_h", 0.0f));
             s.blocks.push_back(block);
         }
         s.hasLayout = j.value("canvas", false);
@@ -308,13 +310,32 @@ namespace {
             }
             case Step::SetVar: if (!Text::Trim(b.text).empty()) vars[Lower(Text::Trim(b.text))] = Fill(b.extra); break;
             case Step::Notify: Notify(Text::Trim(b.extra).empty() ? "ZAVIRIA" : Fill(b.extra), Fill(b.text)); break;
-            case Step::ChatReply: Chat::Add(Role::Anya, Fill(b.text)); break;
+            case Step::ChatReply: Chat::Add(Role::Assistant, Fill(b.text)); break;
             case Step::Screenshot: vars["ответ"] = Screenshot(); break;
             case Step::Play:
                 if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Text::ToWide(Text::Trim(Fill(b.text))).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
                     Log::Write("сценарий: не открылось «" + b.text + "»");
                 break;
             case Step::Command: Brain::Submit(Fill(b.text)); break;
+            case Step::BrowserTab: {
+                std::string title;
+                if (!Browser::SwitchToTab(Fill(b.text), title)) Brain::Submit("открой вкладку " + Fill(b.text)); // вкладки нет — пусть навык откроет сайт
+                Sleep(300);
+                break;
+            }
+            case Step::PressKeys: {
+                std::vector<WORD> keys;
+                if (!Input::ParseChord(Fill(b.text), keys) || keys.empty()) { Log::Write("сценарий: не поняла сочетание «" + b.text + "»"); break; }
+                for (int i = 0; i < std::clamp(b.number, 1, 50); ++i) {
+                    std::vector<INPUT> in;
+                    for (WORD k : keys) { INPUT e{}; e.type = INPUT_KEYBOARD; e.ki.wVk = k; in.push_back(e); }
+                    for (auto it = keys.rbegin(); it != keys.rend(); ++it) { INPUT e{}; e.type = INPUT_KEYBOARD; e.ki.wVk = *it; e.ki.dwFlags = KEYEVENTF_KEYUP; in.push_back(e); }
+                    SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
+                    Sleep(60);
+                }
+                break;
+            }
+            case Step::TypeText: Input::TypeText(Fill(b.text)); Sleep(100); break;
             default: break;
             }
             return 0;
@@ -587,6 +608,8 @@ void Scenarios::StartTriggers() {
     started.wait();
 }
 
+void Scenarios::SystemNotify(const std::string& title, const std::string& text) { Notify(title, text); }
+
 void Scenarios::StopTriggers() {
     g_stopping = true;
     if (HWND window = g_triggerWindow) PostMessageW(window, WM_CLOSE, 0, 0);
@@ -596,7 +619,8 @@ void Scenarios::StopTriggers() {
 const char* Scenarios::StepName(Step step) {
     static const char* kNames[] = { "Открыть", "Открыть ссылку", "Положение окна", "Громкость", "Музыка", "Задержка", "Произнести",
         "Текстовая фраза", "Горячая клавиша", "Условие", "Цикл", "Переключатель", "Установить переменную", "Ничего не делать",
-        "Без звука", "Уведомление", "Ответ в чат", "Скриншот", "Воспроизвести", "Запустить команду" };
+        "Без звука", "Уведомление", "Ответ в чат", "Скриншот", "Воспроизвести", "Запустить команду",
+        "Перейти на вкладку", "Нажать клавиши", "Ввести текст" };
     static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(Step::kCount));
     return kNames[static_cast<int>(step)];
 }

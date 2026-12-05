@@ -367,9 +367,9 @@ namespace {
         GetExitCodeProcess(g_process, &code);
         CloseHandle(g_process); g_process = nullptr;
         if (g_job) { CloseHandle(g_job); g_job = nullptr; }
-        WritePrivateProfileStringW(L"anya", L"lang", g_english ? L"en" : L"ru", (TrimDir() + L"\\anya.ini").c_str()); // выбранный язык сохраняем для программы
+        WritePrivateProfileStringW(L"app", L"lang", g_english ? L"en" : L"ru", (TrimDir() + L"\\zaviria.ini").c_str()); // выбранный язык сохраняем для программы
         if (!g_autoUpdate) // при обновлении оформление не трогаем
-            WritePrivateProfileStringW(L"look", L"mode", std::to_wstring(g_theme).c_str(), (TrimDir() + L"\\anya.ini").c_str());
+            WritePrivateProfileStringW(L"look", L"mode", std::to_wstring(g_theme).c_str(), (TrimDir() + L"\\zaviria.ini").c_str());
         g_failed = code != 0 || GetFileAttributesW((TrimDir() + L"\\ZAVIRIA.exe").c_str()) == INVALID_FILE_ATTRIBUTES;
         std::string failed;
         if (!g_failed && ReadableFile(g_progressFile + L".failed", failed)) g_warnings = failed;

@@ -1,5 +1,6 @@
 #include "SystemMonitor.h"
 #include "EcoMode.h"
+#include "Log.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -103,6 +104,27 @@ namespace {
             return true;
         }
     };
+
+    // Чтение NVML под защитой SEH: сбой внутри nvml.dll (видели 0xC0000005 при работе драйвера) не должен ронять программу
+    struct NvmlSample {
+        unsigned temp = 0, power = 0, fan = 0, clock = 0;
+        Nvml::Utilization util{};
+        Nvml::Memory memory{};
+        bool hasTemp = false, hasUtil = false, hasMemory = false, hasPower = false, hasFan = false, hasClock = false;
+    };
+    bool ReadNvml(const Nvml& n, NvmlSample& out) {
+        __try {
+            out.hasTemp = n.temp(n.device, 0, &out.temp) == 0;
+            out.hasUtil = n.util(n.device, &out.util) == 0;
+            out.hasMemory = n.memory(n.device, &out.memory) == 0;
+            out.hasPower = n.power && n.power(n.device, &out.power) == 0;
+            out.hasFan = n.fan && n.fan(n.device, &out.fan) == 0;
+            out.hasClock = n.clock && n.clock(n.device, 0, &out.clock) == 0;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
 
     // ------------------------------------------------------------ температура процессора: датчик ACPI из счётчиков Windows
     struct ThermalZone {
@@ -217,7 +239,7 @@ namespace {
 
     void Loop() {
         Nvml nvml;
-        const bool gpu = nvml.Load();
+        bool gpu = nvml.Load();
         ThermalZone thermal;
         thermal.Open();
         Extras extras;
@@ -254,17 +276,19 @@ namespace {
             s.ramTotalGb = memory.ullTotalPhys / 1073741824.0f;
             s.ramUsedGb = (memory.ullTotalPhys - memory.ullAvailPhys) / 1073741824.0f;
 
+            NvmlSample nv;
+            if (gpu && !ReadNvml(nvml, nv)) {
+                gpu = false; // драйвер сбоит — дальше без показателей NVIDIA до перезапуска
+                Log::Write("показатели: сбой в nvml.dll — видеокарту NVIDIA больше не опрашиваю");
+            }
             if (gpu) {
                 s.hasGpu = true;
                 s.gpuName = nvml.name;
-                unsigned temperature = 0;
-                if (nvml.temp(nvml.device, 0, &temperature) == 0) s.gpuTemp = static_cast<float>(temperature);
-                Nvml::Utilization u{};
-                if (nvml.util(nvml.device, &u) == 0) s.gpu = static_cast<float>(u.gpu);
-                Nvml::Memory m{};
-                if (nvml.memory(nvml.device, &m) == 0) {
-                    s.vramUsedGb = m.used / 1073741824.0f;
-                    s.vramTotalGb = m.total / 1073741824.0f;
+                if (nv.hasTemp) s.gpuTemp = static_cast<float>(nv.temp);
+                if (nv.hasUtil) s.gpu = static_cast<float>(nv.util.gpu);
+                if (nv.hasMemory) {
+                    s.vramUsedGb = nv.memory.used / 1073741824.0f;
+                    s.vramTotalGb = nv.memory.total / 1073741824.0f;
                 }
             }
 
@@ -281,10 +305,9 @@ namespace {
             GetSystemInfo(&info);
             s.cores = static_cast<int>(info.dwNumberOfProcessors);
             if (gpu) { // NVIDIA: потребление, вентилятор, частота
-                unsigned value = 0;
-                if (nvml.power && nvml.power(nvml.device, &value) == 0) s.gpuPowerW = value / 1000.0f;
-                if (nvml.fan && nvml.fan(nvml.device, &value) == 0) s.gpuFan = static_cast<float>(value);
-                if (nvml.clock && nvml.clock(nvml.device, 0, &value) == 0) s.gpuClockMHz = static_cast<float>(value);
+                if (nv.hasPower) s.gpuPowerW = nv.power / 1000.0f;
+                if (nv.hasFan) s.gpuFan = static_cast<float>(nv.fan);
+                if (nv.hasClock) s.gpuClockMHz = static_cast<float>(nv.clock);
             }
             SYSTEM_POWER_STATUS power{};
             if (GetSystemPowerStatus(&power) && power.BatteryFlag != 128 && power.BatteryLifePercent <= 100) {

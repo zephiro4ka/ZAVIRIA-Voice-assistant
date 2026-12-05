@@ -347,14 +347,15 @@ void HomeLayout::DrawEditor(ImVec2 screen, float top, const char* page) {
         dl->AddRectFilled(box.min, box.max, Theme::Accent().WithAlpha((dragged ? 0.16f : hovered ? 0.1f : 0.05f) * ease), Px(16));
         dl->AddRect(box.min, box.max, accent, Px(16), 0, Px(dragged ? 2.0f : 1.4f));
         // подпись блока
+        // подпись — маленькой плашкой НА верхней рамке (как у рамки с заголовком), чтобы не закрывать текст блока
         const char* labelText = Lang::Tr(box.label.c_str());
-        const ImVec2 label = Widgets::TextSize(Theme::semibold, labelText);
-        const bool small = box.max.y - box.min.y < Px(70); // в низком блоке подпись не помещается — под ним (или над ним у нижнего края)
-        float chipY = small ? box.max.y + Px(4) : box.min.y + Px(8);
-        if (small && chipY + label.y + Px(8) > screen.y) chipY = box.min.y - label.y - Px(12);
-        const ImVec2 chip(box.min.x + Px(10), chipY);
-        dl->AddRectFilled(chip, ImVec2(chip.x + label.x + Px(16), chip.y + label.y + Px(8)), Theme::Accent().WithAlpha(0.85f * ease), Px(8));
-        Widgets::Text(dl, Theme::semibold, ImVec2(chip.x + Px(8), chip.y + Px(4)), IM_COL32(255, 255, 255, static_cast<int>(255 * ease)), labelText);
+        const float fs = Theme::semibold->LegacySize * 0.78f;
+        const ImVec2 label = Theme::semibold->CalcTextSizeA(fs, FLT_MAX, 0.0f, labelText);
+        float chipY = box.min.y - label.y * 0.5f - Px(3);
+        if (chipY < Px(2)) chipY = box.max.y - label.y * 0.5f - Px(3); // у самого верха окна — на нижней рамке
+        const ImVec2 chip(box.min.x + Px(14), chipY);
+        dl->AddRectFilled(chip, ImVec2(chip.x + label.x + Px(12), chip.y + label.y + Px(6)), Theme::Accent().WithAlpha((dragged || hovered ? 0.95f : 0.8f) * ease), Px(6));
+        dl->AddText(Theme::semibold, fs, ImVec2(chip.x + Px(6), chip.y + Px(3)), IM_COL32(255, 255, 255, static_cast<int>(255 * ease)), labelText);
         if (box.resize != HomeLayout::kFixed) { // уголок для размера
             for (int i = 1; i <= 3; ++i)
                 dl->AddLine(ImVec2(box.max.x - Px(5.0f * i) - Px(3), box.max.y - Px(3)), ImVec2(box.max.x - Px(3), box.max.y - Px(5.0f * i) - Px(3)), accent, Px(1.6f));

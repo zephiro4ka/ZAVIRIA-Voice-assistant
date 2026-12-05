@@ -47,7 +47,7 @@ namespace EcoMode {
     void DismissReport();
     void RelaunchClosed();         // запустить снова то, что закрыли (только по кнопке)
 
-    // Списки — имена exe через запятую в anya.ini, [eco]
+    // Списки — имена exe через запятую в zaviria.ini, [eco]
     std::vector<std::string> List(const char* key);  // "whitelist", "suspend", "close"
     void SetList(const char* key, const std::vector<std::string>& items);
     bool PreviewSeen();            // окно «что будет ограничено» уже показывали

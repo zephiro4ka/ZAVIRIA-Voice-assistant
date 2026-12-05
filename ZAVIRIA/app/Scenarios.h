@@ -33,6 +33,9 @@ namespace Scenarios {
         Screenshot, // снимок в «Изображения\ZAVIRIA», путь в {ответ}
         Play,       // text — файл или адрес, открыть в своей программе
         Command,    // text — как будто сказали Ане: её навыки и нейросеть
+        BrowserTab, // text — название вкладки браузера: перейти на неё (нет — открыть сайт)
+        PressKeys,  // text — сочетание «Ctrl+Shift+T» в окно впереди; number — сколько раз
+        TypeText,   // text — напечатать в окно впереди (переменные подставляются)
         kCount
     };
     // Положение окна для блока Place
@@ -55,6 +58,7 @@ namespace Scenarios {
         int sides = -1;                       // стороны на холсте: -1 сами; иначе бит 1 — вход справа, бит 2 — выходы слева
         std::vector<float> shape;             // нарисован от руки: контур x0,y0,x1,y1… в долях рамки блока (0…1)
         bool outline = true;                  // показывать нарисованный контур вместо обычной карточки
+        float shapeW = 0, shapeH = 0;         // размер нарисованного блока на холсте (0 — обычная карточка)
     };
 
     struct Scenario {
@@ -89,6 +93,8 @@ namespace Scenarios {
     // Горячие клавиши и уведомления — свой поток, перечитывает сценарии после Save
     void StartTriggers();
     void StopTriggers();
+    // Уведомление системы (значок в трее) — из любого потока
+    void SystemNotify(const std::string& title, const std::string& text);
 
     const char* StepName(Step step);
     int MonitorCount();

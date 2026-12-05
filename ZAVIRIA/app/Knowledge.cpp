@@ -38,7 +38,7 @@ namespace {
 
     std::string L(const char* ru, const char* en) { return Lang::IsEnglish() ? en : ru; }
     int Today() { return static_cast<int>(std::time(nullptr) / 86400); }
-    std::filesystem::path Here(const wchar_t* file) { return std::filesystem::path(Text::ExecutableDirectory()) / file; }
+    std::filesystem::path Here(const wchar_t* file) { return std::filesystem::path(Text::DataFile(file)); }
 
     bool HasCyrillic(const std::wstring& w) { return std::any_of(w.begin(), w.end(), [](wchar_t c) { return c >= 0x400 && c <= 0x4FF; }); }
     bool HasLatin(const std::wstring& w) { return std::any_of(w.begin(), w.end(), [](wchar_t c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }); }
@@ -490,7 +490,7 @@ namespace {
             L"download", L"release", L"date", L"come", L"out", L"price", L"cost", L"latest", L"version", L"update", L"will", L"be", L"take", L"on", L"pc",
             L"system", L"requirements", L"news", L"about", L"search", L"internet", L"look", L"up", L"check", L"online", L"for", L"many", L"gb", L"it", L"in",
             L"which", L"who", L"there", L"weigh", L"storage", L"need", L"do", L"i", L"you", L"tell", L"me", L"please", L"game", L"new", L"coming", L"launch",
-            L"anya", L"is", L"are", L"has", L"have", L"come", L"comes", L"out", L"specs" };
+            L"is", L"are", L"has", L"have", L"come", L"comes", L"out", L"specs" };
         std::string out;
         std::wstringstream in(Text::ToWide(question));
         bool first = true;

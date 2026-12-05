@@ -27,7 +27,7 @@ namespace {
 
 HANDLE Sidecar::Launch(const std::wstring& exe, const std::wstring& arguments, const std::wstring& logName) {
     SECURITY_ATTRIBUTES inherit{ sizeof(inherit), nullptr, TRUE };
-    const std::wstring logPath = Text::ExecutableDirectory() + L"\\" + logName;
+    const std::wstring logPath = Text::LogFile(logName.c_str());
     const HANDLE log = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
     std::wstring command = L"\"" + exe + L"\" " + arguments;
@@ -59,6 +59,10 @@ void Sidecar::Stop(HANDLE& process) {
 bool Sidecar::HasExited(HANDLE process) { return !process || WaitForSingleObject(process, 0) == WAIT_OBJECT_0; }
 
 std::wstring Sidecar::FindUpwards(std::initializer_list<const wchar_t*> relativePaths) {
+    for (const wchar_t* relative : relativePaths) {
+        const std::wstring path = Text::RuntimeDirectory() + L"\\" + relative;
+        if (FileExists(path)) return path;
+    }
     std::wstring dir = Text::ExecutableDirectory();
     for (int level = 0; level < 5; ++level) {
         for (const wchar_t* relative : relativePaths) {

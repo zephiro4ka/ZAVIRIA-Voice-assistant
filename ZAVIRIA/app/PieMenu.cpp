@@ -45,7 +45,7 @@ namespace {
     Node g_root;
     bool g_loaded = false, g_haveFile = false;
 
-    std::wstring TreeFile() { return Text::ExecutableDirectory() + L"\\pie.json"; }
+    std::wstring TreeFile() { return Text::DataFile(L"pie.json"); }
 
     nlohmann::json ToJson(const Node& n) {
         nlohmann::json j = { { "kind", n.kind }, { "name", n.name } };
@@ -74,7 +74,7 @@ namespace {
             try { g_root = FromJson(nlohmann::json::parse(in)); g_root.kind = "folder"; g_haveFile = true; return; }
             catch (...) { Log::Write("круговое меню: pie.json не читается — начинаю заново"); }
         }
-        // прошлый вариант хранил список в anya.ini: [pie] apps через «|»
+        // прошлый вариант хранил список в настройках: [pie] apps через «|»
         const std::string list = Config::Value("pie", "apps", "");
         size_t from = 0;
         while (from < list.size()) {
@@ -165,8 +165,8 @@ namespace {
     float RingFor(size_t n, float s) { return (std::max)(78.0f * s, n * Bubble(s) * 2.35f / (2.0f * kPi)); } // больше пунктов — шире круг
     float Extent(size_t n, float s) { return RingFor(n, s) + Bubble(s) * 1.25f + 36.0f * s; } // половина стороны окна
 
-    PointF ItemPos(int i, size_t n, REAL cx, REAL cy, float radius) {
-        const float a = -kPi / 2 + i * 2.0f * kPi / static_cast<float>(n ? n : 1);
+    PointF ItemPos(int i, size_t n, REAL cx, REAL cy, float radius, float spin = 0.0f) {
+        const float a = -kPi / 2 + i * 2.0f * kPi / static_cast<float>(n ? n : 1) + spin;
         return PointF(cx + std::cos(a) * radius, cy + std::sin(a) * radius);
     }
 
@@ -255,16 +255,31 @@ namespace {
         const bool closing = f.closeT > 0;
         const float shown = EaseOut(f.openT * 1.6f) * (1.0f - EaseOut(f.closeT));
 
+        // появление: волна-кольцо от середины, кружки вылетают по спирали (закручиваясь к своему месту) и чуть «пружинят»
+        const float ripple = Clamp01(f.openT / 0.75f);
+        if (!closing && ripple < 1.0f) {
+            Pen wave(Color(static_cast<BYTE>(90 * (1.0f - ripple)), 255, 255, 255), s * (3.0f - 2.0f * ripple));
+            const REAL wr = Hub(s) + (ring + Bubble(s) * 0.6f - Hub(s)) * EaseOut(ripple);
+            g.DrawEllipse(&wave, cx - wr, cy - wr, wr * 2, wr * 2);
+        }
         for (int i = 0; i < static_cast<int>(n); ++i) {
-            const float local = Clamp01((f.openT - i * 0.04f) / 0.8f);
+            const float local = Clamp01((f.openT - i * 0.05f) / 0.8f);
             const float h = f.hoverT ? (*f.hoverT)[i] : 0.0f;
-            float radius = ring * EaseBack(local), scale = (0.55f + 0.45f * EaseOut(local)) * (1.0f + 0.1f * h), alpha = EaseOut(local * 1.5f);
-            if (closing) {
-                if (i == f.picked) { scale *= 1.0f + 0.25f * EaseOut(f.closeT); alpha *= 1.0f - EaseOut(f.closeT); }
-                else { radius *= 1.0f - 0.35f * EaseOut(f.closeT); alpha *= 1.0f - EaseOut(f.closeT * 1.5f); }
+            float radius = ring * EaseBack(local), spin = -0.9f * (1.0f - EaseOut(local));
+            float scale = (0.3f + 0.7f * EaseBack(local)) * (1.0f + 0.1f * h), alpha = EaseOut(local * 1.6f);
+            if (closing) { // исчезание: выбранный «вспыхивает» и тает, остальные затягиваются в середину по спирали
+                const float c = EaseOut(f.closeT), cin = Clamp01(f.closeT) * Clamp01(f.closeT);
+                if (i == f.picked) { scale *= 1.0f + 0.4f * c; alpha *= 1.0f - c; }
+                else { radius *= 1.0f - 0.75f * cin; spin += 0.8f * cin; scale *= 1.0f - 0.55f * cin; alpha *= 1.0f - EaseOut(f.closeT * 1.3f); }
             }
             if (alpha <= 0.01f) continue;
-            const PointF p = ItemPos(i, n, cx, cy, radius);
+            const PointF p = ItemPos(i, n, cx, cy, radius, spin);
+            if (closing && i == f.picked) { // кольцо от выбранного
+                const float c = EaseOut(f.closeT);
+                Pen pop(Color(static_cast<BYTE>(140 * (1.0f - c)), 255, 255, 255), s * 2.0f);
+                const REAL pr = Bubble(s) * (1.0f + 0.9f * c);
+                g.DrawEllipse(&pop, p.X - pr, p.Y - pr, pr * 2, pr * 2);
+            }
             const REAL r = Bubble(s) * scale;
             for (int k = 2; k >= 1; --k) { // мягкая тень под кружком
                 SolidBrush sh(Color(static_cast<BYTE>((k == 1 ? 34 : 14) * alpha), 0, 0, 0));
@@ -288,7 +303,7 @@ namespace {
         }
 
         // середина: маленький полупрозрачный кружок с «×» (или «←» в папке)
-        const REAL hub = Hub(s) * (0.8f + 0.2f * EaseOut(f.openT * 1.4f)) * (1.0f + 0.08f * f.centerT);
+        const REAL hub = Hub(s) * (0.4f + 0.6f * EaseBack(f.openT * 1.4f)) * (1.0f + 0.08f * f.centerT) * (1.0f - 0.6f * EaseOut(f.closeT));
         SolidBrush hubFill(Fade(Lerp(Color(130, 250, 249, 252), kDark, f.centerT), shown));
         g.FillEllipse(&hubFill, cx - hub, cy - hub, hub * 2, hub * 2);
         Glyph(g, f.nested ? "back" : "close", PointF(cx, cy), hub * 1.45f, Fade(Lerp(kInkDark, kInkLight, f.centerT), shown * 0.9f));
@@ -444,6 +459,7 @@ namespace {
         g_dumpHover = -1;
     }
 
+    void Close(int picked); // ниже
     void Render() {
         const double now = Now();
         const float dt = static_cast<float>((std::min)(0.05, now - g_lastFrame));
@@ -452,6 +468,14 @@ namespace {
         POINT cursor{};
         GetCursorPos(&cursor);
         if (!closing) g_hover = !g_dumpFile.empty() && g_dumpHover >= 0 ? g_dumpHover : HoverAt(cursor);
+        if (!closing && g_dumpFile.empty()) {
+            static double s_outSince = 0;
+            const float dx = static_cast<float>(cursor.x - g_center.x), dy = static_cast<float>(cursor.y - g_center.y);
+            const bool out = std::sqrt(dx * dx + dy * dy) > RingFor(g_items.size(), g_s) + Bubble(g_s) * 1.9f;
+            if (!out || now - g_openAt < 0.3) s_outSince = 0;
+            else if (s_outSince == 0) s_outSince = now;
+            else if (now - s_outSince > 0.12) { s_outSince = 0; g_hover = -1; Close(-1); return; }
+        }
         const float k = 1.0f - std::exp(-dt * 11.0f); // подсветка перетекает мягче
         for (size_t i = 0; i < g_hoverT.size(); ++i) g_hoverT[i] += ((static_cast<int>(i) == (closing ? g_picked : g_hover) ? 1.0f : 0.0f) - g_hoverT[i]) * k;
         g_centerT += ((!closing && g_hover == kCenter ? 1.0f : 0.0f) - g_centerT) * k;
@@ -583,7 +607,7 @@ namespace {
     }
 
     void Refresh() {
-        g_enabled = Config::Value("pie", "enabled", "1") == "1";
+        g_enabled = Config::Value("pie", "enabled", "1") == "1" && Config::Value("overlay", "all", "1") == "1";
         ParseTrigger(Config::Value("pie", "trigger", "0|m|3"));
         g_tapOpen = Config::Value("pie", "tap_open", "0") == "1";
         QUERY_USER_NOTIFICATION_STATE q{};
@@ -840,6 +864,21 @@ std::vector<unsigned char> PieMenu::RenderPicture(const std::vector<int>& path, 
         DrawLevel(g, size * 0.5f, size * 0.5f, s, s_icons, f);
     }
     for (size_t i = 0; i < px.size(); i += 4) { // ImGui ждёт обычную (не умноженную) прозрачность
+        const unsigned a = px[i + 3];
+        if (a && a < 255) for (int c = 0; c < 3; ++c) px[i + c] = static_cast<unsigned char>((std::min)(255u, px[i + c] * 255u / a));
+    }
+    return px;
+}
+
+std::vector<unsigned char> PieMenu::IconPicture(const Node& n, int size, int& width, int& height) {
+    width = height = 0;
+    const auto icon = LoadIcon(n, size);
+    if (!icon || icon->px.empty()) return {};
+    width = static_cast<int>(icon->bmp->GetWidth());
+    height = static_cast<int>(icon->bmp->GetHeight());
+    std::vector<unsigned char> px(icon->px.size() * 4);
+    memcpy(px.data(), icon->px.data(), px.size());
+    for (size_t i = 0; i < px.size(); i += 4) { // у значков Windows прозрачность умножена — ImGui ждёт обычную
         const unsigned a = px[i + 3];
         if (a && a < 255) for (int c = 0; c < 3; ++c) px[i + c] = static_cast<unsigned char>((std::min)(255u, px[i + c] * 255u / a));
     }

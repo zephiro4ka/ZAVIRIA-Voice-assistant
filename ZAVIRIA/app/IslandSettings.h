@@ -1,12 +1,15 @@
 #pragma once
-// Отдельное окно настроек островка (не главное окно ZAVIRIA): открывается шестерёнкой в самом островке.
-// Это тот же ZAVIRIA.exe, запущенный с ключом --island-settings, — своё маленькое окно со своим ImGui.
+// Настройки островка, которым нужна картинка: мини-экран «где островок» и форма глазок.
+// Рисуются на странице «Настройки → Поверх экрана → Островок» (отдельного окна больше нет).
 
+#include "../ImGui/imgui.h"
 #include <windows.h>
 
 namespace IslandSettings {
-    constexpr const wchar_t* kFlag = L"--island-settings";
-    constexpr UINT kChangedMessage = WM_APP + 11; // окну Ани: настройки островка поменялись — перечитать
-    int Run(HINSTANCE instance);                  // своё окно и цикл; возвращает код выхода процесса
-    void Open();                                  // запустить окно (или показать уже открытое)
+    constexpr UINT kOpenPageMessage = WM_APP + 12; // окну Ани: открыть «Настройки → Поверх экрана → Островок»
+    void Open();                                   // шестерёнка в островке: страница «Островок» в окне Ани
+    void PlacePicker(ImDrawList* dl, float w);     // мини-экран: перетащить островок к краю и на место
+    float PlacePickerHeight(float w);
+    void EyeShapes(ImDrawList* dl, float w);       // шесть форм глазок в один ряд
+    float EyeShapesHeight(float w);
 }

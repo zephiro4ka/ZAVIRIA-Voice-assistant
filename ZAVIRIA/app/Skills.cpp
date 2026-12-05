@@ -1,7 +1,9 @@
 #include "Skills.h"
+#include "Notifications.h"
 
 #include "Lang.h"
 #include "ExtraSkills.h"
+#include "OfflineSkills.h"
 #include "EcoMode.h"
 #include "Browser.h"
 #include "Input.h"
@@ -36,6 +38,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include "Fuzzy.h"
 #include <vector>
 
 namespace {
@@ -71,6 +74,27 @@ namespace {
 
     bool Has(const std::string& norm, const char* phrase) { return norm.find(phrase) != std::string::npos; }
 
+    // whisper часто слышит «браузер» как «бразерс», «браузерс», «бразер», «браузэр» — до разбора команд меняем такие слова на «браузер»
+    // (только слова на «бр» и очень похожие: «брат», «бразилия» не трогаются). «browser» — тоже браузер.
+    std::string FixMisheard(const std::string& command) {
+        const std::wstring wide = Text::ToWide(command);
+        std::wstring out;
+        size_t i = 0;
+        while (i < wide.size()) {
+            if (!IsCharAlphaW(wide[i])) { out.push_back(wide[i++]); continue; }
+            size_t j = i;
+            while (j < wide.size() && IsCharAlphaW(wide[j])) ++j;
+            const std::wstring word = wide.substr(i, j - i), lower = Text::LowerRu(word);
+            bool browser = lower == L"browser" || lower == L"брузер";
+            if (!browser && lower.size() >= 5 && lower.size() <= 9 && lower.rfind(L"бр", 0) == 0 && lower.rfind(L"браузер", 0) != 0)
+                for (const wchar_t* form : { L"браузер", L"браузере", L"браузера" })
+                    if (Fuzzy::Similarity(lower, std::wstring(form)) >= 0.7f) { browser = true; break; }
+            out += browser ? std::wstring(L"браузер") : word;
+            i = j;
+        }
+        return Text::ToUtf8(out);
+    }
+
     bool HasAny(const std::string& norm, const Phrases& phrases) {
         for (const char* p : phrases)
             if (Has(norm, p)) return true;
@@ -87,7 +111,9 @@ namespace {
             if (pos == std::wstring::npos || (pos > 0 && IsCharAlphaW(lower[pos - 1]))) continue;
             pos += v.size();
             while (pos < lower.size() && (IsCharAlphaW(lower[pos]) || lower[pos] == L'-')) ++pos; // «открой-ка»
-            const std::string rest = Text::Trim(Text::ToUtf8(wide.substr(pos)));
+            std::string rest = Text::Trim(Text::ToUtf8(wide.substr(pos)));
+            while (!rest.empty() && std::strchr(".,!?;:…", rest.back())) rest.pop_back(); // «интерьер.» → «интерьер»
+            rest = Text::Trim(rest);
             if (!rest.empty()) return rest;
         }
         return {};
@@ -344,11 +370,16 @@ namespace {
             PowerMode::Restart(15);
             return std::string("Перезагружаю через 15 секунд. Передумаешь — скажи «отмени выключение»");
         }
-        if (HasAny(norm, { "выключи компьютер", "выключи пк", "завершение работы", "заверши работу", "выключи комп" })) {
-            if (HasAny(norm, { "совсем", "полностью", "по-настоящему", "по настоящему" }) || !Telegram::Ready()) {
-                PowerMode::Shutdown(15);
-                return std::string("Выключаю компьютер через 15 секунд. Передумаешь — скажи «отмени выключение»");
-            }
+        // «выключи / выключит / отключи / выруби компьютер» — распознавание часто меняет окончание глагола
+        const bool offVerb = HasAny(norm, { "выключ", "отключ", "выруб", "вырубить" });
+        const bool pcWord = HasAny(norm, { "компьютер", "комп", "пк", "ноутбук", "ноут" });
+        if (HasAny(norm, { "завершение работы", "заверши работу" }) ||
+            (offVerb && pcWord && !HasAny(norm, { "звук", "экран", "монитор", "микрофон", "вентилятор", "блютуз", "интернет", "wi-fi", "вайфай" }))) {
+            // «выключи пк» — всегда настоящее выключение (его просьба: раньше при живом боте уходило в «ожидание»)
+            PowerMode::Shutdown(15);
+            return std::string("Выключаю компьютер через 15 секунд. Передумаешь — скажи «отмени выключение»");
+        }
+        if (HasAny(norm, { "режим ожидания", "усыпи комп", "усыпи пк", "усыпи ноут", "спящий режим", "в сон" })) { // экран и звук гаснут, бот остаётся на связи
             PowerMode::Standby();
             return std::string("Выключаю экран и звук, а сама остаюсь на связи в телеграме");
         }
@@ -427,6 +458,22 @@ namespace {
         for (const auto& t : kTargets)
             if (Has(norm, t.word)) return OpenTarget(t.path) ? t.reply : "Ой, не получилось открыть";
         return std::nullopt;
+    }
+
+    // Сайт по названию вкладки, которой нет: «ютуб» → youtube.com, «гугл» → google.com
+    std::wstring SiteFor(const std::string& name) {
+        struct Site { const char* word; const wchar_t* url; };
+        static const Site kSites[] = {
+            { "ютуб", L"https://www.youtube.com" }, { "youtube", L"https://www.youtube.com" }, { "вк", L"https://vk.com" },
+            { "вконтакт", L"https://vk.com" }, { "гугл", L"https://www.google.com" }, { "google", L"https://www.google.com" },
+            { "яндекс", L"https://ya.ru" }, { "гитхаб", L"https://github.com" }, { "github", L"https://github.com" },
+            { "твич", L"https://www.twitch.tv" }, { "twitch", L"https://www.twitch.tv" }, { "википеди", L"https://ru.wikipedia.org" },
+            { "почт", L"https://mail.google.com" }, { "gmail", L"https://mail.google.com" }, { "переводчик", L"https://translate.google.com" },
+            { "карты", L"https://yandex.ru/maps" }, { "чатгпт", L"https://chatgpt.com" }, { "chatgpt", L"https://chatgpt.com" },
+        };
+        const std::string norm = Normalize(name);
+        for (const auto& site : kSites) if (Has(norm, site.word)) return site.url;
+        return {};
     }
 
     std::mutex g_countdownMutex;
@@ -524,25 +571,30 @@ namespace {
 
         const long long total = static_cast<long long>(seconds);
         const Clock end = NowMs() + static_cast<Clock>(total) * 1000;
+        static std::atomic<uint64_t> s_nextId{ 1 };
+        const uint64_t cid = s_nextId++;
         {
             std::lock_guard lock(g_countdownMutex);
-            g_countdowns.push_back({ about, end, static_cast<uint64_t>(total) * 1000 });
+            g_countdowns.push_back({ about, end, static_cast<uint64_t>(total) * 1000, cid });
         }
-        std::thread([end, about] {
-            bool alive = true;
-            while (g_app.running && NowMs() < end && alive) {
+        std::thread([cid, about] {
+            bool alive = true, due = false;
+            while (g_app.running && alive && !due) { // конец могут сдвинуть («+ 1 мин») или поставить на паузу — читаем каждый раз
                 Sleep(200);
                 std::lock_guard lock(g_countdownMutex);
-                alive = std::any_of(g_countdowns.begin(), g_countdowns.end(), [&](const Skills::Countdown& c) { return c.end == end && c.about == about; });
+                const auto it = std::find_if(g_countdowns.begin(), g_countdowns.end(), [&](const Skills::Countdown& c) { return c.id == cid; });
+                alive = it != g_countdowns.end();
+                due = alive && !it->paused && NowMs() >= it->end;
             }
             {
                 std::lock_guard lock(g_countdownMutex);
-                std::erase_if(g_countdowns, [&](const Skills::Countdown& c) { return c.end == end && c.about == about; });
+                std::erase_if(g_countdowns, [&](const Skills::Countdown& c) { return c.id == cid; });
             }
             if (!g_app.running || !alive) return; // выключили — молчим
             const std::string text = about.empty() ? "Динь-динь! Время вышло" : "Напоминаю: " + about;
-            Chat::Add(Role::Anya, text);
+            Chat::Add(Role::Assistant, text);
             Caption::Set(text, true);
+            Notifications::Push(about.empty() ? "Время вышло" : "Напоминание", about);
             Voice::Speak(text);
         }).detach();
 
@@ -636,8 +688,9 @@ namespace {
     // Делим только там, где после «и» / «потом» начинается новое действие — «чай и кофе» не трогаем.
     std::vector<std::string> SplitCompound(const std::string& command) {
         static const char* kJoins[] = { ", а потом ", " а потом ", ", потом ", " потом ", ", затем ", " затем ", ", и ", " и ", ", " };
-        static const char* kVerbs[] = { "открой", "запусти", "зайди", "перейди", "закрой", "включи", "выключи", "поставь",
-                                        "напечатай", "найди", "сверни", "разверни", "сделай", "скопируй", "вставь", "сохрани", "поставь" };
+        static const char* kVerbs[] = { "открой", "запусти", "зайди", "перейди", "переключись", "закрой", "включи", "выключи", "поставь",
+                                        "напечатай", "напиши", "введи", "вбей", "набери", "найди", "поищи", "загугли", "пролистай", "листай",
+                                        "сверни", "разверни", "сделай", "скопируй", "вставь", "сохрани", "обнови", "вернись" };
         const std::wstring wide = Text::ToWide(command);
         const std::wstring lower = Text::LowerRu(wide);
         for (const char* join : kJoins) {
@@ -766,7 +819,7 @@ namespace {
         size_t start = norm.find(' ', pos);
         if (start == std::string::npos) return {};
         std::string rest = Text::Trim(norm.substr(start));
-        for (const char* filler : { "на ", "с ", "со ", "где ", "под названием ", "называется " })
+        for (const char* filler : { "на ", "во ", "в ", "с ", "со ", "где ", "под названием ", "называется " })
             if (rest.rfind(filler, 0) == 0) rest = Text::Trim(rest.substr(strlen(filler)));
         if (rest.empty() || rest.rfind("нов", 0) == 0 || rest.rfind("еще", 0) == 0 || rest.rfind("в браузере", 0) == 0) return {};
         return rest;
@@ -790,7 +843,7 @@ namespace {
 
         // окно браузера
         // «закрой вкладку в браузере» — это про вкладку, а не про всё окно браузера
-        const bool browser = has({ "браузер", "эдж", "edge", "эйдж" }) && !has({ "вкладк" });
+        const bool browser = (has({ "браузер", "эдж", "edge", "эйдж" }) || norm == "открой интернет" || norm == "зайди в интернет") && !has({ "вкладк" });
         if (browser && has({ "скрой", "сверни", "спрячь", "убери" })) return Browser::Hide() ? "Спрятала браузер" : kNoBrowser;
         if (browser && has({ "покажи", "разверни", "верни" })) return Browser::Show() ? "" : kNoBrowser;
         if (browser && has({ "открой", "открыть", "запусти", "включи", "перейди", "зайди" })) { // сам браузер, без новой вкладки
@@ -816,6 +869,14 @@ namespace {
         if (const std::string wanted = TabRequest(norm); !wanted.empty()) {
             std::string title;
             if (Browser::SwitchToTab(wanted, title)) return "Перешла на «" + TabTitle(title) + "»";
+            // такой вкладки нет, но это известный сайт — открываем его в браузере
+            if (const std::wstring url = SiteFor(wanted); !url.empty() && Browser::Focus()) {
+                Browser::Keys({ VK_CONTROL, 'L' });
+                Sleep(150);
+                Input::TypeText(Text::ToUtf8(url));
+                Input::Tap(VK_RETURN);
+                return "Вкладки «" + wanted + "» не было — открыла сайт";
+            }
             return "Не нашла вкладку «" + wanted + "»";
         }
         if (has({ "новая вкладка", "новую вкладку", "открой вкладку", "создай вкладку", "сделай вкладку", "добавь вкладку" })) return Browser::Keys({ VK_CONTROL, 'T' }) ? "" : kNoBrowser;
@@ -874,11 +935,45 @@ namespace {
     }
 }
 
-std::optional<std::string> Skills::Handle(const std::string& command) {
-    if (Lang::IsEnglishText(command)) return ExtraSkills::HandleEnglish(command); // русские навыки понимают только русскую речь; язык — по самой фразе
-    if (auto made = ScenarioMaker::Handle(command)) return made;          // «создай сценарий …» (и рассказ после него)
-    if (auto scenario = Scenarios::TryRun(command)) return scenario;      // свои сценарии — главнее всего
+namespace {
+    // Цепочка «открой браузер, зайди во вкладку ютуб и напиши в поиске привет»: шаги по очереди, каждый — обычной командой.
+    // Шагу про браузер (вкладка, поиск, прокрутка) нужен открытый браузер: ждём его окно (до 8 с) после «открой браузер».
+    bool NeedsBrowser(const std::string& norm) {
+        return HasAny(norm, { "вкладк", "в поиске", "в поиск", "страниц", "пролист", "листай", "прокрут" });
+    }
+    std::optional<std::string> RunChain(const std::vector<std::string>& parts) {
+        std::string replies;
+        bool handled = false, openedBrowser = false;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const std::string norm = Normalize(parts[i]);
+            if (i > 0 && NeedsBrowser(norm)) {
+                for (int t = 0; t < 80 && !Browser::Window(false); ++t) Sleep(100);
+                if (openedBrowser) Sleep(700); // только что открытый браузер ещё дорисовывает окно
+                openedBrowser = false;
+            }
+            const auto reply = Skills::Handle(parts[i]);
+            if (Has(norm, "браузер") && HasAny(norm, { "открой", "запусти", "включи", "зайди" })) openedBrowser = true;
+            if (!reply) continue;
+            handled = true;
+            if (!reply->empty()) replies += (replies.empty() ? "" : ". ") + *reply;
+            if (i + 1 < parts.size()) Sleep(250); // окну — время ответить на предыдущий шаг
+        }
+        if (!handled) return std::nullopt;
+        return replies;
+    }
+}
+
+std::optional<std::string> Skills::Handle(const std::string& raw) {
+    if (Lang::IsEnglishText(raw)) return ExtraSkills::HandleEnglish(raw); // русские навыки понимают только русскую речь; язык — по самой фразе
+    if (auto made = ScenarioMaker::Handle(raw)) return made;          // «создай сценарий …» (и рассказ после него)
+    if (auto scenario = Scenarios::TryRun(raw)) return scenario;      // свои сценарии — главнее всего
+    const std::string command = FixMisheard(raw);                     // «бразерс» → «браузер»
     if (auto setting = ScenarioMaker::FindSetting(command)) return setting; // «где настройка …?» — показать и подсветить
+    // цепочка действий — сначала на шаги: иначе «напиши в поиске …» или «зайди во вкладку …» съедят всю фразу целиком
+    if (const auto parts = SplitCompound(command); parts.size() > 1) {
+        if (const std::string who = ChatTarget(command); !who.empty()) return Messenger::OpenDiscordChat(who); // «открой дискорд и зайди в чат с …» — Discord откроется сам
+        return RunChain(parts);
+    }
     if (auto eco = EcoCommand(Normalize(command))) return eco;           // до «выключи …»: это не программа «экономия»
     if (auto power = PhoneAndPower(Normalize(command))) return power;     // до погоды: «температура процессора» — не про погоду
     if (auto forecast = Weather::Answer(command)) return forecast;
@@ -886,6 +981,7 @@ std::optional<std::string> Skills::Handle(const std::string& command) {
     if (auto search = TypeInSearch(command)) return search;               // до «найди …» и «напечатай …»
     if (auto link = OpenNthLink(Normalize(command))) return link;          // до «открой видео „название“»
     if (auto extra = ExtraSkills::Handle(command)) return extra;           // мгновенные ответы без нейросети
+    if (auto offline = OfflineSkills::Handle(command)) return offline;     // проценты, единицы, валюты, даты, что грузит ПК
     if (auto volume = ChangeVolume(Normalize(command))) return volume;     // до «громкость на 30» и клавиш громкости
     if (auto browser = HandleBrowser(Normalize(command))) return browser;
     if (auto pc = HandlePc(Normalize(command))) return pc;
@@ -898,19 +994,7 @@ std::optional<std::string> Skills::Handle(const std::string& command) {
     // чат в Discord: Messenger сам откроет Discord, поэтому «открой дискорд и…» отдельно не выполняем
     if (const std::string who = ChatTarget(command); !who.empty()) return Messenger::OpenDiscordChat(who);
 
-    const auto parts = SplitCompound(command);
-    if (parts.size() == 1) return HandleOne(command);
-
-    std::string replies;
-    bool handled = false;
-    for (const auto& part : parts) {
-        const auto reply = HandleOne(part);
-        if (!reply) continue;
-        handled = true;
-        if (!reply->empty()) replies += (replies.empty() ? "" : ". ") + *reply;
-    }
-    if (!handled) return std::nullopt;
-    return replies;
+    return HandleOne(command);
 }
 
 static std::optional<std::string> HandleOne(const std::string& command) {
@@ -1001,7 +1085,7 @@ void Skills::HandleDictation(const std::string& spoken) {
     const std::string norm = Normalize(spoken);
     if (HasAny(norm, { "стоп диктовк", "закончи диктовку", "конец диктовки", "хватит диктовки", "выключи диктовку", "останови диктовку" })) {
         g_dictating = false;
-        Chat::Add(Role::Anya, "Диктовка закончена");
+        Chat::Add(Role::Assistant, "Диктовка закончена");
         Caption::Set("диктовка закончена");
         Voice::Speak("Готово");
         return;
@@ -1036,7 +1120,26 @@ std::vector<Skills::Countdown> Skills::Countdowns() {
     return list;
 }
 
-void Skills::CancelCountdown(uint64_t end) {
+void Skills::CancelCountdown(uint64_t id) {
     std::lock_guard lock(g_countdownMutex);
-    std::erase_if(g_countdowns, [&](const Countdown& c) { return c.end == end; }); // поток таймера увидит и молча закончится
+    std::erase_if(g_countdowns, [&](const Countdown& c) { return c.id == id; }); // поток таймера увидит и молча закончится
+}
+
+void Skills::PauseCountdown(uint64_t id, bool pause) {
+    std::lock_guard lock(g_countdownMutex);
+    for (auto& c : g_countdowns) {
+        if (c.id != id || c.paused == pause) continue;
+        const uint64_t now = NowMs();
+        if (pause) { c.pausedLeft = c.end > now ? c.end - now : 0; c.paused = true; }
+        else { c.end = now + c.pausedLeft; c.paused = false; }
+    }
+}
+
+void Skills::ExtendCountdown(uint64_t id, uint64_t ms) {
+    std::lock_guard lock(g_countdownMutex);
+    for (auto& c : g_countdowns) if (c.id == id) {
+        if (c.paused) c.pausedLeft += ms;
+        else c.end = std::max<uint64_t>(c.end, NowMs()) + ms;
+        c.length += ms;
+    }
 }

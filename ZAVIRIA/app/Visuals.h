@@ -8,7 +8,7 @@ namespace Visuals {
 
     // Фон главного экрана: стиль, скорость и цвет — из настроек «Внешний вид»
     struct BackdropOptions {
-        int style = 0;              // Backdrop: сияние, нити, волны, звёзды, спокойный
+        int style = 0;              // Backdrop: 0 нет, 20 «Дыхание», 21 «Шёлк», 22 «Голос»
         float speed = 1.0f;         // 1 — обычная скорость
         bool animate = true;        // false — фон замирает (окно не в фокусе)
         bool customColor = false;   // true — красим анимацию в color, иначе — по настроению Ани

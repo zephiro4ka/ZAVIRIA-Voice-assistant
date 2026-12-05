@@ -11,31 +11,14 @@
 #include <cwctype>
 #include <utility>
 #include <cstdio>
+#include <filesystem>
+#include <system_error>
 
-std::wstring Text::ToWide(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring wide(size, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), size);
-    return wide;
-}
-
-std::string Text::ToUtf8(const std::wstring& wide) {
-    if (wide.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    std::string utf8(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), size, nullptr, nullptr);
-    return utf8;
-}
+std::wstring Text::ToWide(const std::string& utf8) { return Os::FromUtf8(utf8); }
+std::string Text::ToUtf8(const std::wstring& wide) { return Os::ToUtf8(wide); }
 
 std::wstring Text::LowerRu(std::wstring text) {
-    if (text.empty()) return text;
-    const int size = LCMapStringEx(L"ru-RU", LCMAP_LOWERCASE, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr, 0);
-    if (size > 0) {
-        std::wstring lowered(size, L'\0');
-        if (LCMapStringEx(L"ru-RU", LCMAP_LOWERCASE, text.c_str(), static_cast<int>(text.size()), lowered.data(), size, nullptr, nullptr, 0) > 0)
-            text.swap(lowered);
-    }
+    text = Os::Lower(std::move(text));
     for (wchar_t& ch : text)
         if (ch == L'ё') ch = L'е';
     return text;
@@ -58,7 +41,7 @@ std::string Text::Trim(const std::string& text) {
 
 std::string Text::Capitalize(const std::string& text) {
     std::wstring wide = ToWide(text);
-    if (!wide.empty()) CharUpperBuffW(wide.data(), 1);
+    if (!wide.empty()) wide[0] = Os::Upper(std::wstring(1, wide[0]))[0];
     return ToUtf8(wide);
 }
 
@@ -91,15 +74,25 @@ std::string Text::Brand(const std::string& text, const std::string& name) {
     static const char* kForms[] = { "Аня", "Ани", "Ане", "Аню", "Аней" };
     static const int kCases[] = { 0, 1, 2, 3, 4 };
     std::string out = text;
-    for (int i = 0; i < 5; ++i) out = ReplaceWord(out, kForms[i], NameForm(name, kCases[i]));
-    return out;
+    // только целые слова с заглавной: иначе «экране» превращалось в «экрАви», «программированию» — в «программировАвию»
+    std::wstring wide = ToWide(out);
+    for (int i = 0; i < 5; ++i) {
+        const std::wstring from = ToWide(kForms[i]), to = ToWide(NameForm(name, kCases[i]));
+        for (size_t pos = wide.find(from); pos != std::wstring::npos; pos = wide.find(from, pos)) {
+            const bool left = pos == 0 || !Os::IsLetter(wide[pos - 1]), right = pos + from.size() >= wide.size() || !Os::IsLetter(wide[pos + from.size()]);
+            if (left && right) { wide.replace(pos, from.size(), to); pos += to.size(); }
+            else pos += from.size();
+        }
+    }
+    return ToUtf8(wide);
 }
 
 bool Text::FindWakeWord(const std::string& text, std::string& command, const std::string& name) {
-    static const wchar_t* kAnya[] = { L"анечка", L"анюта", L"анька", L"аня", L"ань", L"аню", L"ане", L"anya", L"ania" };
-    const bool anya = name.empty() || name == "Аня";
+    // «Ави» whisper слышит по-разному: «Ави», «Аби», «Эви», «Avi»
+    static const wchar_t* kAvi[] = { L"ави", L"авви", L"аби", L"абби", L"эви", L"эвви", L"авии", L"avi", L"abi", L"evi", L"abby", L"avy", L"avia", L"aviy" };
+    const bool avi = name.empty() || name == "Ави";
     std::vector<std::wstring> forms;
-    if (anya) forms.assign(std::begin(kAnya), std::end(kAnya));
+    if (avi) forms.assign(std::begin(kAvi), std::end(kAvi));
     else
         for (int c = 0; c <= 5; ++c) {
             const std::wstring form = LowerRu(ToWide(NameForm(name, c)));
@@ -113,29 +106,40 @@ bool Text::FindWakeWord(const std::string& text, std::string& command, const std
         const wchar_t* form = formText.c_str();
         const size_t length = formText.size();
         for (size_t pos = lower.find(form); pos != std::wstring::npos; pos = lower.find(form, pos + length)) {
-            const bool leftOk = pos == 0 || !IsCharAlphaW(lower[pos - 1]);
-            const bool rightOk = pos + length >= lower.size() || !IsCharAlphaW(lower[pos + length]);
+            const bool leftOk = pos == 0 || !Os::IsLetter(lower[pos - 1]);
+            const bool rightOk = pos + length >= lower.size() || !Os::IsLetter(lower[pos + length]);
             if (!leftOk || !rightOk) continue;
 
-            const std::string after = Trim(ToUtf8(wide.substr(pos + length)));
+            std::wstring rest = wide.substr(pos + length);
+            for (bool again = true; again;) { // «Ави, Ави, Ави, открой…» — повторы имени в команду не берём
+                again = false;
+                size_t s = 0;
+                while (s < rest.size() && !Os::IsLetter(rest[s])) ++s;
+                const std::wstring low = LowerRu(rest.substr(s));
+                for (const std::wstring& f : forms)
+                    if (low.rfind(f, 0) == 0 && (low.size() == f.size() || !Os::IsLetter(low[f.size()]))) { rest = rest.substr(s + f.size()); again = true; break; }
+            }
+            const std::string after = Trim(ToUtf8(rest));
             const std::string before = Trim(ToUtf8(wide.substr(0, pos)));
-            command = !after.empty() ? after : before; // «привет, Аня» → «привет»
+            command = !after.empty() ? after : before; // «привет, Ави» → «привет»
             return true;
         }
     }
 
-    if (!anya) return false;
-    // Whisper иногда слышит «Аня» как «Они», «Ани», «Анна» — но только в самом начале фразы это обращение
-    static const wchar_t* kMisheard[] = { L"оня", L"ани" }; // обычные слова («они», «ая») сюда нельзя — иначе откликается на чужие разговоры
-    size_t start = 0;
-    while (start < lower.size() && !IsCharAlphaW(lower[start])) ++start;
-    size_t end = start;
-    while (end < lower.size() && IsCharAlphaW(lower[end])) ++end;
-    const std::wstring first = lower.substr(start, end - start);
-    for (const wchar_t* form : kMisheard) {
-        if (first != form) continue;
-        command = Trim(ToUtf8(wide.substr(end)));
-        return true;
+    if (avi) { // в начале фразы «Ави» издалека бывает «Ай, Вих», «Авих», «Авив», «Аве» — только в самом начале это обращение
+        static const wchar_t* kAviStart[] = { L"айви", L"айвих", L"айвиж", L"авих", L"авив", L"авиш", L"аве", L"авей", L"ави", L"хави", L"явви", L"аведь", L"авиа", L"абби", L"эви" }; // «А ведь тут», «Avia» — это тоже «Ави»
+        size_t s = 0;
+        while (s < lower.size() && !Os::IsLetter(lower[s])) ++s;
+        std::wstring joined;
+        size_t e = s;
+        for (int word = 0; word < 2 && e < lower.size(); ++word) { // склеиваем 1–2 первых слова: «ай, вих» → «айвих»
+            while (e < lower.size() && !Os::IsLetter(lower[e])) ++e;
+            while (e < lower.size() && Os::IsLetter(lower[e])) joined += lower[e++];
+            for (const wchar_t* form : kAviStart)
+                if (joined == form) { command = Trim(ToUtf8(wide.substr(e))); return true; }
+            if (joined.size() > 3) break;
+        }
+        return false;
     }
     return false;
 }
@@ -159,13 +163,13 @@ bool Text::IsWhisperGarbage(const std::string& text) {
         const std::wstring w = LowerRu(ToWide(t));
         int run = 1;
         for (size_t i = 1; i < w.size(); ++i) {
-            run = (w[i] == w[i - 1] && IsCharAlphaW(w[i])) ? run + 1 : 1;
+            run = (w[i] == w[i - 1] && Os::IsLetter(w[i])) ? run + 1 : 1;
             if (run >= 6) return true;
         }
         std::wstring word, previous;
         int repeats = 1;
         for (wchar_t ch : w + L" ") {
-            if (IsCharAlphaW(ch)) { word.push_back(ch); continue; }
+            if (Os::IsLetter(ch)) { word.push_back(ch); continue; }
             if (word.empty()) continue;
             repeats = (word == previous) ? repeats + 1 : 1;
             if (repeats >= 5) return true;
@@ -189,7 +193,7 @@ bool Text::IsWhisperGarbage(const std::string& text) {
         word.clear();
     };
     for (wchar_t ch : lower) {
-        if (IsCharAlphaW(ch)) {
+        if (Os::IsLetter(ch)) {
             word.push_back(ch);
             if (wcschr(L"аеиоуыэюяaeiouy", ch)) anyVowel = true;
         } else {
@@ -368,7 +372,7 @@ std::string Text::NumbersToWords(const std::string& text) {
         while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) ++j;
         const bool insideWord = (i > 0 && std::isalpha(static_cast<unsigned char>(text[i - 1]))) ||
                                 (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j])));
-        if (insideWord) { // «zephiro4ka», «mp3» — часть слова, а не число
+        if (insideWord) { // «user1», «mp3» — часть слова, а не число
             out += text.substr(i, j - i);
             i = j;
             continue;
@@ -517,11 +521,32 @@ std::string Text::UrlEncode(const std::string& text) {
 }
 
 std::wstring Text::ExecutableDirectory() {
-    wchar_t path[MAX_PATH] = {};
-    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) return L".";
-    std::wstring dir(path, length);
+    std::wstring dir = Os::ExecutablePath();
+    if (dir.empty()) return L".";
     const size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) dir.resize(slash);
+    return dir;
+}
+
+namespace {
+    std::wstring Ensure(const wchar_t* sub) {
+        std::wstring dir = Text::ExecutableDirectory() + Os::kSepStr + sub;
+        std::error_code ec;
+        std::filesystem::create_directory(Os::FsPath(dir), ec);
+        return dir;
+    }
+}
+
+std::wstring Text::IniPath() { return ExecutableDirectory() + Os::kSepStr + L"zaviria.ini"; }
+std::wstring Text::DataDirectory() { static const std::wstring dir = Ensure(L"data"); return dir; }
+std::wstring Text::DataFile(const wchar_t* name) { return DataDirectory() + Os::kSepStr + name; }
+std::wstring Text::LogDirectory() { static const std::wstring dir = Ensure(L"logs"); return dir; }
+std::wstring Text::LogFile(const wchar_t* name) { return LogDirectory() + Os::kSepStr + name; }
+std::wstring Text::RuntimeDirectory() {
+    static const std::wstring dir = [] {
+        const std::wstring r = ExecutableDirectory() + Os::kSepStr + L"runtime";
+        std::error_code ec;
+        return std::filesystem::is_directory(Os::FsPath(r), ec) ? r : ExecutableDirectory();
+    }();
     return dir;
 }

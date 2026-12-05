@@ -155,6 +155,7 @@ namespace {
 
     // llama-server.exe: рядом с exe (копируется при сборке) или в third_party проекта
     std::wstring FindServer() {
+        if (const std::wstring path = Text::RuntimeDirectory() + L"\\llama.cpp\\llama-server.exe"; FileExists(path)) return path;
         std::wstring dir = Text::ExecutableDirectory();
         for (int level = 0; level < 5; ++level) {
             for (const wchar_t* sub : { L"\\llama.cpp", L"\\third_party\\llama.cpp", L"\\ZAVIRIA\\third_party\\llama.cpp" }) {
@@ -272,7 +273,10 @@ namespace {
                                              : L" -ngl " + std::to_wstring(std::clamp(AiInt("gpu_layers", "99"), 0, 999))) +
             (threads > 0 ? L" -t " + std::to_wstring(threads) : L"") +
             L" -fa on -ctk q8_0 -ctv q8_0" + // сжатый кэш контекста: −400 МБ видеопамяти, качество то же
-            L" --load-mode none" +          // без отображения файла в память: 0,7 ГБ ОЗУ вместо 2,8
+            L" --no-warmup" +              // без пробного прогона: −1,7 с при запуске
+            // файл модели — отображением в память (mmap): запуск ~2 с вместо ~8 с (замер 20.11, 9B на RTX 3050).
+            // Эта память — кэш файла: Windows отдаёт её другим программам, когда ей нужно. Вернуть старое — [ai] load_mode=none
+            (Config::Value("ai", "load_mode", "mmap") == "none" ? L" --load-mode none" : L"") +
             L" --jinja" +   // шаблон чата из самой модели
             (extra.empty() ? L"" : L" " + Text::ToWide(extra)); // свои параметры из настроек — последними, чтобы могли всё переопределить
         Log::Write("нейросеть: параметры движка — контекст " + std::to_string(AiInt("context", kContextSize)) + ", слоёв " + std::to_string(AiInt("gpu_layers", "99")));
@@ -426,7 +430,15 @@ namespace {
         const std::string aboutMe = Text::Trim(Config::Value("ai", "about_me", ""));
         const std::string extra = Text::Trim(Config::Value("ai", "extra_prompt", "")) + (aboutMe.empty() ? "" : " Что важно знать о пользователе: " + aboutMe);
         return std::string(Lang::ReplyEnglish() && !Lang::AutoSpeech() ? "Always reply in English, even though these instructions are in Russian.\n\n" : "") + (Text::Trim(extra).empty() ? std::string() : "Особые указания пользователя (важнее всего остального, кроме формата команд): " + extra + "\n\n") +
-               "Ты — " + Config::Get().assistant + ", голосовая помощница-девушка. Пользователя зовут " + userName + ". " + Persona(Config::Get()) + " "
+               "Ты — " + Config::Get().assistant + ", голосовая помощница-девушка. Пользователя зовут " + userName + ". " +
+               Config::UserForm("Пользователь — девушка: обращайся к ней в женском роде (ты сделала, ты готова). ",
+                                "Пользователь — парень: обращайся к нему в мужском роде (ты сделал, ты готов), не в женском. ",
+                                "Пол пользователя не указан: не используй слова с родом о нём (вместо «ты сделала/сделал» — «получилось», «готово»). ") +
+               Persona(Config::Get()) + " " +
+               // [ai] swear: 1 — можно мат (по-дружески, к месту, не оскорбляя), 0 — без мата (по умолчанию)
+               (Config::Value("ai", "swear", "0") == "1"
+                    ? std::string("Можно материться: живо, к месту и по-дружески, как с близким другом, но не оскорбляй пользователя и не матерись в каждой фразе. ")
+                    : std::string("Никогда не матерись и не используй грубые слова, даже если пользователь сам матерится. ")) +
                "Никогда не говори, что не знаешь дату или время — они указаны в конце этих указаний. Время называй как человек: «восемь сорок девять вечера», а не «двадцать часов сорок девять минут». Не предлагай зайти к кому-то в чат или открыть браузер, если об этом не просили. "
                "Тебя создал Зефир (его ещё зовут Зефирка или Мара) — он твой создатель и разработчик программы ZAVIRIA. Если спрашивают о создателе, называй его по имени "
                "и говори о нём тепло и с благодарностью, в своём характере. Тот, кто сейчас с тобой говорит, может быть другим человеком. "
@@ -665,7 +677,7 @@ namespace {
         }
         g_wantEyes = eyes;
         g_wantCpu = cpu;
-        Caption::Set("просыпаюсь…", true);
+        // подпись «просыпаюсь…» убрана (её просьба)
         Log::Write(cpu ? "нейросеть: загружаю на процессор (игра)" : "нейросеть: загружаю обратно");
         StartBlocking(true);
         g_lastUse = NowMs();
@@ -673,8 +685,21 @@ namespace {
 }
 
 // ---------------------------------------------------------------------
+bool Ai::Enabled() { return Config::Value("ai", "enabled", "1") == "1"; }
+void Ai::SetEnabled(bool on) {
+    Config::SetValue("ai", "enabled", on ? "1" : "0");
+    if (!on) { // выключили — освобождаем память сразу
+        std::thread([] {
+            std::lock_guard startLock(g_startMutex);
+            if (g_process) { Sidecar::Stop(g_process); g_unloaded = true; }
+            Log::Write("нейросеть: выключена в настройках");
+        }).detach();
+    } else Start();
+}
+
 void Ai::Start() {
     g_lastUse = NowMs();
+    if (!Enabled()) return; // выключена в настройках
     if (Config::Value("ai", "preload", "0") == "1" && !CloudOn()) std::thread([] { StartBlocking(); }).detach();
     else std::thread(PrepareLazy).detach();
     static bool s_watching = false;
@@ -706,12 +731,16 @@ void Ai::Restart() {
 }
 
 Ai::Answer Ai::Ask(const std::string& prompt) {
+    if (!Enabled()) {
+        Chat::Add(Role::Assistant, Lang::Tr("Нейросеть выключена — включить можно в Настройки → ИИ и голос"));
+        Answer off; off.ok = true; return off;
+    }
     BusyScope busy;
     EnsureAwake();
     const int generation = g_app.cancelGeneration.load();
     Conversation::Push("user", prompt);
 
-    const size_t message = Chat::Add(Role::Anya, "…");
+    const size_t message = Chat::Add(Role::Assistant, "…");
     std::string full, pending, error;
     size_t spoken = 0;
     Reply kind = Reply::Undecided; // команда или обычный ответ — решаем по первым словам
@@ -765,7 +794,7 @@ Ai::Answer Ai::Ask(const std::string& prompt) {
         Caption::Set("думаю…", true);
         Voice::Speak("Хорошо, подумаю");
     }
-    // Ник «zephiro4ka» модель коверкает («зепhiro4ka»), поэтому называем пользователя так, как имя звучит вслух
+    // Ник латиницей с цифрами модель коверкает, поэтому называем пользователя так, как имя звучит вслух
     const Settings cfg = Config::Get();
     const std::string userName = cfg.spokenName.empty() ? cfg.name : cfg.spokenName;
     if (think) thinkDeadline = NowMs() + static_cast<Clock>(std::clamp(AiInt("think_seconds", "10"), 3, 300)) * 1000;
@@ -812,6 +841,7 @@ Ai::Answer Ai::Ask(const std::string& prompt) {
 bool Ai::LooksLikeTask(const std::string& prompt) { return IsTask(prompt); }
 
 std::string Ai::Quiet(const std::string& prompt, const std::string& imageBase64, bool deepRequested) {
+    if (!Enabled()) return {};
     const bool deep = deepRequested && ThinkMode() != 2;
     BusyScope busy;
     EnsureAwake(!imageBase64.empty());
@@ -864,6 +894,7 @@ std::string Ai::Quiet(const std::string& prompt, const std::string& imageBase64,
 }
 
 std::string Ai::AskJson(const std::string& instruction, const std::string& request) {
+    if (!Enabled()) return {};
     BusyScope busy;
     EnsureAwake();
     if (!g_app.aiReady) return {};
@@ -1016,7 +1047,7 @@ namespace {
                 dialog->SetTitle(Lang::IsEnglish() ? L"Your own model for ZAVIRIA" : L"Своя модель для ZAVIRIA");
                 Com<IShellItem> item;
                 PWSTR path = nullptr;
-                if (SUCCEEDED(dialog->Show(FindWindowW(L"AnyaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
+                if (SUCCEEDED(dialog->Show(FindWindowW(L"ZaviriaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
                     SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
                     chosen = path;
                     CoTaskMemFree(path);

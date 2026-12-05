@@ -17,6 +17,8 @@ namespace ProcessMonitor {
         uint64_t memory = 0;           // частный рабочий набор, байт (как «Память» в диспетчере задач)
         uint64_t shared = 0;           // общие страницы (библиотеки, отображённые файлы) в рабочем наборе
         float cpu = 0;                 // %
+        float gpu = 0;                 // %, самый занятый движок видеокарты (как в диспетчере задач)
+        float disk = 0;                // МБ/с, чтение + запись
     };
 
     struct Group {
@@ -24,7 +26,7 @@ namespace ProcessMonitor {
         std::string exe;
         Kind kind = Kind::App;
         uint64_t memory = 0;
-        float cpu = 0;
+        float cpu = 0, gpu = 0, disk = 0;
         std::vector<Process> processes;
     };
 
@@ -50,15 +52,23 @@ namespace ProcessMonitor {
     void SetActive(bool active);       // собирать данные (вкладка открыта) или спать
     Snapshot Get();
 
-    struct CleanResult { uint64_t freed = 0; int trimmed = 0; bool standbyPurged = false; bool elevated = false; bool declined = false; };
+    struct CleanResult {
+        uint64_t freed = 0; int trimmed = 0; bool standbyPurged = false; bool elevated = false; bool declined = false;
+        uint64_t freeBefore = 0, freeAfter = 0; // по-честному: совсем пустая память (Free & Zero), а не «доступно» с кэшем
+        uint64_t tempFreed = 0; int tempFiles = 0; bool dnsFlushed = false;
+    };
     // deep — «сильная»: ещё кэш ожидания, изменённые страницы и рабочие наборы всей системы.
     // Без прав администратора Аня запускает себя с флагом --clean-memory через окно UAC. Долго — не из UI-потока.
     CleanResult CleanMemory(bool deep = false);
     int CleanAsAdmin();                // вызывается в процессе с --clean-memory: чистит и возвращает код выхода
 
-    // Ограничение памяти программы (по имени exe): байт, 0 — без ограничения. Хранится в anya.ini, [limits]
+    // Ограничение памяти программы (по имени exe): байт, 0 — без ограничения. Хранится в zaviria.ini, [limits]
     void SetLimit(const std::string& exe, uint64_t bytes);
     uint64_t Limit(const std::string& exe);
+    // «Контроль памяти» ([memory] cap=1, cap_percent=50): раз в 5 с, если занято больше заданного процента ОЗУ,
+    // у программ (кроме игр на весь экран, окна впереди и системных) лишнее выгружается из памяти, пока не станет не больше порога.
+    // Это не жёсткий запрет: выгруженное Windows вернёт с диска, если понадобится, — программа может чуть подтормозить
+    void StartMemoryGuard();
     bool EndProcess(uint32_t pid);     // завершить процесс (только свои программы)
     uint32_t SelfPid();                // pid Ани — себя не завершаем
 }

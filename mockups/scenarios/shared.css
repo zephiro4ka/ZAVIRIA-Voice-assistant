@@ -1,0 +1,96 @@
+/* Токены — из Theme.cpp, атмосфера «Минимализм» (kAtmosphereAurora), тёмная */
+:root {
+  --bg-top: rgb(27, 19, 36);
+  --bg-bot: rgb(15, 11, 21);
+  --surface: rgb(30, 24, 40);        /* SurfaceSolid */
+  --surface-2: rgb(38, 31, 50);
+  --line: rgba(239, 234, 246, 0.08);
+  --line-2: rgba(239, 234, 246, 0.14);
+  --ink: rgb(239, 234, 246);
+  --ink-2: rgba(239, 234, 246, 0.66);
+  --ink-3: rgba(239, 234, 246, 0.42);
+  --accent: rgb(164, 139, 255);
+  --accent-soft: rgba(164, 139, 255, 0.16);
+  --hover: rgba(239, 234, 246, 0.05);
+  /* Theme::Tone, тёмные */
+  --vio: 164, 139, 255; --blu: 127, 168, 255; --tea: 111, 211, 192;
+  --pea: 255, 174, 138; --ros: 240, 143, 192; --amb: 242, 196, 109;
+  --r-win: 16px; --r-island: 20px; --r-card: 14px; --r-btn: 8px;
+}
+:root[data-theme="light"] {
+  --bg-top: rgb(242, 243, 245); --bg-bot: rgb(236, 237, 240);
+  --surface: rgb(250, 250, 251); --surface-2: rgb(244, 245, 247);
+  --line: rgba(30, 31, 36, 0.08); --line-2: rgba(30, 31, 36, 0.14);
+  --ink: rgb(30, 31, 36); --ink-2: rgba(30, 31, 36, 0.74); --ink-3: rgba(30, 31, 36, 0.54);
+  --accent: rgb(88, 70, 216); --accent-soft: rgba(88, 70, 216, 0.12);
+  --hover: rgba(24, 26, 34, 0.05);
+  --vio: 91, 69, 214; --blu: 47, 111, 224; --tea: 21, 154, 134;
+  --pea: 217, 100, 58; --ros: 196, 64, 127; --amb: 183, 134, 15;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 14px; color: var(--ink);
+  background: linear-gradient(180deg, var(--bg-top), var(--bg-bot));
+  overflow: hidden;
+}
+.app { width: 1440px; height: 900px; display: flex; flex-direction: column; }
+svg.i { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* верхняя капсула вкладок, как на главной */
+.topbar { height: 64px; display: flex; align-items: center; justify-content: center; position: relative; flex: none; }
+.tabs { display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: rgba(239,234,246,0.04); border: 1px solid var(--line); }
+:root[data-theme="light"] .tabs { background: rgba(30,31,36,0.04); }
+.tabs span { height: 32px; padding: 0 16px; display: flex; align-items: center; gap: 8px; border-radius: 999px; color: var(--ink-3); font-size: 13.5px; }
+.tabs span.on { background: rgba(239,234,246,0.09); color: var(--ink); }
+:root[data-theme="light"] .tabs span.on { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.win-ctl { position: absolute; right: 16px; top: 20px; display: flex; gap: 18px; color: var(--ink-3); }
+
+/* значок в кружке цвета значка (Glyphs::Badge: 16 %) */
+.badge { --t: var(--vio); width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none;
+  background: rgba(var(--t), 0.16); color: rgb(var(--t)); }
+.badge.sm { width: 30px; height: 30px; }
+.badge.sm svg.i { width: 16px; height: 16px; }
+.t-vio { --t: var(--vio); } .t-blu { --t: var(--blu); } .t-tea { --t: var(--tea); }
+.t-pea { --t: var(--pea); } .t-ros { --t: var(--ros); } .t-amb { --t: var(--amb); }
+
+.btn { height: 34px; padding: 0 14px; border-radius: var(--r-btn); display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13.5px; color: var(--ink-2); border: 1px solid transparent; background: transparent; white-space: nowrap; }
+.btn.ghost:hover, .btn.ghost { background: transparent; }
+.btn.tray { background: rgba(239,234,246,0.05); color: var(--ink); }
+:root[data-theme="light"] .btn.tray { background: rgba(30,31,36,0.05); }
+.btn.primary { background: var(--accent); color: rgb(20, 14, 30); font-weight: 600; }
+:root[data-theme="light"] .btn.primary { color: #fff; }
+.btn.icon { width: 34px; padding: 0; justify-content: center; }
+
+.field { height: 40px; border-radius: 10px; background: rgba(239,234,246,0.05); border: 1px solid var(--line);
+  display: flex; align-items: center; gap: 10px; padding: 0 12px; color: var(--ink); font-size: 14px; }
+:root[data-theme="light"] .field { background: var(--surface); }
+.field.focus { border-color: var(--line-2); box-shadow: inset 0 -2px 0 var(--accent); }
+.field .ph { color: var(--ink-3); }
+.kbd { font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; padding: 2px 8px; border-radius: 6px; background: rgba(239,234,246,0.08); color: var(--ink); }
+:root[data-theme="light"] .kbd { background: rgba(30,31,36,0.07); }
+
+.seg { display: flex; padding: 3px; border-radius: 10px; background: rgba(239,234,246,0.05); gap: 2px; }
+:root[data-theme="light"] .seg { background: rgba(30,31,36,0.05); }
+.seg span { flex: 1; height: 32px; display: grid; place-items: center; border-radius: 8px; color: var(--ink-3); font-size: 13.5px; }
+.seg span.on { background: rgba(239,234,246,0.12); color: var(--ink); font-weight: 600; }
+:root[data-theme="light"] .seg span.on { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.1); }
+
+.toggle { width: 40px; height: 22px; border-radius: 999px; background: rgba(239,234,246,0.14); position: relative; flex: none; }
+.toggle::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink-2); }
+:root[data-theme="light"] .toggle:not(.on) { background: rgba(30,31,36,0.16); }
+:root[data-theme="light"] .toggle:not(.on)::after { background: #fff; }
+.toggle.on { background: var(--accent); }
+.toggle.on::after { left: 21px; background: rgb(20,14,30); }
+:root[data-theme="light"] .toggle.on::after { background: #fff; }
+
+.label { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
+.chip-new { font-size: 12px; padding: 1px 7px; border-radius: 999px; color: rgb(var(--tea)); background: rgba(var(--tea), .14); font-weight: 600; }
+
+/* состояния ?s=empty|built|selected */
+.only-empty, .only-built, .only-selected, .not-empty { display: none !important; }
+body.s-empty .only-empty { display: flex !important; }
+body.s-built .only-built, body.s-selected .only-selected { display: flex !important; }
+body:not(.s-empty) .not-empty { display: flex !important; }

@@ -260,6 +260,9 @@
     <ClCompile Include="app\Ears.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClCompile Include="app\SpeechHealth.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClCompile Include="app\Graphics.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
@@ -297,6 +300,9 @@
       <Filter>Аня</Filter>
     </ClInclude>
     <ClInclude Include="app\Ears.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\SpeechHealth.h">
       <Filter>Аня</Filter>
     </ClInclude>
     <ClInclude Include="app\Graphics.h">
@@ -449,7 +455,31 @@
     <ClCompile Include="app\SileroVoice.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClCompile Include="app\EspeechVoice.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
+    <ClCompile Include="app\TrackWave.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
+    <ClCompile Include="app\OfflineSkills.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
+    <ClCompile Include="app\OfflineTranslate.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClInclude Include="app\SileroVoice.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\EspeechVoice.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\TrackWave.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\OfflineSkills.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\OfflineTranslate.h">
       <Filter>Аня</Filter>
     </ClInclude>
     <ClCompile Include="app\WeatherWidget.cpp">
@@ -491,6 +521,9 @@
     <ClCompile Include="app\Telegram.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClCompile Include="app\TelegramLogin.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClCompile Include="app\RemoteDesktop.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
@@ -512,10 +545,22 @@
     <ClCompile Include="app\Notch.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClCompile Include="app\Downloads.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
+    <ClCompile Include="app\FileGuard.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClCompile Include="app\AudioBands.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClCompile Include="app\Lyrics.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClCompile Include="app\PieMenu.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
+    <ClCompile Include="app\PieEditor.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
     <ClCompile Include="app\ScreenTranslate.cpp">
@@ -564,6 +609,9 @@
       <Filter>Аня</Filter>
     </ClInclude>
     <ClInclude Include="app\Telegram.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\TelegramLogin.h">
       <Filter>Аня</Filter>
     </ClInclude>
     <ClCompile Include="app\PowerMode.cpp">
@@ -629,9 +677,18 @@
     <ClInclude Include="app\EcoMode.h">
       <Filter>Аня</Filter>
     </ClInclude>
+    <ClCompile Include="app\ProcessGovernor.cpp">
+      <Filter>Аня</Filter>
+    </ClCompile>
     <ClCompile Include="app\ProcessMonitor.cpp">
       <Filter>Аня</Filter>
     </ClCompile>
+    <ClInclude Include="app\ProcessGovernor.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
+    <ClInclude Include="app\GuardProtocol.h">
+      <Filter>Аня</Filter>
+    </ClInclude>
     <ClInclude Include="app\ProcessMonitor.h">
       <Filter>Аня</Filter>
     </ClInclude>

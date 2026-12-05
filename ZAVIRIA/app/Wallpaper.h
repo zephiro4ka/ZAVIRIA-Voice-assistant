@@ -1,8 +1,8 @@
 #pragma once
 // Свои обои на фоне Ани и цвета, подобранные по картинке: любимый цвет — самый яркий заметный оттенок,
-// тема — затемнённый средний цвет. Картинку читает Windows (WIC), рисует ImGui.
+// тема — затемнённый средний цвет. Картинку читает Windows (WIC), рисует QML.
 
-#include "Theme.h"
+#include "ThemeCore.h"
 
 #include <string>
 
@@ -11,8 +11,7 @@ namespace Wallpaper {
     void Unload();
     bool Loaded();
 
-    // Нарисовать «по размеру экрана с обрезкой» (как обои Windows); alpha — для плавного появления
-    void Draw(ImDrawList* dl, ImVec2 size, float alpha);
+    std::string Path();                  // путь загруженной картинки (QML рисует её сам, «заполнить с обрезкой»)
 
     struct Colors { Theme::Color accent, base; };
     Colors Suggested();                   // цвета по текущей картинке

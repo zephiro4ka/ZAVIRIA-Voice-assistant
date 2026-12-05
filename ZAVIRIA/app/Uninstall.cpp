@@ -1,4 +1,5 @@
 #include "Uninstall.h"
+#include "ProcessGovernor.h"
 
 #include "Autostart.h"
 #include "Log.h"
@@ -37,7 +38,7 @@ namespace {
     void RunHiddenScript(const std::wstring& body) {
         wchar_t temp[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, temp);
-        const std::wstring script = std::wstring(temp) + L"anya-cleanup.ps1";
+        const std::wstring script = std::wstring(temp) + L"zaviria-cleanup.ps1";
         {
             std::ofstream out(std::filesystem::path(script), std::ios::binary);
             out << "\xEF\xBB\xBF" << Text::ToUtf8(body + L"\r\nRemove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n");
@@ -149,8 +150,8 @@ bool Uninstall::SafeToDeleteFolder() {
 }
 
 void Uninstall::ResetSettings() {
-    const std::wstring ini = Folder() + L"\\anya.ini";
-    for (const wchar_t* section : { L"anya", L"metrics", L"limits", L"layout", L"sounds", L"weather", L"ai", L"debug" })
+    const std::wstring ini = Folder() + L"\\zaviria.ini";
+    for (const wchar_t* section : { L"app", L"metrics", L"limits", L"layout", L"sounds", L"weather", L"ai", L"debug" })
         WritePrivateProfileStringW(section, nullptr, nullptr, ini.c_str()); // раздел целиком
     Log::Write("настройки сброшены по умолчанию — перезапуск");
     const std::wstring restart = std::wstring(L"Start-Sleep -Seconds 2") + L'\n' + L"Start-Process -FilePath " + Quote(ExePath());
@@ -167,7 +168,7 @@ void Uninstall::RemoveEverything() {
         body += L"for ($i = 0; $i -lt 6 -and (Test-Path -LiteralPath $dir); $i++) {\r\n"
                 L"  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue\r\n  Start-Sleep -Seconds 2\r\n}\r\n";
     } else { // общая папка (например, «Загрузки») — только свои файлы
-        for (const wchar_t* item : { L"ZAVIRIA.exe", L"Anya.exe", L"anya.ini", L"scenarios.json", L"anya.log", L"llama-server.log", L"devprobe.txt", L"models", L"third_party", L"llama.cpp" })
+        for (const wchar_t* item : { L"ZAVIRIA.exe", L"zaviria.ini", L"data", L"logs", L"runtime", L"models", L"devprobe.txt" })
             body += L"Remove-Item -LiteralPath (Join-Path $dir " + Quote(item) + L") -Recurse -Force -ErrorAction SilentlyContinue\r\n";
     }
     Log::Write("полное удаление программы");
@@ -179,7 +180,7 @@ void Uninstall::RegisterApp() {
     const std::wstring exe = ExePath(), dir = Folder();
     const std::wstring lower = Text::LowerRu(dir);
     if (lower.find(L"\\x64\\release") != std::wstring::npos || lower.find(L"\\x64\\debug") != std::wstring::npos) return; // dev-сборка
-    { // строка от установщика (Inno): если она про эту папку — всё уже сделано; если про старую (ASTRIX, папку перенесли) — убрать её
+    { // строка от установщика (Inno): если она про эту папку — всё уже сделано; если про старую (прежнее название, папку перенесли) — убрать её
         constexpr const wchar_t* kInno = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{7E3C1A52-9B46-4D1E-8F27-5A0C6D2B9E11}_is1";
         wchar_t location[MAX_PATH] = {};
         DWORD size = sizeof(location);
@@ -187,7 +188,7 @@ void Uninstall::RegisterApp() {
             std::wstring at = location;
             while (!at.empty() && (at.back() == L'\\' || at.back() == L'/')) at.pop_back();
             if (_wcsicmp(at.c_str(), dir.c_str()) == 0) return; // ставил установщик — у него свои ярлыки и строка удаления
-            if (!Exists(at)) RegDeleteTreeW(HKEY_CURRENT_USER, kInno); // папки уже нет — строка «ASTRIX» в списке приложений ведёт в никуда
+            if (!Exists(at)) RegDeleteTreeW(HKEY_CURRENT_USER, kInno); // папки уже нет — старая строка в списке приложений ведёт в никуда
         }
     }
     MakeLink(StartMenuLink(), exe);
@@ -230,6 +231,7 @@ int Uninstall::RunUninstall() {
         }
     }
     CloseHandle(snap);
+    ProcessGovernor::RemoveForUninstall(); // страж глубокого управления в Program Files и его задача (окно UAC)
     RemoveEverything(); // закрывает процесс
     return 0;
 }

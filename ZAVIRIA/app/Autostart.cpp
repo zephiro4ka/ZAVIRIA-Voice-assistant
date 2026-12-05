@@ -8,7 +8,8 @@ namespace {
     constexpr const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     // Отметка «разрешено» из диспетчера задач → «Автозагрузка». Новые сборки Windows 11 без неё запись Run не выполняют
     constexpr const wchar_t* kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
-    constexpr const wchar_t* kValue = L"Anya";
+    constexpr const wchar_t* kValue = L"ZAVIRIA";
+    constexpr const wchar_t* kOldValue = L"\x41nya"; // запись прошлых версий
 
     std::wstring Command() {
         wchar_t path[MAX_PATH] = {};
@@ -53,10 +54,19 @@ bool Autostart::Enabled() {
 void Autostart::Migrate() {
     wchar_t value[1024] = {};
     DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kOldValue, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS && Command() == value) {
+        BYTE approved[12] = {};
+        DWORD approvedSize = sizeof(approved);
+        const bool off = RegGetValueW(HKEY_CURRENT_USER, kApprovedKey, kOldValue, RRF_RT_REG_BINARY, nullptr, approved, &approvedSize) == ERROR_SUCCESS && (approved[0] & 1);
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) { RegDeleteValueW(key, kOldValue); RegCloseKey(key); }
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) { RegDeleteValueW(key, kOldValue); RegCloseKey(key); }
+        if (!off) Set(true); // выключенную в диспетчере задач не включаем
+        return;
+    }
+    size = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kValue, RRF_RT_REG_SZ, nullptr, value, &size) != ERROR_SUCCESS) return;
-    const std::wstring command = value;
-    if (command.find(L"\\Anya.exe") != std::wstring::npos || command.find(L"\\ASTRIX.exe") != std::wstring::npos) { Set(true); return; } // запись от старого Anya.exe / ASTRIX.exe
-    if (command == Command() && !Approved()) Approve(true); // включали до этой версии — отметки «разрешено» ещё нет
+    if (Command() == value && !Approved()) Approve(true);
 }
 
 void Autostart::Set(bool enabled) {

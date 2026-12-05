@@ -1,4 +1,4 @@
-#include "ProcessesPage.h"
+﻿#include "ProcessesPage.h"
 
 #include "HomeLayout.h"
 #include "ProcessMonitor.h"
@@ -30,11 +30,25 @@ using ProcessMonitor::Kind;
 namespace {
     bool g_open = false;
     float g_anim = 0.0f;
+    Theme::PageSlide g_slide;   // въезд/уезд страницы
     char g_query[96] = "";
     int g_filter = 0; // 0 — все, 1 — программы, 2 — службы, 3 — система
     std::set<std::string> g_expanded;
-    uint32_t g_confirmPid = 0; // «завершить» нажали один раз — ждём подтверждения
-    double g_confirmUntil = 0;
+    std::vector<uint32_t> g_picked; // процессы, отмеченные галочкой — «завершить выбранные» закрывает их разом
+    std::string g_confirmGroup;  // крестик у программы нажали один раз — ждём подтверждения
+    double g_confirmGroupUntil = 0;
+    int g_sort = 0;              // 0 — по памяти, 1 — по процессору, 2 — по имени
+    int g_view = -1;             // 0 список, 1 таблица, 2 плитка, 3 содержимое ([processes] view)
+    std::vector<int> g_order;    // порядок колонок слева направо: 2 процессов, 4 диск, 3 видео, 0 ЦП, 1 память ([processes] col_order)
+    const float kColW[] = { 86, 100, 66, 92, 96 };
+    int g_cols = 1 | 2 | 8 | 16;              // какие колонки: 1 — ЦП, 2 — память, 4 — число процессов, 8 — видеокарта, 16 — диск
+    float g_colK = 1.0f;                      // сжатие колонок в узком окне: названию программы остаётся место
+
+    // «Компактный минимализм»: текст таблицы — 13,5 px, иначе как было (размер шрифта по умолчанию)
+    float Fs() { return Theme::Aurora() ? Px(13.5f) : Theme::semibold->LegacySize; }
+    ImVec2 Ts(const char* text) { return Theme::semibold->CalcTextSizeA(Fs(), FLT_MAX, 0.0f, Lang::Tr(text)); }
+    void Tx(ImDrawList* dl, ImVec2 pos, ImU32 color, const char* text) { dl->AddText(Theme::semibold, Fs(), pos, color, Lang::Tr(text)); }
+    float ColW(int id) { return Px(kColW[id]) * g_colK; }
 
     std::mutex g_cleanMutex;
     std::atomic<bool> g_cleaning{ false };
@@ -147,7 +161,7 @@ namespace {
     void Card(float width, Body&& body) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImVec2 start = ImGui::GetCursorScreenPos();
-        const float pad = Px(24);
+        const float pad = Theme::Aurora() ? Px(2) : Px(18); // без подложки (минимализм) — почти без полей
         dl->ChannelsSplit(2);
         dl->ChannelsSetCurrent(1);
         ImGui::SetCursorScreenPos(ImVec2(start.x + pad, start.y + pad));
@@ -156,14 +170,14 @@ namespace {
         ImGui::EndGroup();
         const ImVec2 end(start.x + width, ImGui::GetItemRectMax().y + pad);
         dl->ChannelsSetCurrent(0);
-        Theme::Plate(dl, start, end, Theme::Surface(0.9f), Px(20)); // островок-«слюда», как во всей программе
+        if (!Theme::Aurora()) Theme::Plate(dl, start, end, Theme::Surface(0.9f), Px(20)); // островок-«слюда»; в минимализме — без подложки
         dl->ChannelsMerge();
         ImGui::SetCursorScreenPos(ImVec2(start.x, end.y + Px(16)));
         ImGui::Dummy(ImVec2(width, 0));
     }
 
     // ------------------------------------------------------------ «Показатели»: настраиваемые плитки
-    // Раскладка хранится в anya.ini, [metrics]: order = cpu,ram,… ; columns ; для каждой плитки key_span / _height / _graph / _color / _sub / _temp / _title
+    // Раскладка хранится в zaviria.ini, [metrics]: order = cpu,ram,… ; columns ; для каждой плитки key_span / _height / _graph / _color / _sub / _temp / _title
     struct Metric { const char* key; const char* name; bool byDefault; };
     const Metric kMetrics[] = {
         { "cpu", "Процессор", true }, { "ram", "Оперативная память", true }, { "disk", "Диск C", true }, { "net", "Интернет", true },
@@ -180,7 +194,7 @@ namespace {
 
     std::string Key(const std::string& tile, const char* field) { return tile + "_" + field; }
 
-    // настройки плиток — в памяти: из anya.ini читаем один раз, а не 60 раз в секунду
+    // настройки плиток — в памяти: из zaviria.ini читаем один раз, а не 60 раз в секунду
     std::unordered_map<std::string, std::string> g_values;
     std::string CachedValue(const std::string& key, const std::string& fallback) {
         const auto it = g_values.find(key);
@@ -444,7 +458,7 @@ namespace {
             }
             ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + r * 2 + Px(10)));
             if (ImGui::Button("свой цвет…")) ImGui::OpenPopup("##tileColor");
-            if (ImGui::BeginPopup("##tileColor")) {
+            if (Widgets::BeginPopupAnimated("##tileColor")) {
                 const int current = t.color >= 0 ? t.color : 0xB4A0FA;
                 static float rgbf[3] = { -1, -1, -1 }; // точное значение между кадрами, чтобы колесо не теряло положение
                 if (rgbf[0] < 0 || Theme::ToRgb({ rgbf[0] * 255, rgbf[1] * 255, rgbf[2] * 255 }) != current) {
@@ -455,7 +469,7 @@ namespace {
                     t.color = Theme::ToRgb({ rgbf[0] * 255, rgbf[1] * 255, rgbf[2] * 255 });
                     changed = true;
                 }
-                ImGui::EndPopup();
+                Widgets::EndPopupAnimated();
             }
             if (Widgets::Check("подпись снизу", &t.sub)) changed = true;
             ImGui::SameLine();
@@ -840,6 +854,87 @@ namespace {
     }
 
     // ------------------------------------------------------------ список программ и служб
+    // ------------------------------------------------------------ слева: «Показатели» столбиком и «Кратко» кольцами
+    void SideMetrics(float width) {
+        const auto s = SystemMonitor::Snapshot();
+        const bool minimal = Theme::Aurora();
+        Card(width, [&](float inner) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            if (minimal) { // минимализм: мелкая подпись группы вместо крупного заголовка
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                Theme::GroupCaption(dl, ImVec2(at.x, at.y + Px(8)), Lang::Tr("Показатели"));
+                ImGui::Dummy(ImVec2(inner, Theme::Mk(11) + Px(18)));
+            } else {
+                Widgets::Text(dl, Theme::display, ImGui::GetCursorScreenPos(), Theme::kInk, "Показатели");
+                ImGui::Dummy(ImVec2(inner, Theme::display->LegacySize + Px(10)));
+            }
+            int row = 0;
+            for (const char* key : { "cpu", "ram", "gpu", "disk", "net", "igpu" }) {
+                const TileData d = Data(key, s);
+                if (!d.available) continue;
+                const ImVec2 a = ImGui::GetCursorScreenPos();
+                const float h = minimal ? Px(62) : Px(74);
+                if (row++) dl->AddLine(ImVec2(a.x, a.y - Px(4)), ImVec2(a.x + inner, a.y - Px(4)), minimal ? Theme::Line(0.6f) : Theme::Overlay(16), Px(1));
+                if (minimal) { // название 12,5 · значение 20 · пояснение 12, график справа; название не залезает на температуру
+                    const float tempW = d.temp > 0 ? Px(34) : 0.0f;
+                    ImGui::PushClipRect(a, ImVec2(a.x + inner - tempW, a.y + h), true);
+                    dl->AddText(Theme::body, Px(12.5f), ImVec2(a.x, a.y + Px(2)), Theme::InkSoft2(), Lang::Tr(d.title.c_str()));
+                    ImGui::PopClipRect();
+                    ImGui::PushClipRect(a, ImVec2(a.x + inner, a.y + h), true);
+                    dl->AddText(Theme::semibold, Px(20), ImVec2(a.x, a.y + Px(19)), Theme::kInk, d.value.c_str());
+                    dl->AddText(Theme::body, Px(12), ImVec2(a.x, a.y + Px(43)), Theme::InkFaint(), Lang::Tr(d.sub.c_str()));
+                    ImGui::PopClipRect();
+                    if (d.temp > 0) {
+                        char tt[16]; snprintf(tt, sizeof(tt), "%.0f°", d.temp);
+                        const float tw = Theme::semibold->CalcTextSizeA(Px(12.5f), FLT_MAX, 0.0f, tt).x;
+                        dl->AddText(Theme::semibold, Px(12.5f), ImVec2(a.x + inner - tw, a.y + Px(2)), TempColor(d.temp), tt);
+                    }
+                    if (d.history) Graph(dl, ImVec2(a.x + inner * 0.55f, a.y + Px(22)), ImVec2(a.x + inner, a.y + Px(40)), *d.history, d.scale, d.color, 2);
+                    ImGui::Dummy(ImVec2(inner, h));
+                    continue;
+                }
+                ImGui::PushClipRect(a, ImVec2(a.x + inner, a.y + h), true);
+                Widgets::Text(dl, Theme::semibold, a, Theme::kInkMuted, d.title.c_str());
+                Widgets::Text(dl, Theme::display, ImVec2(a.x, a.y + Px(18)), Theme::kInk, d.value.c_str());
+                Widgets::Text(dl, Theme::mono, ImVec2(a.x, a.y + Px(50)), Theme::kInkMuted, d.sub.c_str());
+                ImGui::PopClipRect();
+                if (d.temp > 0) { // температура — цветной значок справа сверху
+                    char tt[16]; snprintf(tt, sizeof(tt), "%.0f°", d.temp);
+                    const float tw = Widgets::TextSize(Theme::semibold, tt).x;
+                    Widgets::Text(dl, Theme::semibold, ImVec2(a.x + inner - tw, a.y), TempColor(d.temp), tt);
+                }
+                if (d.history) Graph(dl, ImVec2(a.x + inner * 0.55f, a.y + Px(20)), ImVec2(a.x + inner, a.y + Px(48)), *d.history, d.scale, d.color, 2);
+                ImGui::Dummy(ImVec2(inner, h));
+            }
+        });
+    }
+
+    void Ring(ImDrawList* dl, ImVec2 c, float r, float value, ImU32 color, const char* label, const std::string& text) {
+        dl->PathArcTo(c, r, 0, 6.2832f, 48); dl->PathStroke(Theme::Overlay(26), 0, Px(5));
+        const float a0 = -1.5708f, a1 = a0 + 6.2832f * std::clamp(value / 100.0f, 0.0f, 1.0f);
+        if (value > 0.5f) { dl->PathArcTo(c, r, a0, a1, 48); dl->PathStroke(color, 0, Px(5)); }
+        const ImVec2 ts = Widgets::TextSize(Theme::semibold, text.c_str());
+        Widgets::Text(dl, Theme::semibold, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), Theme::kInk, text.c_str());
+        const ImVec2 ls = Widgets::TextSize(Theme::mono, label);
+        Widgets::Text(dl, Theme::mono, ImVec2(c.x - ls.x * 0.5f, c.y + r + Px(8)), Theme::kInkMuted, label);
+    }
+    void MiniCard(float width) {
+        const auto s = SystemMonitor::Snapshot();
+        Card(width, [&](float inner) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            Widgets::Text(dl, Theme::display, ImGui::GetCursorScreenPos(), Theme::kInk, "Кратко");
+            ImGui::Dummy(ImVec2(inner, Theme::display->LegacySize + Px(12)));
+            const ImVec2 a = ImGui::GetCursorScreenPos();
+            const int n = s.hasGpu ? 3 : 2;
+            const float r = std::min(Px(34), inner / n * 0.32f), step = inner / n;
+            char v[16];
+            snprintf(v, sizeof(v), "%.0f%%", s.cpu); Ring(dl, ImVec2(a.x + step * 0.5f, a.y + r + Px(4)), r, s.cpu, Theme::Accent().WithAlpha(1.0f), "ЦП", v);
+            snprintf(v, sizeof(v), "%.0f%%", s.ram); Ring(dl, ImVec2(a.x + step * 1.5f, a.y + r + Px(4)), r, s.ram, IM_COL32(125, 175, 245, 255), "Память", v);
+            if (s.hasGpu) { snprintf(v, sizeof(v), "%.0f%%", s.gpu); Ring(dl, ImVec2(a.x + step * 2.5f, a.y + r + Px(4)), r, s.gpu, IM_COL32(110, 210, 180, 255), "Видео", v); }
+            ImGui::Dummy(ImVec2(inner, r * 2 + Px(34)));
+        });
+    }
+
     bool Matches(const ProcessMonitor::Group& g, const std::wstring& query) {
         if (g_filter == 1 && g.kind != Kind::App) return false;
         if (g_filter == 2 && g.kind != Kind::Service) return false;
@@ -854,9 +949,33 @@ namespace {
     }
 
     void ListCard(const ProcessMonitor::Snapshot& s, float width) {
+        if (g_view < 0) {
+            g_view = 1; // выбор вида убран (её решение): только таблица
+            const std::string saved = Config::Value("processes", "col_order", "2,4,3,0,1");
+            for (size_t pos = 0; pos <= saved.size();) {
+                const size_t next = std::min(saved.find(',', pos), saved.size());
+                const int id = std::atoi(saved.substr(pos, next - pos).c_str());
+                pos = next + 1;
+                if (id >= 0 && id < 5 && std::find(g_order.begin(), g_order.end(), id) == g_order.end()) g_order.push_back(id);
+            }
+            for (int id : { 2, 4, 3, 0, 1 }) if (std::find(g_order.begin(), g_order.end(), id) == g_order.end()) g_order.push_back(id);
+        }
         const std::wstring query = Text::LowerRu(Text::ToWide(Text::Trim(g_query)));
+        if (Theme::Aurora()) ImGui::PushFont(Theme::body, Px(Theme::kControlText)); // кнопки, списки и подписи внутри — размер строк
         Card(width, [&](float inner) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
+            // «минимализм»: вместо обведённых таблеток — просто слова; выбранное ярче и с тонкой полоской снизу
+            auto textTab = [&](const char* id, ImVec2 p, const char* text, bool on, ImVec2* size) {
+                const ImVec2 ts = Ts(text);
+                *size = ImVec2(ts.x + Px(16), Px(30));
+                ImGui::SetCursorScreenPos(p);
+                const bool pressed = ImGui::InvisibleButton(id, *size);
+                const bool hover = ImGui::IsItemHovered();
+                if (hover) { dl->AddRectFilled(p, ImVec2(p.x + size->x, p.y + size->y), Theme::Overlay(10), Px(8)); ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); }
+                Tx(dl, ImVec2(p.x + Px(8), p.y + (size->y - ts.y) * 0.5f), on ? Theme::kInk : (hover ? Theme::kInkSoft : Theme::kInkMuted), text);
+                if (on) dl->AddRectFilled(ImVec2(p.x + Px(8), p.y + size->y - Px(3)), ImVec2(p.x + size->x - Px(8), p.y + size->y - Px(1)), Theme::Accent().WithAlpha(1.0f), Px(1));
+                return pressed;
+            };
             // фильтр «Все · Программы · Службы · Система»
             static const char* kFilters[] = { "Все", "Программы", "Службы", "Система" };
             float fx = ImGui::GetCursorScreenPos().x;
@@ -864,34 +983,170 @@ namespace {
             for (int i = 0; i < 4; ++i) {
                 ImGui::PushID(i);
                 ImVec2 size;
-                if (Widgets::Chip("##filter", ImVec2(fx, fy), kFilters[i], &size)) g_filter = i;
-                if (g_filter == i) dl->AddRect(ImVec2(fx, fy), ImVec2(fx + size.x, fy + size.y), Theme::Accent().WithAlpha(0.8f), size.y * 0.5f, 0, Px(1.4f));
+                if (textTab("##filter", ImVec2(fx, fy), kFilters[i], g_filter == i, &size)) g_filter = i;
                 ImGui::PopID();
-                fx += size.x + Px(8);
+                fx += size.x + Px(2);
             }
-            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, fy + Px(40)));
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, fy + Px(38)));
             ImGui::Dummy(ImVec2(0, 0));
+            float chooserY = fy; // выбор колонок — справа от фильтра; не влезает — второй строкой
+            {
+                static const char* kColNames[] = { "ЦП", "Память", "Процессов", "Видеокарта", "Диск" };
+                float need = 0;
+                for (const char* c : kColNames) need += Ts(c).x + Px(18);
+                if (fx + Px(24) + need > ImGui::GetCursorScreenPos().x + inner) {
+                    chooserY = fy + Px(34);
+                    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, fy + Px(72)));
+                    ImGui::Dummy(ImVec2(0, 0));
+                }
+            }
+            { // узкое окно: колонки сжимаются (не меньше 70 %), чтобы название программы читалось
+                float cols = 0;
+                for (int id = 0; id < 5; ++id) if (g_cols & (1 << id)) cols += Px(kColW[id]);
+                const float room = inner - Px(34) - Px(42) - Px(170);
+                g_colK = cols > room && cols > 0 ? std::max(0.7f, room / cols) : 1.0f;
+            }
 
-            // шапка таблицы
-            const float memX = inner - Px(90), cpuX = inner - Px(200);
+            { // какие колонки показывать — справа от фильтра, в порядке колонок; щелчок — показать/скрыть, потянуть — переставить
+                static const char* kCols[] = { "ЦП", "Память", "Процессов", "Видеокарта", "Диск" };
+                static int s_tabDrag = -1;
+                float tabMid[5] = {};
+                float cx = ImGui::GetCursorScreenPos().x + inner;
+                for (int k = static_cast<int>(g_order.size()) - 1; k >= 0; --k) {
+                    const int i = g_order[k];
+                    const ImVec2 ts = Ts(kCols[i]);
+                    cx -= ts.x + Px(18);
+                    tabMid[i] = cx + (ts.x + Px(16)) * 0.5f;
+                    ImGui::PushID(100 + i);
+                    ImVec2 size;
+                    float x = cx;
+                    if (i == s_tabDrag) x += ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).x;
+                    const bool pressed = textTab("##col", ImVec2(x, chooserY), kCols[i], (g_cols & (1 << i)) != 0, &size);
+                    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, Px(6))) s_tabDrag = i;
+                    if (i == s_tabDrag) dl->AddRect(ImVec2(x, chooserY), ImVec2(x + size.x, chooserY + size.y), Theme::Accent().WithAlpha(0.8f), Px(8), 0, Px(1.5f));
+                    if (pressed && s_tabDrag < 0) g_cols ^= 1 << i;
+                    ImGui::PopID();
+                }
+                if (s_tabDrag >= 0 && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                    const float mx = ImGui::GetMousePos().x;
+                    std::vector<int> rest;
+                    for (int id : g_order) if (id != s_tabDrag) rest.push_back(id);
+                    size_t at = rest.size();
+                    for (size_t n = 0; n < rest.size(); ++n) if (mx < tabMid[rest[n]]) { at = n; break; }
+                    rest.insert(rest.begin() + static_cast<long long>(at), s_tabDrag);
+                    g_order = rest;
+                    std::string saved;
+                    for (int id : g_order) saved += (saved.empty() ? "" : ",") + std::to_string(id);
+                    Config::SetValue("processes", "col_order", saved);
+                    s_tabDrag = -1;
+                }
+            }
+            // шапка таблицы: нажми на заголовок — сортировка
+            const bool showCpu = g_cols & 1, showMem = g_cols & 2, showCount = g_cols & 4, showGpu = g_cols & 8, showDisk = g_cols & 16;
+            const float closeW = Px(34);
+            // колонки в её порядке (g_order, слева направо); места считаем справа налево
+            float colPos[5] = {};
+            float colX = inner - closeW;
+            for (int i = static_cast<int>(g_order.size()) - 1; i >= 0; --i) {
+                const int id = g_order[i];
+                colPos[id] = colX - ColW(id);
+                if (g_cols & (1 << id)) colX = colPos[id];
+            }
+            const float cpuX = colPos[0], memX = colPos[1], countX = colPos[2], gpuX = colPos[3], diskX = colPos[4];
+
+            std::vector<const ProcessMonitor::Group*> sorted;
+            for (const auto& g : s.groups) sorted.push_back(&g);
+            if (g_sort == 1) std::stable_sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->cpu > b->cpu; });
+            if (g_sort == 3) std::stable_sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->gpu > b->gpu; });
+            if (g_sort == 4) std::stable_sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->disk > b->disk; });
+            if (g_sort == 2) std::stable_sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return Text::LowerRu(Text::ToWide(a->title)) < Text::LowerRu(Text::ToWide(b->title)); });
+
+            // шапка таблицы: нажми на заголовок — сортировка, потяни — колонка переедет (как в диспетчере задач)
+            static int s_dragCol = -1;
             const ImVec2 hp = ImGui::GetCursorScreenPos();
-            Widgets::Text(dl, Theme::semibold, hp, Theme::kInkMuted, "ПРИЛОЖЕНИЕ");
-            Widgets::Text(dl, Theme::semibold, ImVec2(hp.x + cpuX, hp.y), Theme::kInkMuted, "ЦП");
-            Widgets::Text(dl, Theme::semibold, ImVec2(hp.x + memX, hp.y), Theme::kInkMuted, "ПАМЯТЬ");
+            auto header = [&](const char* text, float x, int sort, int col) {
+                const ImVec2 p(hp.x + x, hp.y), ts = Ts(text);
+                ImGui::SetCursorScreenPos(p);
+                ImGui::PushID(text);
+                const float hw = col >= 0 ? std::max(ts.x + Px(14), ColW(col) - Px(10)) : ts.x + Px(14);
+                const bool pressed = ImGui::InvisibleButton("##sort", ImVec2(hw, ts.y + Px(4)));
+                if (col >= 0 && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, Px(6))) s_dragCol = col;
+                if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(col >= 0 && s_dragCol >= 0 ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
+                if (pressed && s_dragCol < 0 && sort >= 0) g_sort = sort;
+                ImGui::PopID();
+                ImVec2 tp = p;
+                if (col >= 0 && col == s_dragCol) { // колонка «в руке» едет за мышкой
+                    tp.x += ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).x;
+                    dl->AddRectFilled(ImVec2(tp.x - Px(6), tp.y - Px(3)), ImVec2(tp.x + hw - Px(6), tp.y + ts.y + Px(3)), Theme::Overlay(16), Px(6));
+                }
+                if (Theme::Aurora()) { // минимализм: шапка таблицы мелкими заглавными, тихо
+                    const float hs = Px(11.5f);
+                    const ImU32 hc = g_sort == sort || col == s_dragCol ? Theme::InkSoft2() : Theme::InkFaint();
+                    dl->AddText(Theme::semibold, hs, ImVec2(tp.x, tp.y + (ts.y - hs) * 0.5f), hc, Lang::Tr(text));
+                    if (g_sort == sort) dl->AddText(Theme::semibold, hs, ImVec2(tp.x + Theme::semibold->CalcTextSizeA(hs, FLT_MAX, 0.0f, Lang::Tr(text)).x + Px(4), tp.y + (ts.y - hs) * 0.5f), hc, "↓");
+                } else {
+                Tx(dl, tp, g_sort == sort || col == s_dragCol ? Theme::kInk : Theme::kInkMuted, text);
+                if (g_sort == sort) Tx(dl, ImVec2(tp.x + ts.x + Px(4), tp.y), Theme::kInkMuted, "↓");
+                }
+            };
+            header("ПРИЛОЖЕНИЕ", 0, 2, -1);
+            if (showCount) header("ПРОЦ.", countX, -1, 2);
+            if (showCpu) header("ЦП", cpuX, 1, 0);
+            if (showGpu) header("ВИДЕО", gpuX, 3, 3);
+            if (showDisk) header("ДИСК", diskX, 4, 4);
+            if (showMem) header("ПАМЯТЬ", memX, 0, 1);
+            if (s_dragCol >= 0 && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) { // отпустили — ставим колонку туда, где мышка
+                const float mx = ImGui::GetMousePos().x - hp.x;
+                std::vector<int> rest;
+                for (int id : g_order) if (id != s_dragCol) rest.push_back(id);
+                size_t at = rest.size();
+                for (size_t i = 0; i < rest.size(); ++i)
+                    if ((g_cols & (1 << rest[i])) && mx < colPos[rest[i]] + ColW(rest[i]) * 0.5f) { at = i; break; }
+                rest.insert(rest.begin() + static_cast<long long>(at), s_dragCol);
+                g_order = rest;
+                std::string saved;
+                for (int id : g_order) saved += (saved.empty() ? "" : ",") + std::to_string(id);
+                Config::SetValue("processes", "col_order", saved);
+                s_dragCol = -1;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y));
             ImGui::Dummy(ImVec2(inner, Px(22)));
 
             const uint64_t biggest = s.groups.empty() ? 1 : std::max<uint64_t>(1, s.groups.front().memory);
+            if (!g_picked.empty()) { // отмеченные галочками процессы — завершить разом
+                std::erase_if(g_picked, [&](uint32_t pid) { // уже закрытые — из списка
+                    for (const auto& g : s.groups) for (const auto& p : g.processes) if (p.pid == pid) return false;
+                    return true;
+                });
+            }
+            if (!g_picked.empty()) {
+                ImGui::TextDisabled("%s %d", Lang::Tr("выбрано:"), static_cast<int>(g_picked.size()));
+                ImGui::SameLine(0, Px(12));
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(232, 72, 104, 200));
+                if (ImGui::SmallButton(Lang::Tr("завершить выбранные"))) { for (uint32_t pid : g_picked) ProcessMonitor::EndProcess(pid); g_picked.clear(); }
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0, Px(8));
+                if (ImGui::SmallButton(Lang::Tr("снять выбор"))) g_picked.clear();
+                ImGui::Dummy(ImVec2(0, Px(4)));
+            }
             int shown = 0;
-            for (const auto& g : s.groups) {
+            for (const auto* gp : sorted) {
+                const auto& g = *gp;
                 if (!Matches(g, query)) continue;
                 if (++shown > 150) break;
                 const std::string key = g.exe + "|" + g.title;
                 const bool open = g_expanded.count(key) > 0;
-                const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + inner, a.y + Px(40));
+                const float rowH = Theme::Aurora() ? Px(34) : Px(36);
+                const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + inner, a.y + rowH);
                 ImGui::PushID(key.c_str());
-                if (ImGui::InvisibleButton("##row", ImVec2(inner, Px(40)))) open ? (void)g_expanded.erase(key) : (void)g_expanded.insert(key);
+                if (ImGui::InvisibleButton("##row", ImVec2(inner, rowH))) open ? (void)g_expanded.erase(key) : (void)g_expanded.insert(key);
                 const bool hovered = ImGui::IsItemHovered();
-                if (hovered || open) dl->AddRectFilled(a, b, Theme::Overlay(open ? 14 : 9), Px(10));
+                { // подсветка строки проявляется и гаснет (Motion::kFast), раскрытая — чуть плотнее
+                    static std::unordered_map<ImGuiID, float> s_rowHot;
+                    const float k = Theme::Motion::To(s_rowHot[ImGui::GetItemID()], hovered ? 1.0f : 0.0f, ImGui::GetIO().DeltaTime, Theme::Motion::kFast);
+                    const float alpha = std::max(open ? 12.0f : 0.0f, 8.0f * k + (open ? 4.0f * k : 0.0f));
+                    if (alpha > 0.3f) dl->AddRectFilled(a, b, Theme::Overlay(static_cast<int>(std::lround(alpha))), Px(8));
+                }
 
                 // стрелка раскрытия, название, число процессов
                 const float cy = (a.y + b.y) * 0.5f;
@@ -904,21 +1159,54 @@ namespace {
                 dl->AddCircleFilled(ImVec2(a.x + Px(30), cy), Px(4), kindColor, 12);
                 std::string title = g.title;
                 if (g.processes.size() > 1) title += "  ×" + std::to_string(g.processes.size());
-                ImGui::PushClipRect(a, ImVec2(a.x + cpuX - Px(12), b.y), true);
-                Widgets::Text(dl, Theme::title, ImVec2(a.x + Px(42), cy - Theme::title->LegacySize * 0.55f), Theme::kInk, title.c_str());
+                ImGui::PushClipRect(a, ImVec2(a.x + colX - Px(12), b.y), true);
+                Tx(dl, ImVec2(a.x + Px(42), cy - Fs() * 0.55f), hovered || open ? Theme::kInk : Theme::kInkSoft, title.c_str());
                 ImGui::PopClipRect();
 
                 char cpu[16];
+                if (showCount) { snprintf(cpu, sizeof(cpu), "%d", static_cast<int>(g.processes.size())); Tx(dl, ImVec2(a.x + countX, cy - Fs() * 0.5f), Theme::kInkSoft, cpu); }
                 snprintf(cpu, sizeof(cpu), "%.1f%%", g.cpu);
-                Widgets::Text(dl, Theme::semibold, ImVec2(a.x + cpuX, cy - Theme::semibold->LegacySize * 0.5f), g.cpu > 20 ? Theme::kInk : Theme::kInkSoft, cpu);
+                if (showCpu) Tx(dl, ImVec2(a.x + cpuX, cy - Fs() * 0.5f), g.cpu > 20 ? Theme::kInk : Theme::kInkSoft, cpu);
+                if (showGpu) { snprintf(cpu, sizeof(cpu), "%.0f%%", g.gpu); Tx(dl, ImVec2(a.x + gpuX, cy - Fs() * 0.5f), g.gpu > 20 ? Theme::kInk : Theme::kInkSoft, cpu); }
+                if (showDisk) { snprintf(cpu, sizeof(cpu), g.disk >= 0.05f ? "%.1f МБ/с" : "0", g.disk); Tx(dl, ImVec2(a.x + diskX, cy - Fs() * 0.5f), g.disk > 5 ? Theme::kInk : Theme::kInkSoft, cpu); }
                 // память: число и тонкая полоска относительно самой «тяжёлой» программы
-                const std::string memory = Gb(g.memory);
-                Widgets::Text(dl, Theme::semibold, ImVec2(a.x + memX, cy - Theme::semibold->LegacySize * 0.5f - Px(5)), Theme::kInk, memory.c_str());
-                const float bw = Px(80) * static_cast<float>(g.memory) / biggest;
-                dl->AddRectFilled(ImVec2(a.x + memX, cy + Px(8)), ImVec2(a.x + memX + Px(80), cy + Px(11)), IM_COL32(0, 0, 0, 80), Px(2));
-                dl->AddRectFilled(ImVec2(a.x + memX, cy + Px(8)), ImVec2(a.x + memX + bw, cy + Px(11)), kindColor, Px(2));
+                if (showMem) {
+                    const std::string memory = Gb(g.memory);
+                    Tx(dl, ImVec2(a.x + memX, cy - Fs() * 0.5f - Px(5)), Theme::kInk, memory.c_str());
+                    const float bw = Px(80) * static_cast<float>(g.memory) / biggest;
+                    dl->AddRectFilled(ImVec2(a.x + memX, cy + Px(8)), ImVec2(a.x + memX + Px(80), cy + Px(11)), Theme::Aurora() ? Theme::Overlay(14) : IM_COL32(0, 0, 0, 80), Px(2));
+                    dl->AddRectFilled(ImVec2(a.x + memX, cy + Px(8)), ImVec2(a.x + memX + bw, cy + Px(11)), kindColor, Px(2));
+                }
+                // крестик — закрыть программу целиком (у служб и системы его нет: их закрывать опасно)
+                bool self = false;
+                for (const auto& p : g.processes) self = self || p.pid == ProcessMonitor::SelfPid();
+                if (g.kind == Kind::App && !self) {
+                    const bool confirming = g_confirmGroup == key && ImGui::GetTime() < g_confirmGroupUntil;
+                    const ImVec2 xp(a.x + inner - closeW + Px(4), cy - Px(13));
+                    // «минимализм»: крестик без кнопки-рамки и только у строки под мышкой
+                    const bool rowHover = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered();
+                    ImGui::SetCursorScreenPos(xp);
+                    const ImVec2 bs(Px(26), Px(26));
+                    if (ImGui::InvisibleButton("##close", bs)) {
+                        if (confirming) { for (const auto& p : g.processes) ProcessMonitor::EndProcess(p.pid); g_confirmGroup.clear(); }
+                        else { g_confirmGroup = key; g_confirmGroupUntil = ImGui::GetTime() + 3.0; }
+                    }
+                    const bool xHover = ImGui::IsItemHovered();
+                    if (xHover) Widgets::Tooltip("%s", confirming ? Lang::Tr("нажми ещё раз — закрыть") : Lang::Tr("закрыть программу"));
+                    if (confirming || xHover) dl->AddRectFilled(xp, ImVec2(xp.x + bs.x, xp.y + bs.y), confirming ? IM_COL32(232, 72, 104, 220) : IM_COL32(232, 72, 104, 120), Px(8));
+                    if (confirming || rowHover) {
+                        const ImVec2 xc(xp.x + bs.x * 0.5f, xp.y + bs.y * 0.5f);
+                        if (confirming) Tx(dl, ImVec2(xc.x - Px(3), xc.y - Fs() * 0.5f), IM_COL32_WHITE, "?");
+                        else {
+                            const float r = Px(4.5f);
+                            const ImU32 col = xHover ? IM_COL32_WHITE : Theme::kInkMuted;
+                            dl->AddLine(ImVec2(xc.x - r, xc.y - r), ImVec2(xc.x + r, xc.y + r), col, Px(1.5f));
+                            dl->AddLine(ImVec2(xc.x - r, xc.y + r), ImVec2(xc.x + r, xc.y - r), col, Px(1.5f));
+                        }
+                    }
+                }
                 ImGui::PopID();
-                ImGui::SetCursorScreenPos(ImVec2(a.x, b.y + Px(2)));
+                ImGui::SetCursorScreenPos(ImVec2(a.x, b.y + Px(2) - (Theme::Aurora() ? ImGui::GetStyle().ItemSpacing.y : 0.0f))); // минимализм: строки вплотную, шаг 36
                 ImGui::Dummy(ImVec2(0, 0)); // ImGui: окно растёт только от элементов, не от курсора
 
                 if (!open) continue;
@@ -931,21 +1219,40 @@ namespace {
                         for (size_t i = 0; i < p.services.size() && i < 4; ++i) line += (i ? ", " : "") + p.services[i];
                         if (p.services.size() > 4) line += " и ещё " + std::to_string(p.services.size() - 4);
                     }
-                    ImGui::PushClipRect(pa, ImVec2(pa.x + cpuX - Px(12) - (g.kind == Kind::App ? Px(90) : 0), pa.y + Px(28)), true);
-                    Widgets::Text(dl, Theme::semibold, ImVec2(pa.x + Px(42), pa.y + Px(6)), Theme::kInkMuted, line.c_str());
+                    const bool canEnd = g.kind == Kind::App && p.pid != ProcessMonitor::SelfPid();
+                    const char* endLabel = Lang::Tr("завершить");
+                    const float endW = Widgets::TextSize(ImGui::GetFont(), endLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+                    const float endX = pa.x + cpuX - Px(14) - endW;
+                    if (canEnd) { // галочка: отметить для «завершить выбранные»
+                        auto it = std::find(g_picked.begin(), g_picked.end(), p.pid);
+                        const bool picked = it != g_picked.end();
+                        const ImVec2 cp(pa.x + Px(16), pa.y + Px(5));
+                        ImGui::SetCursorScreenPos(cp);
+                        if (ImGui::InvisibleButton("##pick", ImVec2(Px(18), Px(18)))) { if (picked) g_picked.erase(it); else g_picked.push_back(p.pid); }
+                        const ImVec2 ce(cp.x + Px(18), cp.y + Px(18));
+                        if (picked) {
+                            dl->AddRectFilled(cp, ce, Theme::Accent().WithAlpha(1.0f), Px(5));
+                            dl->AddLine(ImVec2(cp.x + Px(4.5f), cp.y + Px(9.5f)), ImVec2(cp.x + Px(8), cp.y + Px(13)), IM_COL32_WHITE, Px(2));
+                            dl->AddLine(ImVec2(cp.x + Px(8), cp.y + Px(13)), ImVec2(cp.x + Px(14), cp.y + Px(5.5f)), IM_COL32_WHITE, Px(2));
+                        } else dl->AddRect(cp, ce, ImGui::IsItemHovered() ? Theme::kInk : Theme::kInkMuted, Px(5), 0, Px(1.5f));
+                    }
+                    ImGui::PushClipRect(pa, ImVec2(canEnd ? endX - Px(8) : pa.x + cpuX - Px(12), pa.y + Px(28)), true);
+                    Tx(dl, ImVec2(pa.x + Px(42), pa.y + Px(6)), Theme::kInkMuted, line.c_str());
                     ImGui::PopClipRect();
                     snprintf(cpu, sizeof(cpu), "%.1f%%", p.cpu);
-                    Widgets::Text(dl, Theme::semibold, ImVec2(pa.x + cpuX, pa.y + Px(6)), Theme::kInkMuted, cpu);
-                    Widgets::Text(dl, Theme::semibold, ImVec2(pa.x + memX, pa.y + Px(6)), Theme::kInkSoft, Gb(p.memory).c_str());
-                    if (g.kind == Kind::App && p.pid != ProcessMonitor::SelfPid()) {
-                        const bool confirming = g_confirmPid == p.pid && ImGui::GetTime() < g_confirmUntil;
-                        ImGui::SetCursorScreenPos(ImVec2(pa.x + cpuX - Px(100), pa.y + Px(2)));
-                        ImGui::PushStyleColor(ImGuiCol_Button, confirming ? IM_COL32(232, 72, 104, 200) : IM_COL32(0, 0, 0, 60));
-                        if (ImGui::SmallButton(confirming ? "точно?" : "завершить")) {
-                            if (confirming) { ProcessMonitor::EndProcess(p.pid); g_confirmPid = 0; }
-                            else { g_confirmPid = p.pid; g_confirmUntil = ImGui::GetTime() + 3.0; }
+                    if (showCpu) Tx(dl, ImVec2(pa.x + cpuX, pa.y + Px(6)), Theme::kInkMuted, cpu);
+                    if (showGpu) { snprintf(cpu, sizeof(cpu), "%.0f%%", p.gpu); Tx(dl, ImVec2(pa.x + gpuX, pa.y + Px(6)), Theme::kInkMuted, cpu); }
+                    if (showDisk) { snprintf(cpu, sizeof(cpu), p.disk >= 0.05f ? "%.1f МБ/с" : "0", p.disk); Tx(dl, ImVec2(pa.x + diskX, pa.y + Px(6)), Theme::kInkMuted, cpu); }
+                    if (showMem) Tx(dl, ImVec2(pa.x + memX, pa.y + Px(6)), Theme::kInkSoft, Gb(p.memory).c_str());
+                    if (canEnd) { // сразу, без «точно?» (её просьба)
+                        ImGui::SetCursorScreenPos(ImVec2(endX, pa.y + Px(2)));
+                        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 60));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(232, 72, 104, 200));
+                        if (ImGui::SmallButton((std::string(endLabel) + "##end").c_str())) {
+                            ProcessMonitor::EndProcess(p.pid);
+                            std::erase(g_picked, p.pid);
                         }
-                        ImGui::PopStyleColor();
+                        ImGui::PopStyleColor(2);
                     }
                     ImGui::PopID();
                     ImGui::SetCursorScreenPos(ImVec2(pa.x, pa.y + Px(28)));
@@ -958,8 +1265,8 @@ namespace {
                     int current = 0;
                     for (int i = 0; i < 5; ++i) if (kBytes[i] == now) current = i;
                     const ImVec2 la = ImGui::GetCursorScreenPos();
-                    Widgets::Text(dl, Theme::semibold, ImVec2(la.x + Px(42), la.y + Px(7)), Theme::kInkSoft, "ограничить память:");
-                    ImGui::SetCursorScreenPos(ImVec2(la.x + Px(42) + Widgets::TextSize(Theme::semibold, "ограничить память:").x + Px(10), la.y));
+                    Tx(dl, ImVec2(la.x + Px(42), la.y + Px(7)), Theme::kInkSoft, "ограничить память:");
+                    ImGui::SetCursorScreenPos(ImVec2(la.x + Px(42) + Ts("ограничить память:").x + Px(10), la.y));
                     ImGui::PushID("limit");
                     if (Widgets::Combo("##limit", &current, kLimits, 5, Px(170))) ProcessMonitor::SetLimit(g.exe, kBytes[current]);
                     ImGui::PopID();
@@ -972,6 +1279,7 @@ namespace {
             }
             if (shown == 0) ImGui::TextDisabled(s.ready ? "ничего не нашла" : "собираю данные…");
         });
+        if (Theme::Aurora()) ImGui::PopFont();
     }
 }
 
@@ -992,26 +1300,27 @@ float ProcessesPage::Visibility() { return g_anim; }
 void ProcessesPage::Draw(ImVec2 screen, float top, float dt) {
     g_anim += ((g_open ? 1.0f : 0.0f) - g_anim) * Theme::Ease(dt, g_open ? 13.0f : 24.0f); // старая страница исчезает сразу, не наезжая на новую
     if (g_anim < 0.04f) return;
-    const float ease = 1.0f - std::pow(1.0f - g_anim, 3.0f);
+    const float ease = Theme::PageAlpha(g_anim, g_open);
     const ProcessMonitor::Snapshot s = ProcessMonitor::Get();
 
-    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_open, g_anim, screen.x), top)); // правее панели вкладок
+    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_slide, g_open, g_anim, screen.x), top)); // правее панели вкладок
     ImGui::SetNextWindowSize(ImVec2(screen.x - Theme::railWidth, screen.y - top));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ease);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, PageColor(0.22f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, PageColor(0.78f)); // плотнее: сквозь таблицу яркий 3D-фон мешал читать (проверка 28.11)
     ImGui::Begin("##processesPage", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin(ImGui::GetWindowPos().x, ImGui::GetWindowPos().y + (1.0f - ease) * Px(14));
     const ImVec2 size = ImGui::GetWindowSize();
 
-    const float width = std::min(Px(1000), size.x - Px(48));
+    const float width = std::min(Px(1600), size.x - Px(48)); // на всю ширину: слева показатели, справа список
     const float left = origin.x + (size.x - width) * 0.5f;
+    const bool minimal = Theme::Aurora();
     const float headerY = origin.y + Px(24);
-    const float contentTop = headerY + Px(76);
+    const float contentTop = headerY + (minimal ? Px(72) : Px(76));
     // «Редактирование»: заголовок, кнопки и карточки двигаются. Пока ничего не трогали — всё как задумано;
     // иначе прокрутка на всю страницу, а заголовок и кнопки рисуются в ней поверх карточек (иначе под прокруткой их не нажать)
     const char* kCards[] = { "proc_metrics", "proc_memory", "proc_list" };
@@ -1023,7 +1332,81 @@ void ProcessesPage::Draw(ImVec2 screen, float top, float dt) {
     }
     const ImVec2 pageMin = origin, pageMax(origin.x + size.x, origin.y + size.y);
 
+    auto startClean = [](bool deep) {
+        if (g_cleaning.exchange(true)) return;
+        std::thread([deep] {
+            const auto r = ProcessMonitor::CleanMemory(deep);
+            // честный отчёт: насколько больше стало именно пустой памяти (кэш и так считается «доступной»)
+            const uint64_t gained = r.freeAfter > r.freeBefore ? r.freeAfter - r.freeBefore : 0;
+            std::string text = r.freeAfter ? "Свободно: " + Gb(r.freeBefore) + " → " + Gb(r.freeAfter) + " (+" + Gb(gained) + ")" : "Освободила " + Gb(r.freed);
+            if (r.standbyPurged) text += " · процессы, кэш файлов, сжатие памяти";
+            else if (r.declined) text += " · без кэша: в окне Windows выбрали «Нет»";
+            else text += " · " + std::to_string(r.trimmed) + " процессов";
+            if (deep && r.tempFiles) text += " · временные файлы: " + std::to_string(r.tempFiles) + " шт., " + Gb(r.tempFreed);
+            if (deep && r.dnsFlushed) text += " · кэш DNS";
+            std::lock_guard lock(g_cleanMutex);
+            g_cleanText = text;
+            g_cleanShownAt = -1; // покажем с текущего кадра
+            g_cleaning = false;
+        }).detach();
+    };
+    auto drawHeaderMinimal = [&](ImDrawList* dl) { // «компактный минимализм»: как шапка настроек
+        HomeLayout::SetArea(pageMin, pageMax);
+        const ImVec2 ts = HomeLayout::Shift("proc_title", screen);
+        const ImVec2 title(left + ts.x, headerY + ts.y);
+        const float titleSize = Px(26), aboutSize = Px(14);
+        dl->AddText(Theme::semibold, titleSize, ImVec2(title.x, title.y + Px(2)), Theme::kInk, Lang::Tr("Процессы"));
+        const int n = s.processCount, n10 = n % 10, n100 = n % 100;
+        const char* word = n10 == 1 && n100 != 11 ? "процесс" : n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? "процесса" : "процессов";
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%d %s · обновляется каждые 2 секунды", n, Lang::Tr(word));
+        dl->AddText(Theme::body, aboutSize, ImVec2(title.x + Px(1), title.y + titleSize + Px(8)), Theme::InkSoft2(), sub);
+        const float titleW = std::max(Theme::semibold->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, Lang::Tr("Процессы")).x, Theme::body->CalcTextSizeA(aboutSize, FLT_MAX, 0.0f, sub).x);
+        HomeLayout::Report("proc_title", "заголовок", ImVec2(title.x - Px(8), title.y - Px(6)), ImVec2(title.x + titleW + Px(8), title.y + Px(56)), HomeLayout::kFixed);
+
+        // справа: поиск 36, «Сильная очистка» и «Очистка» — кнопки 34, текст 13
+        const ImVec2 bs = HomeLayout::Shift("proc_tools", screen);
+        const char* mainLabel = g_cleaning.load() ? "чищу…" : "Очистка";
+        auto actionW = [](const char* label) { return Px(14) + Px(13) + Px(9) + Theme::semibold->CalcTextSizeA(Px(13), FLT_MAX, 0.0f, Lang::Tr(label)).x + Px(16); };
+        const float mainW = std::max(actionW("Очистка"), actionW("чищу…")), deepW = actionW("Сильная очистка");
+        const float right = left + width + bs.x, y = headerY + Px(6) + bs.y;
+        ImGui::SetCursorScreenPos(ImVec2(right - mainW, y + Px(1)));
+        if (Widgets::Action(mainLabel, Icon::Bolt, Widgets::ActionStyle::Primary)) startClean(false);
+        ImGui::SetCursorScreenPos(ImVec2(right - mainW - Px(8) - deepW, y + Px(1)));
+        if (Widgets::Action("Сильная очистка", Icon::Sliders)) startClean(true); // ещё кэш и вся система; Windows спросит права администратора
+        float toolsLeft = right - mainW - Px(8) - deepW;
+        const float searchW = std::min(Px(240), toolsLeft - Px(12) - (title.x + titleW + Px(24)));
+        if (searchW > Px(140)) {
+            const ImVec2 sp(toolsLeft - Px(12) - searchW, y);
+            toolsLeft = sp.x;
+            static bool s_searchTyping = false;
+            const bool typing = s_searchTyping;
+            const float h = Px(36);
+            dl->AddRectFilled(sp, ImVec2(sp.x + searchW, sp.y + h), Theme::Control(typing ? 16 : 10), Px(10));
+            dl->AddRect(sp, ImVec2(sp.x + searchW, sp.y + h), Theme::Overlay(typing ? 30 : 22), Px(10), 0, Px(1.0f));
+            Widgets::DrawIcon(dl, Icon::Search, ImVec2(sp.x + Px(18), sp.y + h * 0.5f), Px(14), Theme::kInkMuted);
+            ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+            ImGui::SetCursorScreenPos(ImVec2(sp.x + Px(32), sp.y + (h - ImGui::GetFrameHeight()) * 0.5f));
+            ImGui::SetNextItemWidth(searchW - Px(40));
+            for (ImGuiCol col : { ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_Border }) ImGui::PushStyleColor(col, IM_COL32(0, 0, 0, 0));
+            ImGui::InputTextWithHint("##processSearch", Lang::Tr("Найти процесс"), g_query, sizeof(g_query));
+            s_searchTyping = ImGui::IsItemActive();
+            ImGui::PopStyleColor(4);
+            ImGui::PopFont();
+        }
+        { // итог очистки — под кнопками, 7 секунд
+            std::lock_guard lock(g_cleanMutex);
+            if (g_cleanShownAt < 0) g_cleanShownAt = ImGui::GetTime();
+            if (!g_cleanText.empty() && ImGui::GetTime() - g_cleanShownAt < 7.0) {
+                const float tw = Theme::body->CalcTextSizeA(Px(12.5f), FLT_MAX, 0.0f, g_cleanText.c_str()).x;
+                dl->AddText(Theme::body, Px(12.5f), ImVec2(right - tw, y + Px(42)), Theme::kOk, g_cleanText.c_str());
+            }
+        }
+        HomeLayout::Report("proc_tools", "кнопки и поиск", ImVec2(toolsLeft - Px(8), y - Px(6)), ImVec2(right + Px(8), y + Px(44)), HomeLayout::kFixed);
+        HomeLayout::ClearArea();
+    };
     auto drawHeader = [&](ImDrawList* dl) {
+        if (minimal) { drawHeaderMinimal(dl); return; }
         HomeLayout::SetArea(pageMin, pageMax);
         const ImVec2 ts = HomeLayout::Shift("proc_title", screen);
         const ImVec2 title(left + ts.x, headerY + ts.y);
@@ -1043,21 +1426,7 @@ void ProcessesPage::Draw(ImVec2 screen, float top, float dt) {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Theme::Accent().Mix({ 255, 255, 255 }, 0.12f).WithAlpha(1.0f));
         ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Px(8));
-        auto startClean = [](bool deep) {
-            if (g_cleaning.exchange(true)) return;
-            std::thread([deep] {
-                const auto r = ProcessMonitor::CleanMemory(deep);
-                std::string text = "Освободила " + Gb(r.freed);
-                if (r.standbyPurged) text += " — процессы, кэш и вся система";
-                else if (r.declined) text += " — без кэша: в окне Windows выбрали «Нет»";
-                else text += " — " + std::to_string(r.trimmed) + " процессов";
-                std::lock_guard lock(g_cleanMutex);
-                g_cleanText = text;
-                g_cleanShownAt = -1; // покажем с текущего кадра
-                g_cleaning = false;
-            }).detach();
-        };
-        if (ImGui::Button(g_cleaning.load() ? "чищу…" : "Очистить ОЗУ", ImVec2(buttonW, Px(36)))) startClean(false);
+        if (ImGui::Button(g_cleaning.load() ? "чищу…" : "Очистка", ImVec2(buttonW, Px(36)))) startClean(false);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(3);
         // «сильная» — ещё кэш и вся система; Windows спросит права администратора
@@ -1118,9 +1487,33 @@ void ProcessesPage::Draw(ImVec2 screen, float top, float dt) {
         HomeLayout::Report(id, label, ImVec2(flow.x + shift.x, flow.y + shift.y), ImVec2(flow.x + shift.x + w, bottom), HomeLayout::kWidth);
         ImGui::SetCursorScreenPos(ImVec2(flow.x, flow.y + next - (flow.y + shift.y)));
     };
-    place(kCards[0], "показатели", [&](float w) { MetricsCard(w); });
-    place(kCards[1], "память", [&](float w) { MemoryCard(s, w, dt); });
-    place(kCards[2], "список процессов", [&](float w) { ListCard(s, w); });
+    { // две колонки: слева «Показатели» и «Кратко», справа список программ и память
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float gap = minimal ? Px(40) : Px(16), sideW = minimal ? std::clamp(width * 0.24f, Px(240), Px(340)) : std::clamp(width * 0.28f, Px(300), Px(420)), mainW = width - sideW - gap;
+        (void)&MetricsCard; // прежняя сетка плиток — больше не на странице
+        // «Показатели» прилипают к верху при прокрутке и едут вниз вместе со списком (но не ниже его конца)
+        static float s_sideH = 0.0f, s_rightH = 0.0f;
+        const float stickTop = clipTop + Px(8);
+        float sideY = start.y;
+        if (start.y < stickTop) sideY = std::max(start.y, std::min(stickTop, start.y + s_rightH - s_sideH));
+        ImGui::SetCursorScreenPos(ImVec2(start.x, sideY));
+        ImGui::BeginGroup();
+        SideMetrics(sideW);
+        (void)&MiniCard; // «Кратко» убрано по её просьбе
+        ImGui::EndGroup();
+        s_sideH = ImGui::GetItemRectMax().y - sideY;
+        const float leftBottom = start.y + s_sideH; // высоту прокрутки считаем от прежнего места, а не от «прилипшего»
+        ImGui::SetCursorScreenPos(ImVec2(start.x + sideW + gap, start.y));
+        ImGui::BeginGroup();
+        ListCard(s, mainW);
+        (void)&MemoryCard; (void)dt; // панель «Оперативная память» убрана по её просьбе
+        ImGui::EndGroup();
+        const float rightBottom = ImGui::GetItemRectMax().y;
+        s_rightH = rightBottom - start.y;
+        ImGui::SetCursorScreenPos(ImVec2(start.x, std::max(leftBottom, rightBottom) + Px(8)));
+        ImGui::Dummy(ImVec2(width, 0));
+        (void)place; (void)kCards;
+    }
     HomeLayout::ClearArea();
     ImGui::Dummy(ImVec2(0, Px(12)));
     ImGui::PopClipRect();
@@ -1135,4 +1528,11 @@ void ProcessesPage::Draw(ImVec2 screen, float top, float dt) {
     ImGui::End();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(4);
+}
+
+bool ProcessesPage::Back() {
+    if (!g_menuTile.empty()) { g_menuTile.clear(); return true; }
+    if (g_detail >= 0) { g_detail = -1; g_detailAnim = 0.0f; return true; }
+    if (!g_expanded.empty()) { g_expanded.clear(); return true; }
+    return false;
 }

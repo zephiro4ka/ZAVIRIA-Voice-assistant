@@ -5,7 +5,7 @@
 // Автообновление: скачивает новый установщик с GitHub, проверяет его контрольную сумму
 // и ставит при следующем запуске программы (или сразу по кнопке).
 namespace Updater {
-    inline constexpr const char* kVersion = "1.5";
+    inline constexpr const char* kVersion = "1.6";
 
     bool ApplyPendingAtStartup(); // true — запущена установка, программе надо закрыться
     void Start();                 // фоновая проверка, если включены автообновления

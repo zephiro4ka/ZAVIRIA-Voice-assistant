@@ -10,4 +10,5 @@ namespace ProcessesPage {
     bool Covers();
     float Visibility();
     void Draw(ImVec2 screen, float top, float dt);
+    bool Back(); // боковая кнопка «назад»: свернуть раскрытое (группы, «кто ест», меню плитки); false — сворачивать нечего
 }

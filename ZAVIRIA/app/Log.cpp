@@ -4,31 +4,35 @@
 #include "TextUtils.h"
 
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
 #include <mutex>
 
 namespace {
     std::mutex g_mutex;
-    constexpr LONGLONG kMaxSize = 1024 * 1024; // больше мегабайта — начинаем заново
+    constexpr std::uintmax_t kMaxSize = 1024 * 1024; // больше мегабайта — начинаем заново
 }
 
 void Log::Write(const std::string& line) {
     std::lock_guard lock(g_mutex);
-    const std::wstring path = Text::ExecutableDirectory() + L"\\anya.log";
+    const std::filesystem::path path = Os::FsPath(Text::LogFile(L"zaviria.log"));
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(path, ec);
+    if (!ec && size > kMaxSize) std::filesystem::remove(path, ec);
 
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
-        const LONGLONG size = (static_cast<LONGLONG>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        if (size > kMaxSize) DeleteFileW(path.c_str());
-    }
-
-    const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME t{};
-    GetLocalTime(&t);
+    const std::time_t now = std::time(nullptr);
+    std::tm t{};
+    localtime_s(&t, &now);
     char stamp[32];
-    sprintf_s(stamp, "[%02u.%02u %02u:%02u:%02u] ", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond);
-    const std::string text = stamp + line + "\r\n";
-    DWORD written = 0;
-    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-    CloseHandle(file);
+    std::snprintf(stamp, sizeof(stamp), "[%02d.%02d %02d:%02d:%02d] ", t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min, t.tm_sec);
+#ifdef _WIN32
+    const char* eol = "\r\n";
+#else
+    const char* eol = "\n";
+#endif
+    const std::string text = stamp + line + eol;
+    std::ofstream file(path, std::ios::binary | std::ios::app);
+    if (file) file.write(text.data(), static_cast<std::streamsize>(text.size()));
 }

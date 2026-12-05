@@ -46,7 +46,7 @@ namespace {
     void Finish() {
         g_active = false;
         SettingsPage::Close();
-        Config::SetValue("anya", "tour", "1");
+        Config::SetValue("app", "tour", "1");
     }
 
     ImVec2 Lerp(ImVec2 from, ImVec2 to, float k) { return ImVec2(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k); }
@@ -71,7 +71,7 @@ void Tour::Mark(const char* id, ImVec2 min, ImVec2 max) { g_marks[id] = { min, m
 void Tour::Draw(ImVec2 screen, float dt, bool wizardOpen) {
     if (!g_checked && !wizardOpen && (g_wait += dt) > 1.5f) { // первый запуск: сразу после знакомства
         g_checked = true;
-        if (Config::Value("anya", "tour", "0") != "1") Start();
+        if (Config::Value("app", "tour", "0") != "1") Start();
     }
     g_fade += ((g_active ? 1.0f : 0.0f) - g_fade) * Theme::Ease(dt, 8.0f);
     if (g_fade < 0.01f) return;

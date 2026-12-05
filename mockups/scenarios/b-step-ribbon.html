@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Сценарии — вариант B</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .body { flex: 1; display: flex; min-height: 0; padding: 0 16px 16px; gap: 12px; }
+
+  /* список сценариев */
+  .list { width: 300px; flex: none; display: flex; flex-direction: column; gap: 2px; }
+  .list .head { display: flex; align-items: center; justify-content: space-between; padding: 6px 4px 14px 10px; }
+  .list .head b { font-size: 26px; font-weight: 600; letter-spacing: -.01em; }
+  .sc { height: 56px; display: flex; align-items: center; gap: 12px; padding: 0 12px 0 10px; border-radius: 12px; }
+  .sc .t { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+  .sc .t b { font-size: 14.5px; font-weight: 600; }
+  .sc .t span { font-size: 13px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sc.on { background: rgba(239,234,246,0.07); }
+  :root[data-theme="light"] .sc.on { background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .sc .toggle { transform: scale(.85); }
+  .sc.draft .t span { color: rgb(var(--amb)); }
+
+  /* лента шагов */
+  .main { flex: 1; min-width: 0; border-radius: var(--r-island); background: rgba(10,7,15,0.30); border: 1px solid var(--line); display: flex; flex-direction: column; overflow: hidden; }
+  :root[data-theme="light"] .main { background: rgba(255,255,255,0.5); }
+  .main-head { height: 76px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 16px 0 28px; border-bottom: 1px solid var(--line); }
+  .main-head .t { display: flex; flex-direction: column; gap: 2px; }
+  .main-head h1 { font-size: 22px; font-weight: 600; }
+  .main-head .meta { font-size: 13.5px; color: var(--ink-3); display: flex; gap: 8px; align-items: center; }
+  .main-head .dot { width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--tea)); }
+  .main-head .sp { flex: 1; }
+
+  .ribbon { width: 700px; margin: 0 auto; padding: 22px 0; flex-direction: column; }
+  .step { display: flex; gap: 16px; position: relative; }
+  .rail { width: 32px; flex: none; display: flex; flex-direction: column; align-items: center; }
+  .num { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--line-2); color: var(--ink-2); font-size: 13px; font-weight: 600; display: grid; place-items: center; margin-top: 18px; background: var(--bg-top); }
+  .rail::after { content: ""; flex: 1; width: 2px; background: var(--line-2); margin-top: 4px; }
+  .step:last-child .rail::after { display: none; }
+  .card { flex: 1; min-height: 64px; margin-bottom: 12px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; }
+  .card .top { height: 64px; display: flex; align-items: center; gap: 14px; padding: 0 12px 0 14px; }
+  .card .txt { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+  .card .ttl { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .card .sub { font-size: 13.5px; color: var(--ink-2); }
+  .card .grip { color: var(--ink-3); opacity: .7; }
+  .card .when { font-size: 12px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: rgb(var(--amb)); }
+  .step.sel .num { border-color: var(--accent); color: var(--accent); }
+  .step.sel .card { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+  .gap-add { position: absolute; left: 3px; bottom: -6px; width: 26px; height: 26px; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--line-2); display: grid; place-items: center; color: var(--ink); z-index: 2; }
+  .gap-add svg.i { width: 14px; height: 14px; }
+  .addrow { display: flex; gap: 16px; }
+  .addrow .rail::after { display: none; }
+  .addrow .num { border-style: dashed; }
+  .addbtn { margin-top: 13px; height: 38px; padding: 0 14px; border-radius: 10px; border: 1px dashed rgba(239,234,246,.22); color: var(--ink-2); display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  :root[data-theme="light"] .addbtn { border-color: rgba(30,31,36,.22); }
+
+  /* раскрытые параметры шага */
+  .params { display: none; padding: 4px 18px 18px 64px; flex-direction: column; gap: 16px; border-top: 1px solid var(--line); padding-top: 18px; }
+  .step.sel .params { display: flex; }
+  .prow { display: grid; grid-template-columns: 170px 1fr; align-items: center; gap: 16px; }
+  .prow.top-al { align-items: start; } .prow.top-al .n { padding-top: 10px; }
+  .prow .n { font-size: 14px; font-weight: 600; }
+  .prow .n small { display: block; font-size: 13px; font-weight: 400; color: var(--ink-3); margin-top: 2px; }
+  .vars { display: flex; gap: 6px; margin-top: 8px; }
+  .vars span { height: 28px; padding: 0 10px; border-radius: 8px; background: rgba(var(--vio), .12); color: rgb(var(--vio)); font-size: 13px; display: flex; align-items: center; font-family: "Cascadia Mono", Consolas, monospace; }
+  .pfoot { display: flex; gap: 8px; margin-top: 2px; }
+  .pfoot .sp { flex: 1; }
+  .caret { width: 1.5px; height: 18px; background: var(--accent); margin-left: -8px; }
+
+  /* пустой: выбор первого блока */
+  .picker { flex: 1; margin-bottom: 12px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); padding: 18px 18px 14px; display: flex; flex-direction: column; gap: 14px; }
+  .picker > b { font-size: 17px; font-weight: 600; }
+  .ptabs { display: flex; gap: 22px; border-bottom: 1px solid var(--line); }
+  .ptabs span { height: 34px; display: flex; align-items: center; font-size: 14px; color: var(--ink-3); position: relative; }
+  .ptabs span.on { color: var(--ink); font-weight: 600; }
+  .ptabs span.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: var(--accent); }
+  .pgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .ptile { height: 72px; border-radius: 12px; border: 1px solid var(--line); display: flex; align-items: center; gap: 14px; padding: 0 14px; }
+  .ptile.hover { background: var(--hover); border-color: var(--line-2); }
+  .ptile .t { display: flex; flex-direction: column; gap: 2px; }
+  .ptile .t b { font-size: 15px; font-weight: 600; }
+  .ptile .t span { font-size: 13px; color: var(--ink-3); }
+  .phint { font-size: 13px; color: var(--ink-3); display: flex; gap: 8px; align-items: center; }
+  .ghost-steps { opacity: .8; }
+  .ghost-steps .card { border-style: dashed; background: transparent; }
+  .ghost-steps .card .top { color: var(--ink-3); font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="tabs">
+      <span data-i="home">Главная</span>
+      <span class="on" data-i="flow">Сценарии</span>
+      <span data-i="cpu">Процессы</span>
+      <span data-i="gear">Настройки</span>
+    </div>
+    <div class="win-ctl"><span data-i="minus"></span><span data-i="square"></span><span data-i="x"></span></div>
+  </div>
+
+  <div class="body">
+    <aside class="list">
+      <div class="head"><b>Сценарии</b><span class="btn tray icon" data-i="plus"></span></div>
+      <div class="sc only-empty draft"><span class="badge sm t-amb" data-i="plus"></span><div class="t"><b>Новый сценарий</b><span>черновик</span></div></div>
+      <div class="sc not-empty on"><span class="badge sm t-amb" data-i="mic"></span><div class="t"><b>Поиск в браузере</b><span>«найди в браузере»</span></div><span class="toggle on"></span></div>
+      <div class="sc"><span class="badge sm t-amb" data-i="mic"></span><div class="t"><b>Доброе утро</b><span>«Ави, я проснулась»</span></div><span class="toggle on"></span></div>
+      <div class="sc"><span class="badge sm t-amb" data-i="keyboard"></span><div class="t"><b>Режим кино</b><span><span class="kbd">Ctrl+Alt+K</span></span></div><span class="toggle on"></span></div>
+      <div class="sc"><span class="badge sm t-amb" data-i="mic"></span><div class="t"><b>Рабочий стол</b><span>«Ави, за работу»</span></div><span class="toggle"></span></div>
+      <div class="sc"><span class="badge sm t-amb" data-i="keyboard"></span><div class="t"><b>Тихо</b><span><span class="kbd">Ctrl+Alt+M</span></span></div><span class="toggle on"></span></div>
+    </aside>
+
+    <main class="main">
+      <div class="main-head">
+        <div class="t">
+          <h1 class="not-empty">Поиск в браузере</h1><h1 class="only-empty">Новый сценарий</h1>
+          <span class="meta not-empty"><span class="dot"></span>включён · 5 шагов · последний запуск сегодня в 12:40</span>
+          <span class="meta only-empty">Добавь первый блок — с него всё начнётся</span>
+        </div>
+        <span class="sp"></span>
+        <span class="btn tray icon" data-i="more"></span>
+        <span class="btn tray" data-i="play">Проверить</span>
+        <span class="btn primary">Сохранить</span>
+      </div>
+
+      <!-- пустой -->
+      <div class="ribbon only-empty">
+        <div class="step">
+          <div class="rail"><span class="num">1</span></div>
+          <div class="picker">
+            <b>С чего начнётся сценарий?</b>
+            <div class="ptabs"><span class="on">С чего начать</span><span>Компьютер</span><span>Ввод</span><span>Ави</span><span>Порядок</span></div>
+            <div class="pgrid">
+              <div class="ptile hover"><span class="badge t-amb" data-i="mic"></span><div class="t"><b>Фраза для Ави</b><span>Скажешь — и сценарий пойдёт</span></div></div>
+              <div class="ptile"><span class="badge t-amb" data-i="keyboard"></span><div class="t"><b>Сочетание клавиш</b><span>Например, Ctrl+Alt+N</span></div></div>
+            </div>
+            <div class="phint" data-i="search">Или начни печатать название блока</div>
+          </div>
+        </div>
+        <div class="ghost-steps">
+          <div class="step"><div class="rail"><span class="num">2</span></div><div class="card"><div class="top">Потом — что сделать: открыть программу, ввести текст, сказать…</div></div></div>
+        </div>
+      </div>
+
+      <!-- собранный -->
+      <div class="ribbon not-empty">
+        <div class="step">
+          <div class="rail"><span class="num">1</span></div>
+          <div class="card"><div class="top">
+            <span class="badge t-amb" data-i="mic"></span>
+            <div class="txt"><span class="ttl">Фраза для Ави <span class="when">когда</span></span><span class="sub">«найди в браузере», «загугли»</span></div>
+            <span class="grip" data-i="grip"></span>
+          </div></div>
+        </div>
+        <div class="step">
+          <div class="rail"><span class="num">2</span></div>
+          <div class="card"><div class="top">
+            <span class="badge t-blu" data-i="app"></span>
+            <div class="txt"><span class="ttl">Открыть</span><span class="sub">Brave</span></div>
+            <span class="grip" data-i="grip"></span>
+          </div></div>
+          <span class="gap-add" data-i="plus"></span>
+        </div>
+        <div class="step">
+          <div class="rail"><span class="num">3</span></div>
+          <div class="card"><div class="top">
+            <span class="badge t-ros" data-i="timer"></span>
+            <div class="txt"><span class="ttl">Подождать</span><span class="sub">1 секунда</span></div>
+            <span class="grip" data-i="grip"></span>
+          </div></div>
+        </div>
+        <div class="step">
+          <div class="rail"><span class="num">4</span></div>
+          <div class="card"><div class="top">
+            <span class="badge t-tea" data-i="tab"></span>
+            <div class="txt"><span class="ttl">Перейти на вкладку <span class="chip-new">новое</span></span><span class="sub">Первая · <span class="kbd">Ctrl+1</span></span></div>
+            <span class="grip" data-i="grip"></span>
+          </div></div>
+        </div>
+        <div class="step sel-target">
+          <div class="rail"><span class="num">5</span></div>
+          <div class="card">
+            <div class="top">
+              <span class="badge t-tea" data-i="type"></span>
+              <div class="txt"><span class="ttl">Ввести текст <span class="chip-new">новое</span></span><span class="sub">«Привет», потом Enter</span></div>
+              <span class="grip" data-i="grip"></span>
+            </div>
+            <div class="params">
+              <div class="prow top-al"><span class="n">Что напечатать</span>
+                <div><div class="field focus">Привет<span class="caret"></span></div>
+                <div class="vars"><span>{ответ}</span><span>{буфер}</span><span>{фраза}</span></div></div>
+              </div>
+              <div class="prow"><span class="n">Потом нажать</span><div class="seg"><span>Ничего</span><span class="on">Enter</span><span>Tab</span></div></div>
+              <div class="prow"><span class="n">Куда печатать</span><div class="seg"><span class="on">Окно впереди</span><span>Из прошлого шага</span></div></div>
+              <div class="prow"><span class="n">Как человек<small>С паузами между буквами</small></span><span class="toggle"></span></div>
+              <div class="pfoot"><span class="btn tray" data-i="play">Проверить шаг</span><span class="sp"></span><span class="btn tray icon" data-i="copy"></span><span class="btn tray icon" data-i="trash"></span></div>
+            </div>
+          </div>
+        </div>
+        <div class="addrow">
+          <div class="rail"><span class="num">6</span></div>
+          <div class="addbtn" data-i="plus">Добавить шаг</div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+<script src="icons.js"></script>
+<script>if (document.body.classList.contains('s-selected')) document.querySelector('.sel-target').classList.add('sel');</script>
+</body>
+</html>

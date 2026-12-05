@@ -17,8 +17,9 @@ namespace ScenariosPage {
     void Add(const Scenarios::Scenario& scenario);
     bool PollAdded(); // из потока интерфейса, раз в кадр (true — открыла вкладку)
 
-    // Для DevProbe: вид холста (0 кривые Безье, 1 минимализм, 2 изломы 90°, 3 кибер) и режим «Рисую сама»
+    // Для DevProbe: форма линий (0 кривые, 1 ровные) и режим «Рисую сама»
     void SetLook(int look);
     void SetDrawMode(bool on);
+    void Pan(float dx, float dy); // сдвинуть холст (стрелки на клавиатуре)
     bool KeepsEscape(); // Esc нужен самой странице (режим рисования, открытое меню) — не закрывать её
 }

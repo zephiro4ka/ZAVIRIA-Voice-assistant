@@ -6,6 +6,7 @@ namespace { constexpr float kAskAgainBelow = 0.40f; }
 
 #include "Browser.h"
 #include "Chatter.h"
+#include "OfflineSkills.h"
 #include "Knowledge.h"
 #include "Log.h"
 #include "LocalAi.h"
@@ -36,7 +37,7 @@ namespace {
     std::deque<std::string> g_queue;
 
     void Reply(const std::string& text, const std::string& spoken) { // spoken — что сказать вслух, если не всё (без списка источников)
-        Chat::Add(Role::Anya, text);
+        Chat::Add(Role::Assistant, text);
         Caption::Set(spoken);
         Voice::Speak(spoken);
         Conversation::Push("assistant", text);
@@ -146,6 +147,8 @@ namespace {
         }
         Log::Write("команда «" + cmd + "» → " + (g_app.aiReady ? "ИИ" : "не поняла"));
         if (g_app.aiReady) AskAi(cmd);
+        else if (const std::string like = Lang::ReplyEnglish() ? std::string() : OfflineSkills::Suggest(cmd); !like.empty())
+            Reply("Без нейросети я это не поняла. " + Config::UserForm("Может, ты имела в виду", "Может, ты имел в виду", "Может, имелось в виду") + " «" + like + "»?"); // подсказка похожей команды
         else Reply(Lang::ReplyEnglish() ? std::string("Sorry, I didn't get that") : Chatter::NotUnderstood());
     }
 
@@ -209,7 +212,7 @@ void Brain::OnHeard(const std::string& text) {
     std::string command;
     bool called = Text::FindWakeWord(text, command, Config::Get().assistant);
     // whisper иногда сам дописывает «Аня,» в начало чужой фразы — если в имени он не уверен, это не обращение
-    if (called && !direct && Ears::NameConfidence() < 0.55f) {
+    if (called && !direct && Ears::NameConfidence() < 0.3f) { // 0,55 отбрасывало настоящее «Ави тут» (48 %)
         Log::Write("  имя «услышано» неуверенно (" + std::to_string(static_cast<int>(Ears::NameConfidence() * 100)) + "%) — не мне");
         called = false;
     }
@@ -255,7 +258,7 @@ void Brain::OnBodySound(BodySounds::Kind kind) {
     for (size_t pos; (pos = phrase.find("{name}")) != std::string::npos;) phrase.replace(pos, 6, Config::Get().name);
 
     g_app.utteranceEndAt = 0; // это не вопрос — в скорость ответа не считаем
-    Chat::Add(Role::Anya, phrase);
+    Chat::Add(Role::Assistant, phrase);
     Caption::Set(phrase);
     Voice::Speak(phrase);
 }

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include "Notifications.h"
 #include <vector>
 
 #pragma comment(lib, "urlmon.lib")
@@ -102,6 +103,7 @@ namespace {
         std::ofstream(Folder() / L"tag.txt") << tag;
         std::ofstream(Folder() / L"sha256.txt") << sha;
         Log::Write("обновление: скачана версия " + tag);
+        Notifications::Push("Доступно обновление", "версия " + tag + " — установится при следующем запуске");
         SetStatus("версия " + tag + " скачана, установится при следующем запуске");
     }
 }

@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace Ai {
+    bool Enabled();                       // [ai] enabled — выключена: модель не грузится, вопросы ей не уходят
+    void SetEnabled(bool on);
     void Start();      // в фоне: найти модель, запустить движок, дождаться готовности
     void Prewarm();    // начать загрузку заранее, пока человек ещё договаривает
     void Restart();
@@ -31,7 +33,7 @@ namespace Ai {
     bool LooksLikeTask(const std::string& prompt); // «реши», «найди x», уравнение, задача…
     bool CanSee(); // у модели есть «глаза» (файл mmproj рядом с моделью) — можно присылать картинки
 
-    // Профили ответов: 0 «Стандарт» — как задумано в программе, 1–3 готовые, 4 «Свой» — значения из [ai] в anya.ini
+    // Профили ответов: 0 «Стандарт» — как задумано в программе, 1–3 готовые, 4 «Свой» — значения из [ai] в zaviria.ini
     constexpr int kProfiles = 5;
     const char* ProfileName(int index);
     int Profile();

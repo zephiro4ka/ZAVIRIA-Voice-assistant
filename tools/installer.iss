@@ -2,7 +2,7 @@
 ; Ставится в профиль пользователя: Аня хранит настройки рядом с программой, в Program Files ей писать нельзя.
 
 #ifndef AppVer
-  #define AppVer "1.5"
+  #define AppVer "1.6"
 #endif
 
 [Setup]
@@ -90,9 +90,9 @@ Source: "{tmp}\Qwen3.5-9B-Q4_K_M.gguf"; DestDir: "{app}\models\q9"; Flags: exter
 Source: "{tmp}\mmproj-Qwen3.5-9B-BF16.gguf"; DestDir: "{app}\models\q9"; Flags: external skipifsourcedoesntexist ignoreversion
 
 [Registry]
-; автозапуск — как Autostart.cpp: запись Run «Anya» + отметка «включено» в StartupApproved (без неё Windows 11 запись пропускает)
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Anya"; ValueData: """{app}\ZAVIRIA.exe"" --autostart"; Tasks: autostart; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Anya"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Tasks: autostart; Flags: uninsdeletevalue
+; автозапуск — как Autostart.cpp: запись Run «ZAVIRIA» + отметка «включено» в StartupApproved (без неё Windows 11 запись пропускает)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZAVIRIA"; ValueData: """{app}\ZAVIRIA.exe"" --autostart"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "ZAVIRIA"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Icons]
 Name: "{autoprograms}\ZAVIRIA"; Filename: "{app}\ZAVIRIA.exe"; WorkingDir: "{app}"; Tasks: startmenu

@@ -2974,7 +2974,7 @@ void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32
         clip_rect.w = ImMin(clip_rect.w, cpu_fine_clip_rect->w);
     }
     const ImDrawTextFlags flags = (cpu_fine_clip_rect != NULL) ? ImDrawTextFlags_CpuFineClip : ImDrawTextFlags_None;
-    // ASTRIX: мягкий ореол под тёмным текстом, чтобы он читался и на тёмной картинке
+    // ZAVIRIA: мягкий ореол под тёмным текстом, чтобы он читался и на тёмной картинке
     const int r = (int)(col & 0xFF), g = (int)((col >> 8) & 0xFF), b = (int)((col >> 16) & 0xFF);
     if ((GImTextHalo & IM_COL32_A_MASK) && r * 3 + g * 6 + b < 1100)
     {
@@ -7296,7 +7296,7 @@ ImVec2 ImFontCalcTextSizeEx(ImFont* font, float size, float max_width, float wra
     return text_size;
 }
 
-bool (*GImTranslate)(const char** begin, const char** end) = nullptr; // перевод подписей ASTRIX: целиком совпавшая строка заменяется
+bool (*GImTranslate)(const char** begin, const char** end) = nullptr; // перевод подписей ZAVIRIA: целиком совпавшая строка заменяется
 
 ImVec2 ImFont::CalcTextSizeA(float size, float max_width, float wrap_width, const char* text_begin, const char* text_end, const char** out_remaining)
 {

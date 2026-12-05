@@ -19,6 +19,19 @@
 
 namespace {
     // Громкость колонок по умолчанию (Core Audio)
+    bool WithEndpoint(EDataFlow flow, const auto& action) {
+        ComScope com;
+        Com<IMMDeviceEnumerator> devices;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                reinterpret_cast<void**>(&devices))) || !devices)
+            return false;
+        Com<IMMDevice> device;
+        if (FAILED(devices->GetDefaultAudioEndpoint(flow, eConsole, &device)) || !device) return false;
+        Com<IAudioEndpointVolume> volume;
+        if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&volume))) || !volume)
+            return false;
+        return action(volume.p);
+    }
     bool WithSpeakers(const auto& action) {
         ComScope com;
         Com<IMMDeviceEnumerator> devices;

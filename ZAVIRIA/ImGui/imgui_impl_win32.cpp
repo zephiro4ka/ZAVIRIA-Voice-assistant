@@ -86,7 +86,7 @@
 #include "imgui.h"
 #ifndef IMGUI_DISABLE
 #include "imgui_impl_win32.h"
-float ImGui_ImplWin32_InsetX = 0, ImGui_ImplWin32_InsetTop = 0, ImGui_ImplWin32_InsetBottom = 0; // ASTRIX: отступ интерфейса от краёв окна
+float ImGui_ImplWin32_InsetX = 0, ImGui_ImplWin32_InsetTop = 0, ImGui_ImplWin32_InsetBottom = 0; // ZAVIRIA: отступ интерфейса от краёв окна
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -409,7 +409,7 @@ void    ImGui_ImplWin32_NewFrame()
     // Setup display size (every frame to accommodate for window resizing)
     RECT rect = { 0, 0, 0, 0 };
     ::GetClientRect(bd->hWnd, &rect);
-    // ASTRIX: в окне по краям — невидимая полоса растягивания Windows; интерфейс живёт внутри неё
+    // ZAVIRIA: в окне по краям — невидимая полоса растягивания Windows; интерфейс живёт внутри неё
     io.DisplaySize = ImVec2((float)(rect.right - rect.left) - ImGui_ImplWin32_InsetX * 2, (float)(rect.bottom - rect.top) - ImGui_ImplWin32_InsetTop - ImGui_ImplWin32_InsetBottom);
 
     // Setup time step

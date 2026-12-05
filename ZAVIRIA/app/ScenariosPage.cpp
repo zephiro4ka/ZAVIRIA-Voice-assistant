@@ -36,6 +36,7 @@ namespace {
 
     bool g_open = false;
     float g_anim = 0.0f;
+    Theme::PageSlide g_slide;   // въезд/уезд страницы
     std::vector<Scenario> g_list;
     int g_selected = 0;
     bool g_dirty = false;
@@ -442,37 +443,39 @@ namespace {
     // ================================================================ холст
     // Карточки лежат где угодно (координаты холста). Вход — кружок слева у заголовка, выходы — справа.
     float g_titleW = 0.0f; // ширина заголовка страницы — полоса инструментов стоит правее
+    bool g_toolLabels = true; // у кнопок полосы есть подписи (в узком окне — только значки)
     bool g_hotMirror = false; // под мышью — зеркальная ручка выхода (другая сторона блока)
-    // Вид холста — общий для всех сценариев ([scenarios] look): блоки, порты и линии меняются вместе.
-    // 0 — плавные кривые Безье (по умолчанию), 1 — прямые по диагонали, 2 — ортогональные изломы, 3 — кибер-импульсы
-    enum LineStyle { kBezier, kMinimal, kOrtho, kCyber, kQuiet, kLineStyles }; // kQuiet — «Минимализм вниз» по её образцу (по умолчанию)
+    // Вид холста один — «Минимализм вниз» (тёмные полупрозрачные карточки, тихие серо-фиолетовые линии).
+    // Остальные виды (kBezier…kCyber) из меню убраны по её просьбе; выбирается только форма линий ([scenarios] curve)
+    enum LineStyle { kBezier, kMinimal, kOrtho, kCyber, kQuiet, kLineStyles };
     int s_linkStyle = kQuiet;
+    int s_lineKind = 0; // 0 — кривые (плавные, мимо блоков), 1 — ровные (под 90° со скруглёнными углами, в обход блоков)
     int s_flow = 0; // [scenarios] flow: 0 — лентой вниз (вход сверху, выходы снизу), 1 — рядами-змейкой слева направо
     bool Vertical() { return s_flow == 0; }
+    bool Straight() { return s_lineKind == 1; }
     bool s_lineLoaded = false;
-    bool Routed(int style) { return style == kOrtho; } // по «коридорам» между блоками (H/V-маршрут с обходом)
+    bool Routed(int style) { (void)style; return Straight(); } // по «коридорам» между блоками (H/V-маршрут с обходом)
     void LoadLineLook() {
         if (s_lineLoaded) return;
         s_lineLoaded = true;
         s_flow = std::clamp(std::atoi(Config::Value("scenarios", "flow", "0").c_str()), 0, 1);
-        if (Config::Value("scenarios", "look_v", "") != "2") { // новый вид по умолчанию — один раз для всех
-            s_linkStyle = kQuiet;
-            Config::SetValue("scenarios", "look", std::to_string(kQuiet));
-            Config::SetValue("scenarios", "look_v", "2");
-            return;
-        }
-        const std::string look = Config::Value("scenarios", "look", "");
-        if (!look.empty()) { s_linkStyle = std::clamp(std::atoi(look.c_str()), 0, kLineStyles - 1); return; }
-        // прошлые 9 стилей ([scenarios] lines) — к самому похожему из новых
-        static const int kOld[] = { kOrtho, kBezier, kBezier, kMinimal, kOrtho, kMinimal, kBezier, kCyber, kBezier };
-        const int old = std::atoi(Config::Value("scenarios", "lines", "1").c_str());
-        s_linkStyle = old >= 0 && old < 9 ? kOld[old] : kBezier;
+        const std::string curve = Config::Value("scenarios", "curve", "");
+        if (!curve.empty()) { s_lineKind = std::clamp(std::atoi(curve.c_str()), 0, 1); return; }
+        // прошлые настройки: вид «изломы 90°» или ровные стили линий (Перфекционист, Метро, Угловой) → ровные, остальное → кривые
+        const std::string look = Config::Value("scenarios", "look", ""), lines = Config::Value("scenarios", "lines", "");
+        const int old = std::atoi(lines.c_str());
+        s_lineKind = look == "2" || (look.empty() && !lines.empty() && (old == 0 || old == 4 || old == 5)) ? 1 : 0;
+        Config::SetValue("scenarios", "curve", std::to_string(s_lineKind));
     }
     constexpr float kW = 300.0f, kH = 92.0f, kPortGap = 22.0f, kGrid = 20.0f;
     constexpr float kGapX = 60.0f, kGapY = 40.0f, kRowGap = 60.0f; // плотная раскладка: блоки рядом, линиям хватает места
 
     constexpr float kGapV = 64.0f; // лентой вниз: между блоками — меньше высоты блока
+    bool Drawn(const Block& b) { return b.outline && !b.shape.empty() && b.shapeW > 0 && b.shapeH > 0; }
+    // нарисованный блок — своего размера, как его нарисовали; обычный — стандартная карточка
+    float NodeW(const Block& b) { return Drawn(b) ? b.shapeW : kW; }
     float NodeH(const Block& b) {
+        if (Drawn(b)) return b.shapeH;
         if (Vertical()) return kH + (Scenarios::PortCount(b) > 1 ? 18.0f : 0.0f); // подписи выходов — над точками снизу
         return kH + std::max(0, Scenarios::PortCount(b) - 2) * kPortGap;
     }
@@ -497,16 +500,16 @@ namespace {
                 }
         for (int pass = 0; pass < 3; ++pass)
             for (const auto& b : s.blocks) {
-                const float cx = b.x + kW * 0.5f, reach = kW * 0.5f;
+                const float cx = b.x + NodeW(b) * 0.5f, reach = NodeW(b) * 0.5f;
                 const Block* from = prev.count(b.id) ? prev[b.id] : nullptr;
                 const Block* to = next.count(b.id) ? next[b.id] : nullptr;
                 bool inRight = false, outLeft = false;
                 if (from) {
-                    const float fx = from->x + kW * 0.5f;
+                    const float fx = from->x + NodeW(*from) * 0.5f;
                     inRight = fx > cx + reach || (std::fabs(fx - cx) <= reach && !OutLeft(*from)); // сверху — разворот с той же стороны
                 }
                 if (to) {
-                    const float tx = to->x + kW * 0.5f;
+                    const float tx = to->x + NodeW(*to) * 0.5f;
                     outLeft = tx < cx - reach || (std::fabs(tx - cx) <= reach && inRight);
                 } else outLeft = inRight; // последний в ряду справа налево — выход смотрит дальше влево
                 if (inRight && !outLeft && from && to) inRight = false; // вход и выход не на одной стороне
@@ -515,12 +518,12 @@ namespace {
             }
     }
     ImVec2 InPortC(const Block& b) {
-        if (Vertical()) return ImVec2(b.x + kW * 0.5f, b.y); // вход — точка сверху по центру
-        return ImVec2(InRight(b) ? b.x + kW : b.x, b.y + 46.0f);
+        if (Vertical()) return ImVec2(b.x + NodeW(b) * 0.5f, b.y); // вход — точка сверху по центру
+        return ImVec2(InRight(b) ? b.x + NodeW(b) : b.x, b.y + std::min(46.0f, NodeH(b) * 0.5f));
     }
     ImVec2 OutPortC(const Block& b, int port) {
-        if (Vertical()) { const int n = Scenarios::PortCount(b); return ImVec2(b.x + kW * (port + 1.0f) / (n + 1.0f), b.y + NodeH(b)); } // выходы — снизу
-        return ImVec2(OutLeft(b) ? b.x : b.x + kW, b.y + 46.0f + (Scenarios::PortCount(b) == 1 ? 0 : port) * kPortGap);
+        if (Vertical()) { const int n = Scenarios::PortCount(b); return ImVec2(b.x + NodeW(b) * (port + 1.0f) / (n + 1.0f), b.y + NodeH(b)); } // выходы — снизу
+        return ImVec2(OutLeft(b) ? b.x : b.x + NodeW(b), b.y + std::min(46.0f, NodeH(b) * 0.5f) + (Scenarios::PortCount(b) == 1 ? 0 : port) * kPortGap);
     }
 
     std::string PortLabel(const Block& b, int port) {
@@ -553,6 +556,9 @@ namespace {
     Canvas g_canvas;
 
     float Z() { return g_canvas.zoom * Px(1.0f); }
+}
+void ScenariosPage::Pan(float dx, float dy) { g_canvas.pan.x += dx, g_canvas.pan.y += dy; }
+namespace {
     ImVec2 ToScreen(ImVec2 origin, ImVec2 p) { return ImVec2(origin.x + g_canvas.pan.x + p.x * Z(), origin.y + g_canvas.pan.y + p.y * Z()); }
     ImVec2 ToCanvas(ImVec2 origin, ImVec2 p) { return ImVec2((p.x - origin.x - g_canvas.pan.x) / Z(), (p.y - origin.y - g_canvas.pan.y) / Z()); }
 
@@ -911,7 +917,7 @@ namespace {
 
     std::vector<Box> Boxes(const Scenario& s) {
         std::vector<Box> boxes;
-        for (const auto& b : s.blocks) boxes.push_back({ b.x, b.y, b.x + kW, b.y + NodeH(b) });
+        for (const auto& b : s.blocks) boxes.push_back({ b.x, b.y, b.x + NodeW(b), b.y + NodeH(b) });
         return boxes;
     }
 
@@ -931,37 +937,104 @@ namespace {
 
     // Углы маршрута по сетке: изломы под 90° с едва заметным скруглением
     std::vector<ImVec2> Corners(int style, const std::vector<ImVec2>& pts, float scale = 1.0f, const std::vector<Box>* boxes = nullptr) {
-        (void)boxes;
-        return style == kOrtho ? RoundCorners(pts, 5.0f * scale) : pts;
+        (void)boxes, (void)style;
+        return Straight() ? RoundCorners(pts, 10.0f * scale) : pts;
     }
 
-    // Лентой вниз: из точки снизу в точку сверху. Кривые — плавная S, изломы — под 90°, назад вверх — в обход сбоку
-    std::vector<ImVec2> VLink(int style, ImVec2 a, ImVec2 b) {
-        if (style == kMinimal) return { a, b };
-        const float dy = b.y - a.y;
-        if (style == kOrtho) {
-            if (dy > 24.0f) {
-                const float mid = std::round((a.y + b.y) * 0.5f);
-                return RoundCorners({ a, ImVec2(a.x, mid), ImVec2(b.x, mid), b }, 6.0f);
+    // ---------------------------------------------------------------- лентой вниз: из точки снизу в точку сверху
+    bool SegHit(ImVec2 p, ImVec2 q, const std::vector<Box>& boxes) { // отрезок (рамкой) задевает блок
+        const float x0 = std::min(p.x, q.x), x1 = std::max(p.x, q.x), y0 = std::min(p.y, q.y), y1 = std::max(p.y, q.y);
+        for (const auto& r : boxes)
+            if (x1 > r.x0 + 3.0f && x0 < r.x1 - 3.0f && y1 > r.y0 + 3.0f && y0 < r.y1 - 3.0f) return true;
+        return false;
+    }
+    bool PathHit(const std::vector<ImVec2>& pts, const std::vector<Box>& boxes) {
+        for (size_t i = 1; i < pts.size(); ++i) if (SegHit(pts[i - 1], pts[i], boxes)) return true;
+        return false;
+    }
+    // свободная «дорожка» сбоку от всех блоков между y0 и y1
+    float SideLane(const std::vector<Box>& boxes, float y0, float y1, float start, bool right) {
+        float x = start;
+        for (const auto& r : boxes)
+            if (r.y1 > std::min(y0, y1) && r.y0 < std::max(y0, y1)) x = right ? std::max(x, r.x1 + 34.0f) : std::min(x, r.x0 - 34.0f);
+        return x;
+    }
+    // Ровная линия: вниз в промежуток под блоком, вбок, вниз к цели; если по пути блок — в обход сбоку
+    std::vector<ImVec2> VOrtho(ImVec2 a, ImVec2 b, const std::vector<Box>* boxes, int lane = 0) {
+        const float spread = lane * 16.0f; // разные обходные линии — на разных дорожках, а не одна поверх другой
+        const float y1 = a.y + kGapV * 0.5f + (lane % 2 ? -1.0f : 1.0f) * lane * 9.0f, y2 = b.y - kGapV * 0.5f - (lane % 2 ? -1.0f : 1.0f) * lane * 9.0f;
+        if (b.y - a.y > 24.0f) {
+            std::vector<std::vector<ImVec2>> tries = {
+                { a, ImVec2(a.x, y1), ImVec2(b.x, y1), b },   // поворот сразу под блоком
+                { a, ImVec2(a.x, y2), ImVec2(b.x, y2), b },   // поворот над целью
+            };
+            if (boxes) {
+                const float right = SideLane(*boxes, y1, y2, std::max(a.x, b.x), true) + spread, left = SideLane(*boxes, y1, y2, std::min(a.x, b.x), false) - spread;
+                const bool rightFirst = std::fabs(right - a.x) + std::fabs(right - b.x) <= std::fabs(left - a.x) + std::fabs(left - b.x);
+                for (const float xs : { rightFirst ? right : left, rightFirst ? left : right })
+                    tries.push_back({ a, ImVec2(a.x, y1), ImVec2(xs, y1), ImVec2(xs, y2), ImVec2(b.x, y2), b });
+                for (const auto& t : tries) if (!PathHit(t, *boxes)) return t;
+                return tries.back();
             }
-            const float side = std::max(a.x, b.x) + kW * 0.5f + 30.0f;
-            return RoundCorners({ a, ImVec2(a.x, a.y + 20.0f), ImVec2(side, a.y + 20.0f), ImVec2(side, b.y - 20.0f), ImVec2(b.x, b.y - 20.0f), b }, 6.0f);
+            return tries.front();
         }
-        ImVec2 c1, c2;
-        if (dy > 20.0f) {
-            const float k = std::clamp(dy * 0.55f, 24.0f, 150.0f);
-            c1 = ImVec2(a.x, a.y + k), c2 = ImVec2(b.x, b.y - k);
-        } else { // назад вверх: петля сбоку
-            const float k = std::clamp(80.0f - dy * 0.3f, 80.0f, 220.0f), off = kW * 0.75f;
-            c1 = ImVec2(a.x + off, a.y + k), c2 = ImVec2(b.x + off, b.y - k);
+        // назад вверх: вниз под источник, сбоку вверх, над целью — во вход
+        const float ylow = y1, yhigh = y2;
+        const float xs = (boxes ? SideLane(*boxes, yhigh, ylow, std::max(a.x, b.x) + kW * 0.5f, true) : std::max(a.x, b.x) + kW * 0.5f + 34.0f) + spread;
+        return { a, ImVec2(a.x, ylow), ImVec2(xs, ylow), ImVec2(xs, yhigh), ImVec2(b.x, yhigh), b };
+    }
+    // сглаживание ломаной (Чайкин): концы на месте, углы становятся плавными дугами
+    std::vector<ImVec2> Smooth(std::vector<ImVec2> p, int passes) {
+        for (int k = 0; k < passes && p.size() > 2; ++k) {
+            std::vector<ImVec2> q{ p.front() };
+            for (size_t i = 0; i + 1 < p.size(); ++i) {
+                const ImVec2 a = p[i], b = p[i + 1];
+                if (i > 0) q.push_back(ImLerp(a, b, 0.25f));
+                if (i + 2 < p.size()) q.push_back(ImLerp(a, b, 0.75f));
+            }
+            q.push_back(p.back());
+            p = q;
         }
-        std::vector<ImVec2> pts;
-        for (int i = 0; i <= 32; ++i) pts.push_back(ImBezierCubicCalc(a, c1, c2, b, i / 32.0f));
-        return pts;
+        return p;
+    }
+    // Кривая: плавная S между точками; задевает блок или идёт назад вверх — плавный обход по ровному маршруту
+    std::vector<ImVec2> VCurve(ImVec2 a, ImVec2 b, const std::vector<Box>* boxes, int lane = 0) {
+        const float dy = b.y - a.y;
+        if (dy > 24.0f) {
+            // ручки по направлению выхода/входа; чем дальше вбок, тем длиннее — без резкого поворота у самого блока
+            const float k = std::clamp(dy * std::clamp(0.5f + std::fabs(b.x - a.x) / 600.0f, 0.5f, 0.85f), 24.0f, 160.0f);
+            const ImVec2 c1(a.x, a.y + k), c2(b.x, b.y - k);
+            std::vector<ImVec2> pts;
+            for (int i = 0; i <= 32; ++i) pts.push_back(ImBezierCubicCalc(a, c1, c2, b, i / 32.0f));
+            if (!boxes || !PathHit(pts, *boxes)) return pts;
+        }
+        std::vector<ImVec2> route = VOrtho(a, b, boxes, lane);
+        // короткие «ножки» у портов, чтобы линия входила и выходила вертикально
+        return Smooth(RoundCorners(route, 28.0f), 3); // большие дуги на поворотах, потом сглаживание — без «оп в сторону» у блока
+    }
+    std::vector<ImVec2> VLink(int style, ImVec2 a, ImVec2 b, const std::vector<Box>* boxes = nullptr, int lane = 0) {
+        (void)style;
+        return Straight() ? RoundCorners(VOrtho(a, b, boxes, lane), 14.0f) : VCurve(a, b, boxes, lane);
     }
 
     std::vector<ImVec2> LinkPoints(const Scenario& s, const Block& from, int port, const Block& to) {
-        if (Vertical()) return VLink(s_linkStyle, OutPortC(from, port), InPortC(to));
+        if (Vertical()) { // свои блоки не мешают — их края касаются портов
+            std::vector<Box> others;
+            for (const auto& b : s.blocks) if (b.id != from.id && b.id != to.id) others.push_back({ b.x, b.y, b.x + NodeW(b), b.y + NodeH(b) });
+            int lane = 0, index = 0; // номер этой связи среди «длинных» (через ряд или назад вверх) — своя дорожка обхода
+            for (const auto& b : s.blocks)
+                for (int p = 0; p < Scenarios::PortCount(b); ++p)
+                    for (int t : Scenarios::Port(b, p)) {
+                        const Block* tb = nullptr;
+                        for (const auto& c : s.blocks) if (c.id == t) tb = &c;
+                        if (!tb) continue;
+                        const float dy = InPortC(*tb).y - OutPortC(b, p).y;
+                        const bool longOne = dy < 24.0f || dy > NodeH(b) + kGapV * 1.5f;
+                        if (b.id == from.id && p == port && t == to.id) { lane = longOne ? index : 0; }
+                        if (longOne) ++index;
+                    }
+            return VLink(s_linkStyle, OutPortC(from, port), InPortC(to), &others, lane);
+        }
         const ImVec2 a = OutPortC(from, port), b = InPortC(to);
         if (s_linkStyle == kMinimal) return { a, b };
         const std::vector<Box> boxes = Boxes(s);
@@ -1032,7 +1105,7 @@ namespace {
         g_canvas.routeKey = key;
         g_canvas.routes.clear();
         std::vector<Box> boxes;
-        for (const auto& b : s.blocks) boxes.push_back({ b.x, b.y, b.x + kW, b.y + NodeH(b) });
+        for (const auto& b : s.blocks) boxes.push_back({ b.x, b.y, b.x + NodeW(b), b.y + NodeH(b) });
         // длинные линии — первыми: им труднее всего найти путь, короткие потом обойдут их
         struct Job { const Block* from; int port; const Block* to; float span; };
         std::vector<Job> jobs;
@@ -1167,7 +1240,12 @@ namespace {
         default: return { 50, 225, 200 };
         }
     }
-    Theme::Color Dim() { return Theme::Light() ? Theme::Color{ 125, 110, 150 } : Theme::Color{ 132, 116, 168 }; } // тусклые порты и линии
+    Theme::Color InkColor() { // цвет текста темы как Theme::Color
+        const ImVec4 c = ImGui::ColorConvertU32ToFloat4(Theme::kInk);
+        return { c.x * 255.0f, c.y * 255.0f, c.z * 255.0f };
+    }
+    // тусклые порты и линии — из цвета текста и чуть-чуть акцента темы: в любой атмосфере холст одного цвета с окном
+    Theme::Color Dim() { return InkColor().Mix(Theme::Background(1), 0.45f).Mix(Theme::Accent(), 0.18f); }
     Theme::Color PortColor(const Block& b, int port) {
         switch (s_linkStyle) {
         case kQuiet: return Dim();
@@ -1283,7 +1361,7 @@ namespace {
         case kQuiet: { // маленький тусклый кружок
             const float r = (hot ? 6.5f : 3.0f) * k;
             dl->AddCircleFilled(p, r, hot ? Theme::Accent().WithAlpha(1.0f) : color.WithAlpha(0.6f), 16);
-            if (!hot) dl->AddCircle(p, r + 1.2f * k, Theme::Light() ? IM_COL32(255, 255, 255, 160) : IM_COL32(20, 14, 24, 200), 16, std::max(1.0f, 1.2f * k));
+            if (!hot) dl->AddCircle(p, r + 1.2f * k, Theme::SurfaceSolid(), 16, std::max(1.0f, 1.2f * k));
             break;
         }
         case kMinimal: {
@@ -1320,23 +1398,18 @@ namespace {
         }
     }
 
-    // Образец вида в меню: два порта и линия между ними
-    void LineSample(ImDrawList* dl, int style, ImVec2 a, ImVec2 b) {
-        const int keep = s_linkStyle;
-        s_linkStyle = style;
+    // Образец линии в меню: две точки и линия между ними (kind: 0 кривые, 1 ровные)
+    void LineSample(ImDrawList* dl, int kind, ImVec2 a, ImVec2 b) {
+        const int keep = s_lineKind;
+        s_lineKind = kind;
+        const float mid = (a.y + b.y) * 0.5f;
         std::vector<ImVec2> pts;
-        if (style == kOrtho) {
-            const float mid = (a.x + b.x) * 0.5f;
-            pts = Corners(style, { a, ImVec2(mid, a.y), ImVec2(mid, b.y), b }, 0.6f);
-        } else pts = Shape(style, a, b, 1.0f, -1.0f, 0U, nullptr);
-        Block one, two;
-        one.step = Step::Phrase;
-        two.step = Step::Launch;
-        const Theme::Color end = style == kOrtho ? PortColor(one, 0) : InColor(two);
-        DrawLink(dl, pts, PortColor(one, 0), end, 1.0f, Px(1.6f), true, style);
-        DrawPort(dl, a, PortColor(one, 0), true, false, 0.8f);
-        DrawPort(dl, b, end, true, false, 0.8f);
-        s_linkStyle = keep;
+        if (kind == 1) pts = RoundCorners({ a, ImVec2(a.x, mid), ImVec2(b.x, mid), b }, 5.0f);
+        else for (int i = 0; i <= 24; ++i) pts.push_back(ImBezierCubicCalc(a, ImVec2(a.x, mid), ImVec2(b.x, mid), b, i / 24.0f));
+        DrawLink(dl, pts, Dim(), Dim(), 1.0f, Px(1.8f), false, kQuiet);
+        DrawPort(dl, a, Dim(), true, false, 1.0f);
+        DrawPort(dl, b, Dim(), true, false, 1.0f);
+        s_lineKind = keep;
     }
 
     // ---------------------------------------------------------------- карточка блока по виду
@@ -1402,12 +1475,10 @@ namespace {
         switch (s_linkStyle) {
         case kQuiet: { // тёмная полупрозрачная карточка, тонкая светлая рамка, без свечения
             const float r = 16.0f * z;
-            const ImU32 card = Theme::Light() ? Theme::Surface(0.88f * appear) : IM_COL32(36, 27, 54, static_cast<int>(185 * appear));
+            const ImU32 card = Theme::Surface(0.86f * appear); // поверхность темы, полупрозрачно
             dl->AddRectFilled(ImVec2(a.x, a.y + 2.0f * z), ImVec2(m.x, m.y + 3.0f * z), IM_COL32(0, 0, 0, static_cast<int>(40 * appear)), r); // тень едва-едва
             dl->AddRectFilled(a, m, card, r);
-            const ImU32 edge = selected ? accent.WithAlpha(0.85f * appear)
-                             : Theme::Light() ? IM_COL32(40, 30, 50, static_cast<int>((hot ? 60 : 34) * appear))
-                                              : IM_COL32(220, 205, 255, static_cast<int>((hot ? 52 : 26) * appear));
+            const ImU32 edge = selected ? accent.WithAlpha(0.85f * appear) : InkColor().WithAlpha((hot ? 0.24f : 0.12f) * appear);
             dl->AddRect(a, m, edge, r, 0, (selected ? 1.5f : 1.0f) * z);
             break;
         }
@@ -1543,7 +1614,7 @@ namespace {
         ImVec2 mn(FLT_MAX, FLT_MAX), mx(-FLT_MAX, -FLT_MAX);
         for (const auto& b : s.blocks) {
             mn = ImVec2(std::min(mn.x, b.x), std::min(mn.y, b.y));
-            mx = ImVec2(std::max(mx.x, b.x + kW), std::max(mx.y, b.y + NodeH(b)));
+            mx = ImVec2(std::max(mx.x, b.x + NodeW(b)), std::max(mx.y, b.y + NodeH(b)));
         }
         mn.x -= 70.0f; mx.x += 70.0f; // место для разворотов линий у краёв
         const float w = mx.x - mn.x, h = mx.y - mn.y;
@@ -1576,7 +1647,8 @@ namespace {
     }
 
     enum class Tone { Normal, Green, Accent };
-    float ToolWidth(float h, const char* label) { return label ? Px(12) + Px(16) + Px(8) + Widgets::TextSize(Theme::semibold, Lang::Tr(label)).x + Px(14) : h; }
+    float ToolFs() { return Theme::Aurora() ? Px(13) : Theme::semibold->LegacySize; } // минимализм: текст кнопок 13 px
+    float ToolWidth(float h, const char* label) { return label ? Px(12) + Px(16) + Px(8) + Theme::semibold->CalcTextSizeA(ToolFs(), FLT_MAX, 0.0f, Lang::Tr(label)).x + Px(14) : h; }
     // Кнопка полосы инструментов: значок и, если есть, подпись. Возвращает нажатие; ширину пишет в width
     bool Tool(const char* id, ImVec2 pos, float h, G glyph, const char* label, Tone tone = Tone::Normal, float* width = nullptr, bool enabled = true) {
         const char* shown = label ? Lang::Tr(label) : nullptr;
@@ -1605,7 +1677,7 @@ namespace {
         FramePlate(dl, pos, b, fill, edge, Px(8));
         const float iconX = shown ? pos.x + Px(12) + Px(8) : pos.x + w * 0.5f;
         Glyph(dl, glyph, ImVec2(iconX, pos.y + h * 0.5f), Px(15), ink);
-        if (shown) Widgets::Text(dl, Theme::semibold, ImVec2(pos.x + Px(36), pos.y + (h - Theme::semibold->LegacySize) * 0.5f - Px(1)), ink, shown);
+        if (shown) dl->AddText(Theme::semibold, ToolFs(), ImVec2(pos.x + Px(36), pos.y + (h - ToolFs()) * 0.5f - Px(1)), ink, shown);
         if (ImGui::IsItemHovered() && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         return pressed && enabled;
     }
@@ -1693,7 +1765,7 @@ namespace {
         block.id = NextId(s);
         const Block* from = g_canvas.selected >= 0 ? FindBlock(s, g_canvas.selected) : nullptr;
         if (at) block.x = at->x, block.y = at->y;
-        else if (from) block.x = from->x + kW + kGapX, block.y = from->y;
+        else if (from) block.x = from->x + NodeW(*from) + kGapX, block.y = from->y;
         else {
             const ImVec2 c = ToCanvas(ImVec2(0, 0), ImVec2(canvasSize.x * 0.5f, canvasSize.y * 0.45f));
             block.x = c.x - kW * 0.5f, block.y = c.y - kH * 0.5f;
@@ -1708,19 +1780,27 @@ namespace {
     // Блоки — колонкой слева от холста: группы сверху вниз, колесо листает список
     void DrawBlocksBar(Scenario& s, ImVec2 a, ImVec2 b, ImVec2 canvasSize) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        Theme::Plate(dl, a, b, Theme::Surface(0.92f), Px(18));
-        const float pad = Px(14);
-        Widgets::Text(dl, Theme::title, ImVec2(a.x + pad + Px(2), a.y + Px(10)), Theme::kInk, "Блоки");
-        Widgets::Text(dl, Theme::semibold, ImVec2(a.x + pad + Px(2), a.y + Px(38)), Theme::kInkMuted, "нажми или перетащи");
+        const bool minimal = Theme::Aurora();
+        if (!minimal) Theme::Plate(dl, a, b, Theme::Surface(0.92f), Px(18)); // минимализм: колонка без подложки, как разделы настроек
+        const float pad = minimal ? Px(4) : Px(14);
+        if (minimal) {
+            Theme::GroupCaption(dl, ImVec2(a.x + pad + Px(2), a.y + Px(6)), Lang::Tr("Блоки"));
+            if (ImGui::IsMouseHoveringRect(a, ImVec2(b.x, a.y + Px(24)))) Widgets::Tooltip("%s", Lang::Tr("нажми или перетащи"));
+        } else {
+            Widgets::Text(dl, Theme::title, ImVec2(a.x + pad + Px(2), a.y + Px(10)), Theme::kInk, "Блоки");
+            Widgets::Text(dl, Theme::semibold, ImVec2(a.x + pad + Px(2), a.y + Px(38)), Theme::kInkMuted, "нажми или перетащи");
+        }
 
         // поиск на всю ширину колонки
         const float sw = b.x - a.x - pad * 2;
-        ImGui::SetCursorScreenPos(ImVec2(a.x + pad, a.y + Px(64)));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(30), Px(5)));
+        ImGui::SetCursorScreenPos(ImVec2(a.x + pad, a.y + (minimal ? Px(28) : Px(64))));
+        if (minimal) ImGui::PushFont(Theme::body, Px(Theme::kControlText));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(30), minimal ? (Px(36) - Px(13)) * 0.5f : Px(5)));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Px(10));
         ImGui::SetNextItemWidth(sw);
-        ImGui::InputTextWithHint("##blockSearch", L("найти блок…", "find a block…"), g_search.data(), g_search.capacity() + 1, ImGuiInputTextFlags_CallbackResize, ResizeString, &g_search);
+        ImGui::InputTextWithHint("##blockSearch", minimal ? L("Найти блок", "Find a block") : L("найти блок…", "find a block…"), g_search.data(), g_search.capacity() + 1, ImGuiInputTextFlags_CallbackResize, ResizeString, &g_search);
         ImGui::PopStyleVar(2);
+        if (minimal) ImGui::PopFont();
         Glyph(dl, G::Search, ImVec2(a.x + pad + Px(15), (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f), Px(13), Theme::kInkMuted);
 
         const float top = ImGui::GetItemRectMax().y + Px(10);
@@ -1728,7 +1808,7 @@ namespace {
         ImGui::BeginChild("##blocks", ImVec2(b.x - a.x - Px(16), b.y - top - Px(8)), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         ImDrawList* cdl = ImGui::GetWindowDrawList();
         const std::wstring filter = Text::LowerRu(Text::ToWide(Text::Trim(g_search)));
-        const float h = Px(36), w = ImGui::GetContentRegionAvail().x - Px(4);
+        const float h = Px(32), w = ImGui::GetContentRegionAvail().x - Px(4);
         const float x = ImGui::GetCursorScreenPos().x + Px(2);
         float y = ImGui::GetCursorScreenPos().y;
         for (const auto& group : Groups()) {
@@ -1737,8 +1817,11 @@ namespace {
                 const char* name = Scenarios::StepName(step);
                 if (!filter.empty() && Text::LowerRu(Text::ToWide(Lang::Tr(name))).find(filter) == std::wstring::npos) continue;
                 if (first) { // подпись группы над её блоками
+                    if (minimal) { Theme::GroupCaption(cdl, ImVec2(x + Px(4), y + Px(8)), Lang::Tr(group.name)); y += Px(26); }
+                    else {
                     Widgets::Text(cdl, Theme::semibold, ImVec2(x + Px(4), y + Px(4)), Theme::kInkMuted, Lang::Tr(group.name));
                     y += Px(28);
+                    }
                     first = false;
                 }
                 const ImVec2 p0(x, y), p1(x + w, y + h);
@@ -1750,20 +1833,19 @@ namespace {
                 const float t = HoverAnim(ImGui::GetItemID(), hovered);
                 ImGui::PopID();
                 const Theme::Color color = StepColor(step);
-                FramePlate(cdl, p0, p1, Theme::Overlay(8 + static_cast<int>(12 * t)), Theme::Overlay(18 + static_cast<int>(16 * t)), Px(10));
-                { // маленькая плитка цвета блока со значком
-                    const ImVec2 c(p0.x + Px(19), (p0.y + p1.y) * 0.5f);
-                    cdl->AddRectFilled(ImVec2(c.x - Px(11), c.y - Px(11)), ImVec2(c.x + Px(11), c.y + Px(11)), color.WithAlpha(0.85f + 0.15f * t), Px(7));
-                    Glyph(cdl, StepGlyph(step), c, Px(11), IM_COL32(255, 255, 255, 245));
-                }
+                // стиль «минимализм» (её выбор): без плиток и рамок — цветной значок и название, подсветка только под мышкой
+                if (t > 0.01f) cdl->AddRectFilled(p0, p1, Theme::Overlay(static_cast<int>(16 * t)), Px(8));
+                const float iconX = p0.x + Px(16), cy = (p0.y + p1.y) * 0.5f;
+                Glyph(cdl, StepGlyph(step), ImVec2(iconX, cy), Px(14), color.Mix({ 255, 255, 255 }, 0.15f + 0.15f * t).WithAlpha(1.0f));
                 cdl->PushClipRect(p0, ImVec2(p1.x - Px(6), p1.y), true);
-                Widgets::Text(cdl, Theme::semibold, ImVec2(p0.x + Px(38), (p0.y + p1.y) * 0.5f - Theme::semibold->LegacySize * 0.55f), Theme::kInk, name);
+                const float fs = minimal ? Px(13.5f) : Theme::semibold->LegacySize;
+                cdl->AddText(Theme::semibold, fs, ImVec2(p0.x + Px(34), cy - fs * 0.55f), t > 0.01f ? Theme::kInk : Theme::kInkSoft, Lang::Tr(name));
                 cdl->PopClipRect();
                 if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (pressed && g_canvas.newStep < 0) AddBlock(s, step, canvasSize);
-                y += h + Px(6);
+                y += h + Px(1);
             }
-            if (!first) y += Px(8);
+            if (!first) y += Px(6);
         }
         ImGui::SetCursorScreenPos(ImVec2(x, y));
         ImGui::Dummy(ImVec2(w, Px(4)));
@@ -1824,7 +1906,7 @@ namespace {
             cdl->AddCircleFilled(c, dot * (hovered ? 0.38f : 0.32f), fill, 24);
             if (kColors[i] < 0) cdl->AddCircle(c, dot * 0.15f, Theme::Overlay(160), 16, Px(1.2f));
             if (block->color == kColors[i]) cdl->AddCircle(c, dot * 0.48f, Theme::Overlay(230), 24, Px(1.6f));
-            if (hovered) ImGui::SetTooltip("%s", kColors[i] < 0 ? L("цвет по типу блока", "colour by block type") : L("свой цвет", "custom colour"));
+            if (hovered) Widgets::Tooltip("%s", kColors[i] < 0 ? L("цвет по типу блока", "colour by block type") : L("свой цвет", "custom colour"));
         }
         ImGui::Dummy(ImVec2(0, Px(8)));
         if (!block->shape.empty() && MenuRow("##outline", G::Pencil, L("рисованный контур", "hand-drawn outline"), block->outline)) { block->outline = !block->outline; g_dirty = true; }
@@ -1859,7 +1941,7 @@ namespace {
         shown += (1.0f - shown) * Theme::Ease(ImGui::GetIO().DeltaTime, 6.2f);
         const float appear = 1.0f - std::pow(1.0f - shown, 3.0f);
         const ImVec2 a = ToScreen(origin, ImVec2(b.x, b.y));
-        const float w = kW * z, h = NodeH(b) * z;
+        const float w = NodeW(b) * z, h = NodeH(b) * z;
         const ImVec2 m(a.x + w, a.y + h);
         const bool selected = g_canvas.selected == b.id;
         const Theme::Color color = BodyColor(b);
@@ -1890,7 +1972,7 @@ namespace {
         if (ports > 1)
             for (int p = 0; p < ports; ++p) {
                 const float size = Theme::semibold->LegacySize * 0.88f * g_canvas.zoom;
-                const std::string label = Fit(Theme::semibold, size, PortLabel(b, p), Vertical() ? kW * z / (ports + 1) - 6 * z : labels - 8 * z);
+                const std::string label = Fit(Theme::semibold, size, PortLabel(b, p), Vertical() ? NodeW(b) * z / (ports + 1) - 6 * z : labels - 8 * z);
                 const ImVec2 t = Theme::semibold->CalcTextSizeA(size, FLT_MAX, 0, label.c_str());
                 const ImVec2 port = ToScreen(origin, OutPortC(b, p));
                 const ImVec2 at = Vertical() ? ImVec2(port.x - t.x * 0.5f, port.y - t.y - 7 * z)
@@ -1927,6 +2009,8 @@ namespace {
         std::vector<ImVec2> pending;  // замкнутая фигура ждёт выбора действия
         int kind = 0;                 // 0 каракуль, 1 круг/овал, 2 прямоугольник
         bool openPick = false;
+        bool tidy = false;            // [scenarios] tidy_shapes — выравнивать нарисованные прямоугольники
+        bool tidyLoaded = false;
     };
     DrawMode g_draw;
     int g_keepEscFrame = -10; // в этом кадре Esc нужен рисованию или меню — страницу не закрывать
@@ -1975,7 +2059,7 @@ namespace {
     std::vector<float> NormalizeShape(const std::vector<ImVec2>& in, ImVec2 lo, ImVec2 hi) {
         std::vector<ImVec2> ring = in;
         ring.push_back(in.front());
-        constexpr int kCount = 64;
+        constexpr int kCount = 96; // подробнее — контур остаётся таким, как нарисован
         std::vector<ImVec2> p(kCount);
         for (int i = 0; i < kCount; ++i) p[i] = PointAt(ring, static_cast<float>(i) / kCount);
         std::vector<ImVec2> smooth(kCount);
@@ -1996,7 +2080,7 @@ namespace {
 
     Block* BlockAt(Scenario& s, ImVec2 p, float pad) {
         for (auto it = s.blocks.rbegin(); it != s.blocks.rend(); ++it)
-            if (p.x >= it->x - pad && p.x <= it->x + kW + pad && p.y >= it->y - pad && p.y <= it->y + NodeH(*it) + pad) return &*it;
+            if (p.x >= it->x - pad && p.x <= it->x + NodeW(*it) + pad && p.y >= it->y - pad && p.y <= it->y + NodeH(*it) + pad) return &*it;
         return nullptr;
     }
 
@@ -2018,10 +2102,10 @@ namespace {
             const int fcur = from->sides >= 0 ? from->sides : (InRight(*from) ? 1 : 0) | (OutLeft(*from) ? 2 : 0);
             const int tcur = to->sides >= 0 ? to->sides : (InRight(*to) ? 1 : 0) | (OutLeft(*to) ? 2 : 0);
             if (!Vertical()) {
-                if (pts.front().x < from->x + kW * 0.25f) from->sides = fcur | 2;
-                else if (pts.front().x > from->x + kW * 0.75f) from->sides = fcur & ~2;
-                if (pts.back().x > to->x + kW * 0.75f) to->sides = tcur | 1;
-                else if (pts.back().x < to->x + kW * 0.25f) to->sides = tcur & ~1;
+                if (pts.front().x < from->x + NodeW(*from) * 0.25f) from->sides = fcur | 2;
+                else if (pts.front().x > from->x + NodeW(*from) * 0.75f) from->sides = fcur & ~2;
+                if (pts.back().x > to->x + NodeW(*to) * 0.75f) to->sides = tcur | 1;
+                else if (pts.back().x < to->x + NodeW(*to) * 0.25f) to->sides = tcur & ~1;
             }
             Link(s, from->id, port, to->id);
             g_canvas.routeKey.clear();
@@ -2065,7 +2149,12 @@ namespace {
         AddBlock(s, step, canvasSize, &at);
         Block& b = s.blocks.back();
         b.shape = NormalizeShape(g_draw.pending, lo, hi);
-        b.outline = g_draw.kind != 2; // прямоугольник становится обычной карточкой вида, круг и каракуль — своей формой
+        b.outline = !(g_draw.tidy && g_draw.kind == 2); // её рисунок остаётся как есть; «выравнивать фигуры» — прямоугольник становится обычной карточкой
+        if (b.outline) { // не сжимаем до карточки: тот же размер и то же место, где рисовали
+            b.shapeW = std::max(hi.x - lo.x, 120.0f);
+            b.shapeH = std::max(hi.y - lo.y, 70.0f);
+            b.x = lo.x; b.y = lo.y;
+        }
         g_canvas.appear[b.id] = 0.35f;
         g_draw.pending.clear();
     }
@@ -2103,14 +2192,24 @@ namespace {
         const char* text = L("обведи фигуру — будет блок · линия от блока к блоку — связь", "draw a shape to add a block · a line between blocks links them");
         const char* undo = L("отменить штрих", "undo stroke");
         const char* done = L("готово", "done");
+        const char* tidy = L("выравнивать", "tidy shapes");
+        if (!g_draw.tidyLoaded) { g_draw.tidyLoaded = true; g_draw.tidy = Config::Value("scenarios", "tidy_shapes", "0") == "1"; }
         const float h = Px(34), pad = Px(6);
         const float tw = Widgets::TextSize(Theme::semibold, text).x;
-        const float w = Px(16) + Px(20) + tw + Px(14) + ToolWidth(h, undo) + Px(6) + ToolWidth(h, done) + pad;
+        const float w = Px(16) + Px(20) + tw + Px(14) + ToolWidth(h, tidy) + Px(6) + ToolWidth(h, undo) + Px(6) + ToolWidth(h, done) + pad;
         const float x0 = std::max(cmin.x + Px(12), (cmin.x + cmax.x - w) * 0.5f), y0 = cmin.y + Px(12);
         Theme::Plate(dl, ImVec2(x0, y0), ImVec2(x0 + w, y0 + h + pad * 2), Theme::Surface(0.95f), Px(14), 0.6f);
         Glyph(dl, G::Pencil, ImVec2(x0 + Px(24), y0 + pad + h * 0.5f), Px(15), Theme::Accent().WithAlpha(1.0f));
         Widgets::Text(dl, Theme::semibold, ImVec2(x0 + Px(40), y0 + pad + (h - Theme::semibold->LegacySize) * 0.5f - Px(1)), Theme::kInk, text);
         float x = x0 + Px(40) + tw + Px(14), bw = 0;
+        if (Tool("##tidyShapes", ImVec2(x, y0 + pad), h, G::Layout, tidy, g_draw.tidy ? Tone::Accent : Tone::Normal, &bw)) {
+            g_draw.tidy = !g_draw.tidy;
+            Config::SetValue("scenarios", "tidy_shapes", g_draw.tidy ? "1" : "0");
+        }
+        if (ImGui::IsItemHovered())
+            Widgets::Tooltip("%s", L("включено — нарисованный прямоугольник станет ровной карточкой; выключено — рисунок остаётся как есть",
+                                      "on: a drawn rectangle becomes a neat card; off: your drawing stays as it is"));
+        x += bw + Px(6);
         if (Tool("##undoStroke", ImVec2(x, y0 + pad), h, G::Undo, undo, Tone::Normal, &bw)) UndoStroke();
         x += bw + Px(6);
         if (Tool("##drawDone", ImVec2(x, y0 + pad), h, G::Close, done, Tone::Accent)) SetDraw(false);
@@ -2130,8 +2229,7 @@ namespace {
         bool shown = false;
         if (BeginMenu("##drawPick", Px(540))) {
             shown = true;
-            const char* kinds[] = { L("Каракуль", "A doodle"), L("Круг", "A circle"), L("Прямоугольник", "A rectangle") };
-            const std::string head = std::string(kinds[std::clamp(g_draw.kind, 0, 2)]) + L(" — какой это блок?", ": which block is it?");
+            const std::string head = L("Какой это блок?", "Which block is it?");
             ImGui::PushFont(Theme::title, Theme::title->LegacySize);
             ImGui::TextUnformatted(head.c_str());
             ImGui::PopFont();
@@ -2161,65 +2259,70 @@ namespace {
     // Строка над холстом: какой сценарий, включён ли, проверить, вид линий и правка схемы
     void DrawToolbar(Scenario& s, ImVec2 a0, ImVec2 b0, ImVec2 canvasSize) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        Theme::Plate(dl, a0, b0, Theme::Surface(0.92f), Px(14)); // вся полоса — один плавающий островок
-        const float inset = Px(4);
+        const bool minimal = Theme::Aurora();
+        if (!minimal) Theme::Plate(dl, a0, b0, Theme::Surface(0.92f), Px(14)); // вся полоса — один плавающий островок (в минимализме — без подложки)
+        const float inset = minimal ? Px(7) : Px(4);
         const ImVec2 a(a0.x + inset, a0.y + inset), b(b0.x - inset, b0.y - inset);
         const float h = b.y - a.y, y = a.y;
         float w = 0;
 
         // справа налево: настройки сценария, повтор, отмена, раскладка, линии
+        LoadLineLook();
+        const char* linesFull = Straight() ? L("линии: ровные", "lines: straight") : L("линии: кривые", "lines: curved");
+        { // подписи кнопок — только если названию сценария остаётся место (маленькое окно — одни значки, подсказки по наведению)
+            const float need = (h + Px(6)) * 5 + Px(10) + ToolWidth(h, linesFull) + Px(8) + ToolWidth(h, L("рисую сама", "draw by hand")) + Px(8) + ToolWidth(h, L("проверить", "test")) + Px(60);
+            g_toolLabels = b.x - a.x - need >= Px(200);
+        }
+        auto label = [](const char* text) { return g_toolLabels ? text : nullptr; };
         float right = b.x;
         right -= h;
         if (Tool("##gear", ImVec2(right, y), h, G::Gear, nullptr)) OpenMenu("##scenarioGear");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("ещё", "more"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("ещё", "more"));
         right -= Px(6) + h;
         if (Tool("##redo", ImVec2(right, y), h, G::Redo, nullptr, Tone::Normal, &w, g_historyAt + 1 < static_cast<int>(g_history.size()))) Restore(g_historyAt + 1);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("повторить (Ctrl+Y)", "redo (Ctrl+Y)"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("повторить (Ctrl+Y)", "redo (Ctrl+Y)"));
         right -= Px(6) + h;
         if (Tool("##undo", ImVec2(right, y), h, G::Undo, nullptr, Tone::Normal, &w, g_historyAt > 0)) Restore(g_historyAt - 1);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("отменить (Ctrl+Z)", "undo (Ctrl+Z)"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("отменить (Ctrl+Z)", "undo (Ctrl+Z)"));
         right -= Px(6) + h;
         if (Tool("##layout", ImVec2(right, y), h, G::Layout, nullptr)) AutoLayout(s);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("разложить блоки ровно", "tidy up the blocks"));
-        LoadLineLook();
-        const char* kLook[kLineStyles] = { L("вид: плавные кривые", "look: smooth curves"), L("вид: минимализм", "look: minimal"),
-                                           L("вид: изломы 90°", "look: right angles"), L("вид: кибер-импульсы", "look: cyber pulses"), L("вид: минимализм вниз", "look: quiet flow") };
-        const char* lines = kLook[s_linkStyle];
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("разложить блоки ровно", "tidy up the blocks"));
+        const char* lines = label(linesFull);
         right -= Px(10) + ToolWidth(h, lines);
         dl->AddLine(ImVec2(right + ToolWidth(h, lines) + Px(5), y + Px(8)), ImVec2(right + ToolWidth(h, lines) + Px(5), b.y - Px(8)), Theme::Overlay(20), Px(1)); // разделитель групп
         if (Tool("##lines", ImVec2(right, y), h, G::Lines, lines)) OpenMenu("##lineStyle");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("вид блоков и линий", "how blocks and lines look"));
-        const char* drawLabel = L("рисую сама", "draw by hand");
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", g_toolLabels ? L("линии и раскладка", "lines and layout") : linesFull);
+        const char* drawLabel = label(L("рисую сама", "draw by hand"));
         right -= Px(8) + ToolWidth(h, drawLabel);
         if (Tool("##draw", ImVec2(right, y), h, G::Pencil, drawLabel, g_draw.on ? Tone::Accent : Tone::Normal)) SetDraw(!g_draw.on);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", L("обведи фигуру мышью — получится блок; проведи линию от блока к блоку — связь",
+            Widgets::Tooltip("%s", L("обведи фигуру мышью — получится блок; проведи линию от блока к блоку — связь",
                                       "draw a closed shape to make a block; draw a line from block to block to link them"));
-        right -= Px(8) + ToolWidth(h, L("проверить", "test"));
-        if (Tool("##run", ImVec2(right, y), h, G::Play, L("проверить", "test"), Tone::Accent))
+        right -= Px(8) + ToolWidth(h, label(L("проверить", "test")));
+        if (Tool("##run", ImVec2(right, y), h, G::Play, label(L("проверить", "test")), Tone::Accent))
             Scenarios::Run(s, g_canvas.selected >= 0 && FindBlock(s, g_canvas.selected) && Scenarios::IsTrigger(FindBlock(s, g_canvas.selected)->step) ? g_canvas.selected : -1);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("выполнить сценарий сейчас", "run the scenario now"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("выполнить сценарий сейчас", "run the scenario now"));
         right -= Px(14) + Px(32);
         if (Widgets::Toggle("##enabled", ImVec2(right, y + (h - Px(18)) * 0.5f), &s.enabled, Theme::Accent().WithAlpha(1.0f))) g_dirty = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", s.enabled ? L("сценарий включён", "scenario on") : L("сценарий выключен", "scenario off"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", s.enabled ? L("сценарий включён", "scenario on") : L("сценарий выключен", "scenario off"));
         right -= Px(14);
 
         // слева: список сценариев и название во всю оставшуюся ширину
         float x = a.x;
         if (Tool("##scenarioList", ImVec2(x, y), h, G::List, nullptr)) OpenMenu("##scenarios");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", L("все сценарии", "all scenarios"));
+        if (ImGui::IsItemHovered()) Widgets::Tooltip("%s", L("все сценарии", "all scenarios"));
         x += h + Px(8);
         ImGui::SetCursorScreenPos(ImVec2(x, y));
+        ImGui::PushFont(minimal ? Theme::semibold : Theme::title, minimal ? Px(15) : Theme::title->LegacySize); // шрифт до отступов: текст ровно по середине полосы
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(10), (h - ImGui::GetFontSize()) * 0.5f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Px(8));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0)); // название — прямо на островке, поле видно под мышью
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Theme::Overlay(10));
         ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
-        ImGui::PushFont(Theme::title, Theme::title->LegacySize);
         InputString("##name", s.name, "название сценария", std::max(Px(80), right - x));
-        ImGui::PopFont();
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar(2);
+        ImGui::PopFont();
         (void)dl;
 
         PushMenuStyle();
@@ -2244,17 +2347,15 @@ namespace {
             }
             Widgets::EndPopupAnimated();
         }
-        if (BeginMenu("##lineStyle", Px(400))) {
-            const char* kStyles[kLineStyles] = { L("Плавные кривые Безье", "Smooth Bezier curves"), L("Прямые по диагонали", "Straight diagonals"),
-                                                 L("Ортогональные изломы", "Right-angle steps"), L("Кибер-импульсы", "Cyber pulses"), L("Минимализм вниз", "Quiet flow") };
-            for (const int i : { kQuiet, kBezier, kMinimal, kOrtho, kCyber }) {
+        if (BeginMenu("##lineStyle", Px(320))) {
+            const char* kKinds[] = { L("Кривые", "Curved"), L("Ровные", "Straight") };
+            for (int i = 0; i < 2; ++i) {
                 ImGui::PushID(i);
-                if (MenuRow("##style", G::Lines, kStyles[i], s_linkStyle == i)) { ScenariosPage::SetLook(i); ImGui::CloseCurrentPopup(); }
+                if (MenuRow("##kind", G::Lines, kKinds[i], s_lineKind == i)) { ScenariosPage::SetLook(i); ImGui::CloseCurrentPopup(); }
                 const ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
-                LineSample(ImGui::GetWindowDrawList(), i, ImVec2(r1.x - Px(112), r1.y - Px(11)), ImVec2(r1.x - Px(18), r0.y + Px(11)));
+                LineSample(ImGui::GetWindowDrawList(), i, ImVec2(r1.x - Px(112), r0.y + Px(10)), ImVec2(r1.x - Px(18), r1.y - Px(10)));
                 ImGui::PopID();
             }
-            Note(L("блоки, порты и линии меняются вместе", "blocks, ports and lines change together"));
             ImGui::Dummy(ImVec2(0, Px(4)));
             Note(L("раскладка", "layout"));
             const char* kFlows[] = { L("лентой вниз", "top to bottom"), L("рядами змейкой", "rows, snake-like") };
@@ -2312,7 +2413,7 @@ namespace {
         const ImVec2 zoomMax(cmax.x - Px(12), cmax.y - Px(12)), zoomMin(zoomMax.x - zb * 3 - Px(12), zoomMax.y - zb - Px(8));
 
         // фон и точечная сетка
-        dl->AddRectFilled(cmin, cmax, Theme::Light() ? IM_COL32(255, 255, 255, 60) : s_linkStyle == kQuiet ? IM_COL32(24, 14, 42, 205) : IM_COL32(0, 0, 0, 34), Px(16));
+        dl->AddRectFilled(cmin, cmax, Theme::Light() ? IM_COL32(255, 255, 255, 60) : s_linkStyle == kQuiet ? Theme::Background(1).Mix({ 0, 0, 0 }, 0.3f).WithAlpha(0.55f) : IM_COL32(0, 0, 0, 34), Px(16));
         Theme::Island(dl, cmin, cmax, Px(16));
         ImGui::PushClipRect(ImVec2(cmin.x + Px(1), cmin.y + Px(1)), ImVec2(cmax.x - Px(1), cmax.y - Px(1)), true);
         const float step = kGrid * Z() * (g_canvas.zoom < 0.6f ? 2.0f : 1.0f);
@@ -2333,7 +2434,7 @@ namespace {
             if (pressed) (i == 0 ? zoomOut : i == 1 ? zoomIn : zoomFit) = true;
         }
         const char* zoomTips[] = { "отдалить", "приблизить", "вписать всё" };
-        for (int i = 0; i < 3; ++i) if (zoomHover[i]) ImGui::SetTooltip("%s", Lang::Tr(zoomTips[i]));
+        for (int i = 0; i < 3; ++i) if (zoomHover[i]) Widgets::Tooltip("%s", Lang::Tr(zoomTips[i]));
 
         int hoveredNode = -1, hotNode = -1, hotPort = -1;
         std::vector<Block*> order;
@@ -2351,7 +2452,7 @@ namespace {
             for (int p = 0; p < Scenarios::PortCount(b); ++p)
                 for (int side = 0; side < (Vertical() ? 1 : 2); ++side) { // выход можно тянуть и справа, и слева (лентой вниз — одна точка снизу)
                     ImVec2 c = ToScreen(origin, OutPortC(b, p));
-                    if (side == 1) c.x = ToScreen(origin, ImVec2(OutLeft(b) ? b.x + kW : b.x, 0)).x; // зеркальная ручка
+                    if (side == 1) c.x = ToScreen(origin, ImVec2(OutLeft(b) ? b.x + NodeW(b) : b.x, 0)).x; // зеркальная ручка
                     ImGui::SetCursorScreenPos(ImVec2(c.x - pr, c.y - pr));
                     ImGui::PushID(p * 2 + side);
                     ImGui::InvisibleButton("##out", ImVec2(pr * 2, pr * 2));
@@ -2370,7 +2471,7 @@ namespace {
                 }
             const ImVec2 a = ToScreen(origin, ImVec2(b.x, b.y));
             ImGui::SetCursorScreenPos(a);
-            ImGui::InvisibleButton("##node", ImVec2(kW * Z(), NodeH(b) * Z()), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+            ImGui::InvisibleButton("##node", ImVec2(NodeW(b) * Z(), NodeH(b) * Z()), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
             if (ImGui::IsItemHovered()) hoveredNode = b.id;
             if (ImGui::IsItemActivated() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 g_canvas.dragNode = b.id;
@@ -2407,7 +2508,7 @@ namespace {
                     const Theme::Color red{ 255, 120, 120 };
                     DrawLink(dl, pts, hovered ? red : PortColor(from, p), hovered ? red : (s_linkStyle == kOrtho ? PortColor(from, p) : InColor(*target)), 1.0f, hovered ? thick * 1.35f : thick, !hovered, s_linkStyle, hovered);
                     if (hovered) {
-                        ImGui::SetTooltip("%s", L("правый клик — убрать стрелку", "right-click to remove the arrow"));
+                        Widgets::Tooltip("%s", L("правый клик — убрать стрелку", "right-click to remove the arrow"));
                         if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) removeFrom = from.id, removePort = p, removeTo = to;
                     }
                 }
@@ -2423,7 +2524,7 @@ namespace {
             for (const Block* b : order) {
                 const ImVec2 a = ToScreen(origin, ImVec2(b->x, b->y));
                 if (b->id != g_canvas.linkFrom && !Scenarios::IsTrigger(b->step) &&
-                    ImRect(ImVec2(a.x - Px(10), a.y - Px(14)), ImVec2(a.x + kW * Z() + Px(10), a.y + NodeH(*b) * Z() + Px(10))).Contains(io.MousePos))
+                    ImRect(ImVec2(a.x - Px(10), a.y - Px(14)), ImVec2(a.x + NodeW(*b) * Z() + Px(10), a.y + NodeH(*b) * Z() + Px(10))).Contains(io.MousePos))
                     linkTarget = b->id;
             }
         for (Block* b : order) DrawNode(dl, origin, *b, hoveredNode == b->id, hotNode == b->id ? hotPort : -1, linkTarget == b->id);
@@ -2448,7 +2549,7 @@ namespace {
             if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 if (linkTarget >= 0) {
                     if (Block* t = FindBlock(s, linkTarget)) { // отпустили на правой половине — вход справа
-                        const float mid = ToScreen(origin, ImVec2(t->x + kW * 0.5f, 0)).x;
+                        const float mid = ToScreen(origin, ImVec2(t->x + NodeW(*t) * 0.5f, 0)).x;
                         const int cur = t->sides >= 0 ? t->sides : (InRight(*t) ? 1 : 0) | (OutLeft(*t) ? 2 : 0);
                         t->sides = (cur & 2) | (io.MousePos.x > mid ? 1 : 0);
                         g_side[t->id] = static_cast<unsigned char>(t->sides);
@@ -2466,12 +2567,14 @@ namespace {
             if (zoomHover[i]) dl->AddRectFilled(p, ImVec2(p.x + zb, p.y + zb), Theme::Overlay(16), Px(9));
             Glyph(dl, zoomGlyphs[i], ImVec2(p.x + zb * 0.5f, p.y + zb * 0.5f), Px(13), zoomHover[i] ? Theme::kInk : Theme::kInkSoft);
         }
-        Widgets::Text(dl, Theme::semibold, ImVec2(cmin.x + Px(14), cmax.y - Px(26)), Theme::kInkMuted,
+        ImGui::PushClipRect(cmin, ImVec2(zoomMin.x - Px(12), cmax.y), true); // подсказка не залезает под кнопки масштаба
+        dl->AddText(Theme::Aurora() ? Theme::body : Theme::semibold, Theme::Aurora() ? Px(12) : Theme::semibold->LegacySize, ImVec2(cmin.x + Px(14), cmax.y - Px(26)), Theme::Aurora() ? Theme::InkFaint() : Theme::kInkMuted,
                       g_draw.on ? L("рисуй левой кнопкой · средняя — двигать холст · колесо — масштаб · Ctrl+Z — отменить штрих · Esc — выйти",
                                     "draw with the left button · middle button moves the canvas · wheel zooms · Ctrl+Z undoes a stroke · Esc exits")
                                 : Vertical() ? L("колесо — масштаб · тяни пустое место — двигать · от точки снизу блока — линия · правый клик по блоку — настройки",
                                                "wheel zooms · drag empty space to move · drag from the dot under a block to link · right-click a block for settings")
-                                : "колесо — масштаб · тяни пустое место — двигать · от точки слева или справа — линия · правый клик по блоку — настройки");
+                                : Lang::Tr("колесо — масштаб · тяни пустое место — двигать · от точки слева или справа — линия · правый клик по блоку — настройки"));
+        ImGui::PopClipRect();
         layers.Merge(dl);
         ImGui::PopClipRect();
         DrawPickMenu(s, size);
@@ -2615,10 +2718,10 @@ bool ScenariosPage::PollAdded() {
     return true;
 }
 
-void ScenariosPage::SetLook(int look) {
-    s_lineLoaded = true;
-    s_linkStyle = std::clamp(look, 0, static_cast<int>(kLineStyles) - 1);
-    Config::SetValue("scenarios", "look", std::to_string(s_linkStyle));
+void ScenariosPage::SetLook(int look) { // форма линий: 0 кривые, 1 ровные
+    LoadLineLook();
+    s_lineKind = std::clamp(look, 0, 1);
+    Config::SetValue("scenarios", "curve", std::to_string(s_lineKind));
     g_canvas.routeKey.clear();
 }
 void ScenariosPage::SetDrawMode(bool on) { SetDraw(on); }
@@ -2633,9 +2736,9 @@ float ScenariosPage::Visibility() { return g_anim; }
 void ScenariosPage::Draw(ImVec2 screen, float top, float dt) {
     g_anim += ((g_open ? 1.0f : 0.0f) - g_anim) * Theme::Ease(dt, g_open ? 13.0f : 24.0f); // старая страница исчезает сразу, не наезжая на новую
     if (g_anim < 0.04f) return;
-    const float ease = 1.0f - std::pow(1.0f - g_anim, 3.0f);
+    const float ease = Theme::PageAlpha(g_anim, g_open);
 
-    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_open, g_anim, screen.x), top)); // правее панели вкладок
+    ImGui::SetNextWindowPos(ImVec2(Theme::railWidth + Theme::PageShift(g_slide, g_open, g_anim, screen.x), top)); // правее панели вкладок
     ImGui::SetNextWindowSize(ImVec2(screen.x - Theme::railWidth, screen.y - top));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ease);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -2655,11 +2758,16 @@ void ScenariosPage::Draw(ImVec2 screen, float top, float dt) {
     const float margin = Px(16);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     // шапка в одну строку: заголовок, островок инструментов, закрыть — холсту достаётся вся высота
+    if (Theme::Aurora()) { // минимализм: заголовок как в настройках — 26 px
+        dl->AddText(Theme::semibold, Px(26), ImVec2(origin.x + margin + Px(4), origin.y + margin + Px(24) - Px(26) * 0.6f), Theme::kInk, Lang::Tr("Сценарии"));
+        g_titleW = Theme::semibold->CalcTextSizeA(Px(26), FLT_MAX, 0.0f, Lang::Tr("Сценарии")).x + Px(24);
+    } else {
     Widgets::Text(dl, Theme::hero, ImVec2(origin.x + margin + Px(4), origin.y + margin + Px(24) - Theme::hero->LegacySize * 0.55f), Theme::kInk, "Сценарии");
     g_titleW = Widgets::TextSize(Theme::hero, Lang::Tr("Сценарии")).x + Px(28);
+    }
     if (ImGui::IsMouseHoveringRect(ImVec2(origin.x + margin, origin.y + margin), ImVec2(origin.x + margin + g_titleW, origin.y + margin + Px(48))))
-        ImGui::SetTooltip("%s", Lang::Tr("скажи фразу — и Аня выполнит блоки по стрелкам"));
-    if (Widgets::IconButton("##scenariosClose", ImVec2(origin.x + size.x - margin - Px(40), origin.y + margin + Px(4)), Px(40), Icon::Close)) Close();
+        Widgets::Tooltip("%s", Lang::Tr("скажи фразу — и Аня выполнит блоки по стрелкам"));
+    if (Widgets::IconButton("##scenariosClose", ImVec2(origin.x + size.x - margin - Px(40), origin.y + margin + Px(4)), Px(40), Icon::Close, false, !Theme::Aurora())) Close(); // минимализм: подложка только под мышкой
     DrawEditor(ImVec2(origin.x + margin, origin.y + margin), ImVec2(origin.x + size.x - margin, origin.y + size.y - margin));
 
     ImGui::End();

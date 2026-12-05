@@ -2,11 +2,12 @@
 
 #include "Platform.h"
 
+#include <atomic>
 #include <mutex>
 
 AppState g_app;
 
-Clock NowMs() { return GetTickCount64(); }
+Clock NowMs() { return Os::TickMs(); }
 
 // ---------------------------------------------------------------------
 namespace {
@@ -17,6 +18,7 @@ namespace {
     std::mutex g_chatMutex;
     std::vector<ChatMessage> g_chat;
     constexpr size_t kChatLimit = 200;
+    std::atomic<unsigned> g_chatVersion{ 1 };
 
     std::mutex g_conversationMutex;
     std::vector<ConversationMessage> g_conversation;
@@ -41,17 +43,18 @@ size_t Chat::Add(Role role, const std::string& text) {
     std::lock_guard lock(g_chatMutex);
     if (g_chat.size() >= kChatLimit) g_chat.erase(g_chat.begin(), g_chat.begin() + kChatLimit / 4);
     g_chat.push_back({ role, text });
+    ++g_chatVersion;
     return g_chat.size() - 1;
 }
 
 void Chat::Update(size_t index, const std::string& text) {
     std::lock_guard lock(g_chatMutex);
-    if (index < g_chat.size()) g_chat[index].text = text;
+    if (index < g_chat.size()) { g_chat[index].text = text; ++g_chatVersion; }
 }
 
 void Chat::Update(size_t index, Role role, const std::string& text) {
     std::lock_guard lock(g_chatMutex);
-    if (index < g_chat.size()) g_chat[index] = { role, text };
+    if (index < g_chat.size()) { g_chat[index] = { role, text }; ++g_chatVersion; }
 }
 
 std::vector<ChatMessage> Chat::Snapshot() {
@@ -62,7 +65,10 @@ std::vector<ChatMessage> Chat::Snapshot() {
 void Chat::Clear() {
     std::lock_guard lock(g_chatMutex);
     g_chat.clear();
+    ++g_chatVersion;
 }
+
+unsigned Chat::Version() { return g_chatVersion.load(); }
 
 // ---------------------------------------------------------------------
 void Conversation::Push(const char* role, const std::string& content) {

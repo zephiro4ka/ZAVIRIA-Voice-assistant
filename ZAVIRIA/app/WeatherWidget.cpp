@@ -275,66 +275,76 @@ namespace {
         }
     }
 
-    ImVec2 MiniSize() { return ImVec2(Px(kMiniCell * 4 + kPad * 2), Px(kPad * 2 + kHeader + kLine + 8 + kMiniCellHeight)); }
+    ImVec2 MiniSize() { return ImVec2(Px(230), Px(kPad * 2) + Theme::semibold->LegacySize * 2 + Px(62)); } // свёрнутая — в стиле W1: город, температура курсивом, «ощущается»
 
     void DrawMini(ImDrawList* dl, const Weather::Today& w, ImVec2 p, float a) {
-        const float width = MiniSize().x - Px(kPad * 2);
-        const float y = p.y + DrawHeader(dl, w, p, width, a) + Px(8);
-        for (size_t i = 0; i < w.around.size(); ++i) {
-            const auto& h = w.around[i];
-            DrawHour(dl, h, ImVec2(p.x + i * Px(kMiniCell), y), ImVec2(Px(kMiniCell - 4), Px(kMiniCellHeight)), h.hour == w.currentHour,
-                h.hour == (w.currentHour + 23) % 24, false, a);
-        }
+        const float width = MiniSize().x - Px(kPad * 2), lineH = Theme::semibold->LegacySize;
+        (void)&DrawHeader; (void)&DrawHour;
+        const std::string desc = Description(w);
+        const float dw = Widgets::TextSize(Theme::semibold, desc.c_str()).x;
+        Widgets::Text(dl, Theme::semibold, ImVec2(p.x + width - dw, p.y), Fade(Theme::kInkMuted, a), desc.c_str());
+        DrawSky(dl, w.sky, w.night, ImVec2(p.x + width - dw - Px(13), p.y + lineH * 0.5f), Px(17), a);
+        const std::string city = Fit(Theme::semibold, Lang::IsEnglish() ? Lang::Latin(w.city) : w.city, width - dw - Px(34));
+        Widgets::Text(dl, Theme::semibold, ImVec2(p.x, p.y), Fade(Theme::kInkSoft, a), city.c_str());
+        std::string num = Temp(w.temperature);
+        if (const size_t deg = num.find("°"); deg != std::string::npos) num.erase(deg);
+        ImFont* f = Theme::nameFont ? Theme::nameFont : Theme::hero;
+        const float big = Px(48), ty = p.y + lineH + Px(4);
+        dl->AddText(f, big, ImVec2(p.x - Px(2), ty), Fade(Theme::kInk, a), num.c_str());
+        const float nw = f->CalcTextSizeA(big, FLT_MAX, 0.0f, num.c_str()).x;
+        Widgets::Text(dl, Theme::title, ImVec2(p.x - Px(2) + nw + Px(3), ty + big * 0.18f), Fade(Theme::kInk, a), "°");
+        char line[96];
+        sprintf_s(line, Lang::Tr("ощущается как %s"), Temp(w.feelsLike).c_str());
+        Widgets::Text(dl, Theme::semibold, ImVec2(p.x, ty + big * 1.12f), Fade(Theme::kInkMuted, a), Fit(Theme::semibold, line, width).c_str());
     }
 
-    // ------------------------------------------------------------ раскрытый вид
-    // Сверху вниз: город и солнце, сейчас, совет, три плитки, лента часов, дни.
-    // Не хватает высоты окна — дней меньше, совсем тесно — без ленты часов
-    constexpr float kFullWidth = 380, kFullPad = 16, kTile = 52, kHourCell = 92, kDayRow = 30, kGap = 10;
-    constexpr int kHours = 6;
+    // ------------------------------------------------------------ раскрытый вид (W1 «кинокадр», его выбор)
+    // Сверху вниз: город слева и погода словами справа; крупная температура курсивом (как имя помощницы)
+    // и «ощущается как …, вечером до …»; часы строкой (сейчас — белая выпуклая плитка); дни тонкими полосками
+    // от ледяного голубого к золоту. Не хватает высоты — дней меньше, совсем тесно — без часов.
+    constexpr float kFullWidth = 390, kFullPad = 18, kHourCell = 50, kDayRow = 26, kGap = 12;
+    constexpr int kHours = 5;
 
     struct FullLayout {
         float width = 0, height = 0;
-        float top = 0, hero = 0;     // строка города, блок «сейчас»
-        std::vector<std::string> advice;
+        float top = 0, hero = 0;
+        std::vector<std::string> advice; // не показывается (вид W1)
         bool hours = true;
         int days = 0;
     };
 
-    float DayRow() { return std::max(Px(kDayRow), Theme::semibold->LegacySize + Px(12)); }
+    float DayRow() { return std::max(Px(kDayRow), Theme::semibold->LegacySize + Px(10)); }
+    float HeroSize() { return Px(54); }
 
     FullLayout Layout(const Weather::Today& w, float maxHeight) {
         FullLayout l;
         l.width = Px(kFullWidth);
-        const float inner = l.width - Px(kFullPad * 2);
         l.top = std::max(Px(18), Theme::semibold->LegacySize + Px(4));
-        l.hero = std::max(Px(56), Theme::hero->LegacySize + Px(14));
-        if (!w.advice.empty()) l.advice = Wrap(Theme::body, Lang::Tr(w.advice.c_str()), inner, 2);
-        float h = Px(kFullPad * 2) + l.top + Px(8) + l.hero + Px(kGap) + Px(kTile);
-        if (!l.advice.empty()) h += l.advice.size() * Theme::body->LegacySize * 1.3f + Px(kGap);
+        l.hero = HeroSize() * 1.12f + Theme::semibold->LegacySize + Px(6);
+        float h = Px(kFullPad * 2) + l.top + Px(4) + l.hero;
         const float hours = Px(kGap + kHourCell);
         l.hours = h + hours <= maxHeight && !w.next.empty();
         if (l.hours) h += hours;
         const int fit = static_cast<int>((maxHeight - h - Px(kGap)) / DayRow());
-        l.days = std::clamp(fit, 0, static_cast<int>(w.week.size()));
+        l.days = std::clamp(fit, 0, std::min(4, static_cast<int>(w.week.size())));
         if (l.days > 0) h += Px(kGap) + l.days * DayRow();
         l.height = h;
         return l;
     }
 
-    void DrawTile(ImDrawList* dl, ImVec2 a, ImVec2 b, int icon, const char* caption, const std::string& value, float alpha) {
-        Theme::Plate(dl, a, b, Fade(Theme::Surface(), 0.7f * alpha), Px(12));
-        const ImU32 muted = Fade(Theme::kInkMuted, alpha);
-        const float s = Px(13), pad = Px(10), cy = a.y + Px(8) + Theme::semibold->LegacySize * 0.5f;
-        const ImVec2 ic(a.x + pad + s * 0.5f, cy);
-        if (icon == 0) WindIcon(dl, ic, s, muted);
-        else if (icon == 1) DropIcon(dl, ic, s, muted);
-        else UmbrellaIcon(dl, ic, s, muted);
-        const float textX = a.x + pad + s + Px(6), room = b.x - textX - pad;
-        Widgets::Text(dl, Theme::semibold, ImVec2(textX, cy - Theme::semibold->LegacySize * 0.5f), muted, Fit(Theme::semibold, Lang::Tr(caption), room).c_str());
-        Widgets::Text(dl, Theme::title, ImVec2(a.x + pad, b.y - Theme::title->LegacySize - Px(7)), Fade(Theme::kInk, alpha),
-                      Fit(Theme::title, value, b.x - a.x - pad * 2).c_str());
+    // выбранная плитка — как у кнопок приложения: выпуклая, в тёмной теме белая, в светлой чёрная
+    void RaisedTile(ImDrawList* dl, ImVec2 a, ImVec2 b, float r, float alpha) {
+        const bool light = Theme::Light() || Theme::Paper();
+        for (int i = 3; i >= 1; --i) {
+            const float g = Px(2.0f) * i;
+            dl->AddRectFilled(ImVec2(a.x - g * 0.5f, a.y + Px(3) - g * 0.3f), ImVec2(b.x + g * 0.5f, b.y + Px(3) + g), IM_COL32(0, 0, 0, static_cast<int>((light ? 12 : 34) * alpha / i)), r + g);
+        }
+        const Theme::Color top = light ? Theme::Color{ 66, 58, 72 } : Theme::Color{ 252, 249, 253 }, bottom = light ? Theme::Color{ 22, 18, 26 } : Theme::Color{ 222, 214, 228 };
+        const int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(a, b, IM_COL32_WHITE, r);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), top.WithAlpha(alpha), bottom.WithAlpha(alpha));
     }
+    ImU32 RaisedInk(float alpha) { return (Theme::Light() || Theme::Paper()) ? Fade(IM_COL32(255, 255, 255, 255), alpha) : Fade(IM_COL32(27, 23, 29, 255), alpha); }
 
     void DrawFull(ImDrawList* dl, const Weather::Today& w, const FullLayout& l, ImVec2 p, float a) {
         const float width = l.width - Px(kFullPad * 2);
@@ -342,117 +352,87 @@ namespace {
         const float lineH = Theme::semibold->LegacySize;
         float y = p.y;
 
-        // город слева, восход и закат справа
+        // город слева, погода словами справа (со значком)
         {
-            const float cy = y + l.top * 0.5f, s = Px(15);
-            float right = p.x + width;
-            auto sunTime = [&](const std::string& time, bool rise) {
-                if (time.empty()) return;
-                right -= Widgets::TextSize(Theme::semibold, time.c_str()).x;
-                Widgets::Text(dl, Theme::semibold, ImVec2(right, cy - lineH * 0.5f), muted, time.c_str());
-                right -= Px(5) + s * 0.5f;
-                SunEdge(dl, ImVec2(right, cy), s, rise, muted);
-                right -= s * 0.5f + Px(12);
-            };
-            sunTime(w.sunset, false);
-            sunTime(w.sunrise, true);
-            Pin(dl, ImVec2(p.x + s * 0.4f, cy), s, soft);
-            const std::string city = Fit(Theme::semibold, Lang::IsEnglish() ? Lang::Latin(w.city) : w.city, right - p.x - s - Px(6));
-            Widgets::Text(dl, Theme::semibold, ImVec2(p.x + s + Px(4), cy - lineH * 0.5f), soft, city.c_str());
-            y += l.top + Px(8);
+            const float cy = y + l.top * 0.5f;
+            const std::string city = Lang::IsEnglish() ? Lang::Latin(w.city) : w.city;
+            const std::string desc = Description(w);
+            const float dw = Widgets::TextSize(Theme::semibold, desc.c_str()).x;
+            Widgets::Text(dl, Theme::semibold, ImVec2(p.x + width - dw, cy - lineH * 0.5f), muted, desc.c_str());
+            DrawSky(dl, w.sky, w.night, ImVec2(p.x + width - dw - Px(14), cy), Px(18), a);
+            Widgets::Text(dl, Theme::semibold, ImVec2(p.x, cy - lineH * 0.5f), soft, Fit(Theme::semibold, city, width - dw - Px(40)).c_str());
+            y += l.top + Px(4);
         }
 
-        // сейчас: значок, температура, описание и «ощущается»
+        // крупная температура курсивом и строка «ощущается как …, вечером до …»
         {
-            const float icon = Px(54);
-            DrawSky(dl, w.sky, w.night, ImVec2(p.x + icon * 0.5f, y + l.hero * 0.5f), icon, a);
             const std::string temp = Temp(w.temperature);
-            const float tx = p.x + icon + Px(8), tw = Widgets::TextSize(Theme::hero, temp.c_str()).x;
-            Widgets::Text(dl, Theme::hero, ImVec2(tx, y + (l.hero - Theme::hero->LegacySize) * 0.5f), ink, temp.c_str());
-            const float cx = tx + tw + Px(14), room = p.x + width - cx;
-            const float block = Theme::title->LegacySize + Px(4) + lineH, top = y + (l.hero - block) * 0.5f;
-            Widgets::Text(dl, Theme::title, ImVec2(cx, top), ink, Fit(Theme::title, Description(w), room).c_str());
-            const float low = w.week.empty() ? w.low : w.week.front().low, high = w.week.empty() ? w.high : w.week.front().high;
+            ImFont* f = Theme::nameFont ? Theme::nameFont : Theme::hero;
+            std::string num = temp; // число — курсивом, знак градуса — отдельно и вплотную (в курсивном шрифте его нет)
+            if (const size_t deg = num.find("°"); deg != std::string::npos) num.erase(deg);
+            dl->AddText(f, HeroSize(), ImVec2(p.x - Px(2), y), ink, num.c_str());
+            const float nw = f->CalcTextSizeA(HeroSize(), FLT_MAX, 0.0f, num.c_str()).x;
+            Widgets::Text(dl, Theme::title, ImVec2(p.x - Px(2) + nw + Px(3), y + HeroSize() * 0.18f), ink, "°");
+            float evening = w.temperature;
+            for (int i = 0; i < kHours && i < static_cast<int>(w.next.size()); ++i) evening = w.next[i].temperature; // последний час ленты
             char line[160];
-            sprintf_s(line, Lang::Tr("ощущается как %s · %s…%s"), Temp(w.feelsLike).c_str(), Temp(low).c_str(), Temp(high).c_str());
-            Widgets::Text(dl, Theme::semibold, ImVec2(cx, top + Theme::title->LegacySize + Px(4)), muted, Fit(Theme::semibold, line, room).c_str());
-            y += l.hero + Px(kGap);
+            sprintf_s(line, Lang::Tr("ощущается как %s, к %d:00 — %s"), Temp(w.feelsLike).c_str(),
+                      w.next.empty() ? 0 : w.next[std::min(kHours, static_cast<int>(w.next.size())) - 1].hour, Temp(evening).c_str());
+            Widgets::Text(dl, Theme::semibold, ImVec2(p.x, y + HeroSize() * 1.12f), muted, Fit(Theme::semibold, line, width).c_str());
+            y += l.hero;
         }
 
-        // совет
-        for (const auto& text : l.advice) {
-            Widgets::Text(dl, Theme::body, ImVec2(p.x, y), soft, text.c_str());
-            y += Theme::body->LegacySize * 1.3f;
-        }
-        if (!l.advice.empty()) y += Px(kGap);
-
-        // три плитки
-        {
-            const float gap = Px(8), tile = (width - gap * 2) / 3.0f;
-            char text[64];
-            sprintf_s(text, "%d %s %s", static_cast<int>(std::lround(w.wind)), Lang::Tr("км/ч"), Compass(w.windFrom));
-            DrawTile(dl, ImVec2(p.x, y), ImVec2(p.x + tile, y + Px(kTile)), 0, "ветер", text, a);
-            sprintf_s(text, "%d%%", w.humidity);
-            DrawTile(dl, ImVec2(p.x + tile + gap, y), ImVec2(p.x + tile * 2 + gap, y + Px(kTile)), 1, "влажность", text, a);
-            const std::string rain = Decimal(w.rainToday) + " " + Lang::Tr("мм");
-            DrawTile(dl, ImVec2(p.x + (tile + gap) * 2, y), ImVec2(p.x + width, y + Px(kTile)), 2, "осадки", rain, a);
-            y += Px(kTile);
-        }
-
-        // лента часов: сейчас и дальше
+        // часы строкой: время и температура, «сейчас» — выпуклой плиткой
         if (l.hours) {
             y += Px(kGap);
             const float cell = width / kHours;
-            for (int i = 0; i < kHours && i < static_cast<int>(w.next.size()); ++i)
-                DrawHour(dl, w.next[i], ImVec2(p.x + i * cell, y), ImVec2(cell - Px(4), Px(kHourCell)), i == 0, false, true, a);
+            for (int i = 0; i < kHours && i < static_cast<int>(w.next.size()); ++i) {
+                const Weather::HourView& h = w.next[i];
+                const ImVec2 ca(p.x + i * cell + Px(3), y), cb(p.x + (i + 1) * cell - Px(3), y + Px(kHourCell));
+                if (i == 0) RaisedTile(dl, ca, cb, Px(12), a);
+                char top[16];
+                if (i == 0) snprintf(top, sizeof(top), "%s", Lang::Tr("сейчас"));
+                else snprintf(top, sizeof(top), "%d:00", h.hour);
+                const std::string t = Temp(h.temperature);
+                const ImU32 c1 = i == 0 ? RaisedInk(a) : muted, c2 = i == 0 ? RaisedInk(a) : ink;
+                const float w1 = Widgets::TextSize(Theme::semibold, top).x, w2 = Widgets::TextSize(Theme::semibold, t.c_str()).x;
+                const float mid = (ca.x + cb.x) * 0.5f;
+                Widgets::Text(dl, Theme::semibold, ImVec2(mid - w1 * 0.5f, ca.y + Px(7)), c1, top);
+                Widgets::Text(dl, Theme::semibold, ImVec2(mid - w2 * 0.5f, cb.y - lineH - Px(7)), c2, t.c_str());
+            }
             y += Px(kHourCell);
         }
 
-        // дни: имя, значок, минимум, полоска на шкале недели, максимум, осадки
+        // дни: имя, минимум, тонкая полоска от голубого к золоту на шкале недели, максимум
         if (l.days > 0) {
             y += Px(kGap);
-            static const char* kDays[] = { "Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб" };
+            static const char* kDays[] = { "вс", "пн", "вт", "ср", "чт", "пт", "сб" };
             float weekLow = 1e9f, weekHigh = -1e9f;
-            bool anyRain = false;
-            for (int i = 0; i < l.days; ++i) {
-                weekLow = std::min(weekLow, w.week[i].low), weekHigh = std::max(weekHigh, w.week[i].high);
-                anyRain |= w.week[i].rain >= 0.1f;
-            }
+            for (int i = 0; i < l.days; ++i) weekLow = std::min(weekLow, w.week[i].low), weekHigh = std::max(weekHigh, w.week[i].high);
             const float span = std::max(weekHigh - weekLow, 1.0f), row = DayRow();
-            const float nameW = std::max(Widgets::TextSize(Theme::semibold, Lang::Tr("Сегодня")).x, Px(30)) + Px(10);
+            const float nameW = std::max(Widgets::TextSize(Theme::semibold, Lang::Tr("сегодня")).x, Px(30)) + Px(12);
             const float tempW = Widgets::TextSize(Theme::semibold, "-00°").x;
-            const float rainW = anyRain ? Widgets::TextSize(Theme::semibold, (Decimal(88.8f) + " " + Lang::Tr("мм")).c_str()).x + Px(10) : 0.0f;
-            const float pad = Px(8), iconX = p.x + pad + nameW + Px(11);
-            const float lowRight = iconX + Px(20) + tempW;
-            const float barA = lowRight + Px(8), barB = p.x + width - pad - rainW - tempW - Px(8);
+            const float barA = p.x + nameW + tempW + Px(10), barB = p.x + width - tempW - Px(10);
+            const Theme::Color ice{ 159, 195, 230 }, gold{ 232, 197, 138 };
             for (int i = 0; i < l.days; ++i) {
                 const Weather::DayView& d = w.week[i];
-                const float top = y + i * row, cy = top + row * 0.5f, ty = cy - lineH * 0.5f;
-                if (i == 0) Theme::Pick(dl, ImVec2(p.x, top + Px(1)), ImVec2(p.x + width, top + row - Px(1)), Px(10), a, true);
-                Widgets::Text(dl, Theme::semibold, ImVec2(p.x + pad, ty), i == 0 ? ink : soft, Lang::Tr(i == 0 ? "Сегодня" : kDays[d.weekday]));
-                DrawSky(dl, d.sky, false, ImVec2(iconX, cy), Px(22), a);
+                const float cy = y + i * row + row * 0.5f, ty = cy - lineH * 0.5f;
+                Widgets::Text(dl, Theme::semibold, ImVec2(p.x, ty), i == 0 ? ink : soft, Lang::Tr(i == 0 ? "сегодня" : kDays[d.weekday]));
                 const std::string lo = Temp(d.low), hi = Temp(d.high);
-                Widgets::Text(dl, Theme::semibold, ImVec2(lowRight - Widgets::TextSize(Theme::semibold, lo.c_str()).x, ty), muted, lo.c_str());
-                Widgets::Text(dl, Theme::semibold, ImVec2(barB + Px(8), ty), ink, hi.c_str());
+                Widgets::Text(dl, Theme::semibold, ImVec2(barA - Px(10) - Widgets::TextSize(Theme::semibold, lo.c_str()).x, ty), muted, lo.c_str());
+                Widgets::Text(dl, Theme::semibold, ImVec2(barB + Px(10), ty), ink, hi.c_str());
                 if (barB - barA > Px(20)) {
-                    const float bh = Px(5);
-                    dl->AddRectFilled(ImVec2(barA, cy - bh * 0.5f), ImVec2(barB, cy + bh * 0.5f), Fade(Theme::Overlay(28), a), bh);
+                    const float bh = Px(3);
+                    dl->AddRectFilled(ImVec2(barA, cy - bh * 0.5f), ImVec2(barB, cy + bh * 0.5f), Fade(Theme::Overlay(22), a), bh);
                     const float x0 = barA + (barB - barA) * (d.low - weekLow) / span;
                     const float x1 = std::max(x0 + bh, barA + (barB - barA) * (d.high - weekLow) / span);
                     const int start = dl->VtxBuffer.Size;
                     dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(x1, cy + bh * 0.5f), IM_COL32_WHITE, bh);
-                    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, start, dl->VtxBuffer.Size, ImVec2(x0, cy), ImVec2(x1, cy),
-                                                                  TempColor(d.low).WithAlpha(a), TempColor(d.high).WithAlpha(a));
+                    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, start, dl->VtxBuffer.Size, ImVec2(x0, cy), ImVec2(x1, cy), ice.WithAlpha(a), gold.WithAlpha(a));
                     if (i == 0) { // где мы сейчас на сегодняшней полоске
                         const float now = std::clamp(barA + (barB - barA) * (w.temperature - weekLow) / span, x0, x1);
-                        dl->AddCircleFilled(ImVec2(now, cy), bh * 0.95f, ink, 14);
-                        dl->AddCircle(ImVec2(now, cy), bh * 0.95f, Fade(Theme::SurfaceSolid(), a), 14, Px(1.5f));
+                        dl->AddCircleFilled(ImVec2(now, cy), Px(3.5f), ink, 14);
                     }
-                }
-                if (d.rain >= 0.1f) {
-                    const std::string rain = Decimal(d.rain) + " " + Lang::Tr("мм");
-                    const float rw = Widgets::TextSize(Theme::semibold, rain.c_str()).x;
-                    Widgets::Text(dl, Theme::semibold, ImVec2(p.x + width - pad - rw, ty), Fade(RainBlue(), a), rain.c_str());
                 }
             }
         }
@@ -461,12 +441,23 @@ namespace {
 
 float WeatherWidget::MiniWidth() { return MiniSize().x; }
 
+void WeatherWidget::SkyIcon(ImDrawList* dl, Weather::Sky sky, bool night, ImVec2 c, float s, float a) { DrawSky(dl, sky, night, c, s, a); }
+
 namespace { ImVec2 g_boundsMin, g_boundsMax; }
 void WeatherWidget::Bounds(ImVec2& min, ImVec2& max) { min = g_boundsMin, max = g_boundsMax; }
 
+static ImVec2 g_fullMin, g_fullMax;
+static bool g_force = false;
+static float g_forceBottom = 0;
+void WeatherWidget::ForceOpen(bool open, float maxBottom) { g_force = open; g_forceBottom = maxBottom; } // весь прямоугольник (и раскрытый) — для плотной подложки в «таблетках»
+void WeatherWidget::FullBounds(ImVec2& a, ImVec2& b) { a = g_fullMin; b = g_fullMax; }
+
 void WeatherWidget::Draw(ImDrawList* dl, float left, float centerY, float top, float bottom, bool hover, float dt) {
     const Weather::Today w = Weather::Snapshot();
-    const float screenBottom = ImGui::GetIO().DisplaySize.y - Px(12);
+    static int s_lastFrame = -10; // не рисовали несколько кадров (мышь ушла, карточку убрали) — снова начинаем свёрнутой
+    if (ImGui::GetFrameCount() - s_lastFrame > 2) g_open = 0.0f;
+    s_lastFrame = ImGui::GetFrameCount();
+    const float screenBottom = g_force && g_forceBottom > 0 ? g_forceBottom : bottom; // раскрытая — тоже не ниже поля ввода: лишние строки уходят
     const FullLayout layout = Layout(w, screenBottom - top);
     const ImVec2 mini = MiniSize(), full(layout.width, std::max(layout.height, mini.y));
     const float ease = g_open * g_open * (3.0f - 2.0f * g_open); // плавный старт и финиш
@@ -477,12 +468,14 @@ void WeatherWidget::Draw(ImDrawList* dl, float left, float centerY, float top, f
     float y = centerY - size.y * 0.5f;
     y = std::max(top, std::min(y, (g_open > 0.01f ? screenBottom : bottom) - size.y));
     const ImVec2 min(left, y), max(left + size.x, y + size.y);
+    g_fullMin = min, g_fullMax = max;
     g_boundsMin = min, g_boundsMax = ImVec2(left + mini.x, y + (w.ready ? mini.y : size.y));
 
-    const bool hovered = hover && w.ready && ImGui::IsMouseHoveringRect(min, max, false);
+    const bool hovered = w.ready && (g_force || (hover && ImGui::IsMouseHoveringRect(min, max, false)));
     g_open += ((hovered ? 1.0f : 0.0f) - g_open) * Theme::Ease(dt, 6.2f);
 
-    Theme::Plate(dl, min, max, Theme::Surface(0.82f + 0.18f * ease), Px(20), ease);
+    if (ease > 0.01f) Theme::Plate(dl, min, max, Fade(Theme::Surface(0.82f + 0.18f * ease), ease), Px(20), ease); // «минимализм»: свёрнутая погода — без подложки
+    if (ease < 0.99f) dl->AddRect(min, max, Theme::Overlay(static_cast<int>(26 * (1.0f - ease))), Px(20), 0, Px(1)); // тонкое очертание
 
     dl->PushClipRect(min, max, true);
     if (!w.ready) {

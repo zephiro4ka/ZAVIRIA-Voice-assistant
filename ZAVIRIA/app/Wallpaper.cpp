@@ -1,7 +1,6 @@
 #include "Wallpaper.h"
 
 #include "Com.h"
-#include "Graphics.h"
 #include "Log.h"
 #include "Platform.h"
 #include "Settings.h"
@@ -16,10 +15,29 @@
 #include <thread>
 #include <vector>
 
+namespace {
+    void RgbToHsv(float r, float g, float b, float& h, float& s, float& v) {
+        const float mx = std::max({ r, g, b }), mn = std::min({ r, g, b }), d = mx - mn;
+        v = mx; s = mx > 0 ? d / mx : 0; h = 0;
+        if (d <= 1e-6f) return;
+        if (mx == r) h = (g - b) / d + (g < b ? 6.0f : 0.0f);
+        else if (mx == g) h = (b - r) / d + 2.0f;
+        else h = (r - g) / d + 4.0f;
+        h /= 6.0f;
+    }
+    void HsvToRgb(float h, float s, float v, float& r, float& g, float& b) {
+        const float f6 = h * 6.0f; const int i = static_cast<int>(std::floor(f6)) % 6; const float f = f6 - std::floor(f6);
+        const float p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
+        switch (i < 0 ? i + 6 : i) { case 0: r = v, g = t, b = p; break; case 1: r = q, g = v, b = p; break; case 2: r = p, g = v, b = t; break;
+                                   case 3: r = p, g = q, b = v; break; case 4: r = t, g = p, b = v; break; default: r = v, g = p, b = q; }
+    }
+}
+
+
 #pragma comment(lib, "windowscodecs.lib")
 
 namespace {
-    ID3D11ShaderResourceView* g_texture = nullptr;
+    std::string g_path; // загруженная картинка: рисует QML (Image по пути)
     int g_width = 0, g_height = 0;
     Wallpaper::Colors g_colors{ { 180, 160, 250 }, { 28, 16, 48 } };
 
@@ -73,7 +91,7 @@ namespace {
                 avg[0] += r, avg[1] += g, avg[2] += b;
                 ++samples;
                 float hue = 0, sat = 0, val = 0;
-                ImGui::ColorConvertRGBtoHSV(r, g, b, hue, sat, val);
+                RgbToHsv(r, g, b, hue, sat, val);
                 if (!(hue >= 0.0f && hue <= 1.0f)) continue; // защита от «не числа»
                 const double score = sat * sat * val; // серое и тёмное почти не считается
                 const int bin = std::clamp(static_cast<int>(hue * kBins), 0, kBins - 1);
@@ -85,8 +103,8 @@ namespace {
         if (weight[best] > 0.001) {
             float r = static_cast<float>(sum[best][0] / weight[best]), g = static_cast<float>(sum[best][1] / weight[best]), b = static_cast<float>(sum[best][2] / weight[best]);
             float hue, sat, val;
-            ImGui::ColorConvertRGBtoHSV(r, g, b, hue, sat, val);
-            ImGui::ColorConvertHSVtoRGB(hue, std::clamp(sat, 0.45f, 0.75f), std::max(val, 0.85f), r, g, b); // любимый цвет — светлый и сочный
+            RgbToHsv(r, g, b, hue, sat, val);
+            HsvToRgb(hue, std::clamp(sat, 0.45f, 0.75f), std::max(val, 0.85f), r, g, b); // любимый цвет — светлый и сочный
             c.accent = { r * 255, g * 255, b * 255 };
         } else {
             c.accent = { 190, 196, 206 }; // чёрно-белая картинка — серебристый
@@ -108,30 +126,19 @@ bool Wallpaper::Load(const std::string& path) {
         Log::Write("обои: не открылась картинка «" + path + "»");
         return false;
     }
-    g_texture = static_cast<ID3D11ShaderResourceView*>(Graphics::CreateTexture(pixels.data(), w, h));
+    g_path = path;
     g_width = w, g_height = h;
     g_colors = Analyze(pixels, w, h);
-    return g_texture != nullptr;
+    return true;
 }
 
 void Wallpaper::Unload() {
-    if (g_texture) g_texture->Release();
-    g_texture = nullptr;
+    g_path.clear();
     g_width = g_height = 0;
 }
 
-bool Wallpaper::Loaded() { return g_texture != nullptr; }
-
-void Wallpaper::Draw(ImDrawList* dl, ImVec2 size, float alpha) {
-    if (!g_texture || g_width <= 0 || g_height <= 0) return;
-    // «заполнить с обрезкой»: картинка закрывает всё окно без полос, лишнее — по краям
-    const float screen = size.x / std::max(1.0f, size.y), image = static_cast<float>(g_width) / g_height;
-    ImVec2 uv0(0, 0), uv1(1, 1);
-    if (image > screen) { const float cut = (1.0f - screen / image) * 0.5f; uv0.x = cut; uv1.x = 1.0f - cut; }
-    else { const float cut = (1.0f - image / screen) * 0.5f; uv0.y = cut; uv1.y = 1.0f - cut; }
-    dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_texture))), ImVec2(0, 0), size, uv0, uv1,
-        IM_COL32(255, 255, 255, static_cast<int>(255 * std::clamp(alpha, 0.0f, 1.0f))));
-}
+bool Wallpaper::Loaded() { return !g_path.empty(); }
+std::string Wallpaper::Path() { return g_path; }
 
 Wallpaper::Colors Wallpaper::Suggested() { return g_colors; }
 float Wallpaper::Brightness() { return g_brightness; }
@@ -181,7 +188,7 @@ void Wallpaper::PickAsync() {
             dialog->SetTitle(L"Обои для Ани");
             Com<IShellItem> item;
             PWSTR path = nullptr;
-            if (SUCCEEDED(dialog->Show(FindWindowW(L"AnyaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
+            if (SUCCEEDED(dialog->Show(FindWindowW(L"ZaviriaWindow", nullptr))) && SUCCEEDED(dialog->GetResult(&item)) &&
                 SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
                 chosen = Text::ToUtf8(path);
                 CoTaskMemFree(path);

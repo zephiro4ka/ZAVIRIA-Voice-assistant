@@ -25,9 +25,9 @@ namespace {
     std::atomic<bool> g_reload{ true };
     const long long g_startedAt = static_cast<long long>(std::time(nullptr));
 
-    struct Options { bool enabled = false, music = true, video = true; std::string appId, image = "anya"; };
+    struct Options { bool enabled = false, music = true, video = true; std::string appId, image = "zaviria"; };
 
-    // Какая картинка есть у приложения: «anya», если загружена под этим именем, иначе первая загруженная
+    // Какая картинка есть у приложения: «zaviria», если загружена под этим именем, иначе первая загруженная
     std::string PickImage(const std::string& appId) {
         const std::string body = Http::HttpsGet(L"discord.com", L"/api/v10/oauth2/applications/" + Text::ToWide(appId) + L"/assets", 8000);
         const json assets = json::parse(body, nullptr, false);
@@ -39,11 +39,11 @@ namespace {
                 Log::Write("discord: значок приложения");
                 return url;
             }
-            return "anya";
+            return "zaviria";
         }
         for (const auto& a : assets)
-            if (a.value("name", "") == "anya") return "anya";
-        const std::string first = assets.front().value("name", "anya");
+            if (a.value("name", "") == "zaviria") return "zaviria";
+        const std::string first = assets.front().value("name", "zaviria");
         Log::Write("discord: картинка «" + first + "»");
         return first;
     }

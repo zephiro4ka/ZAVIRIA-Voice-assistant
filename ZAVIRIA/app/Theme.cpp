@@ -18,7 +18,10 @@ ImFont* Theme::hero = nullptr;
 ImFont* Theme::plain = nullptr;
 ImFont* Theme::title = nullptr;
 ImFont* Theme::poster = nullptr;
+ImFont* Theme::nameFont = nullptr;
 ImFont* Theme::mono = nullptr;
+ImFont* Theme::num = nullptr;
+ImFont* Theme::ui = nullptr;
 ImU32 Theme::kInk = IM_COL32(244, 239, 250, 255);
 ImU32 Theme::kInkSoft = IM_COL32(244, 239, 250, 170);
 ImU32 Theme::kInkMuted = IM_COL32(244, 239, 250, 110);
@@ -98,7 +101,25 @@ namespace {
         g_cozyPattern = std::atoi(Config::Value("cozy", "pattern", "0").c_str());
         g_cozyDark = Config::Value("cozy", "dark", "0") == "1";
         g_mode = std::clamp(std::atoi(Config::Value("look", "mode", "0").c_str()), 0, 2);
-        g_atmosphere = std::clamp(std::atoi(Config::Value("look", "atmosphere", "0").c_str()), 0, Theme::kAtmospheres - 1);
+        g_atmosphere = std::clamp(std::atoi(Config::Value("look", "atmosphere", "0").c_str()), 0, Theme::kAtmospheres - 1); // новые установки — «Аврора»
+        if (Config::Value("look", "aurora_v1", "0") != "1") { // редизайн А1 (её выбор 25.11.2026): один раз включаем «Аврору» и её фон
+            Config::SetValue("look", "aurora_v1", "1");
+            g_atmosphere = Theme::kAtmosphereAurora;
+            Config::SetValue("look", "atmosphere", std::to_string(Theme::kAtmosphereAurora));
+            Config::Update([](Settings& x) { x.backdrop = Backdrop::Breath; });
+        }
+        if (Config::Value("look", "capsule_v1", "0") != "1") { // его выбор 27.11 — «капсула»: системный шрифт и фон «Свечение»
+            Config::SetValue("look", "capsule_v1", "1");
+            Config::SetValue("look", "backdrop_on", "1");
+            Config::Update([](Settings& x) { x.backdrop = Backdrop::Glow; });
+            Config::SetValue("look", "font", "0");
+            g_face = 0;
+        }
+        if (Config::Value("look", "sakura_v1", "0") != "1") { // его выбор 28.11: Пенроуз удалён, фон — сакура
+            Config::SetValue("look", "sakura_v1", "1");
+            Config::SetValue("look", "backdrop_on", "1");
+            Config::Update([](Settings& x) { x.backdrop = Backdrop::Sakura; });
+        }
         if (g_cozy && Config::Value("look", "atmo_moved", "0") != "1") { // один раз: старая тетрадь «Домашний уют» → новая атмосфера «Уют»
             Config::SetValue("look", "atmo_moved", "1");
             g_cozy = false;
@@ -107,6 +128,19 @@ namespace {
             Config::SetValue("look", "atmosphere", "2");
             if (g_cozyDark) Config::SetValue("look", "mode", "0");
         }
+        if (Config::Value("look", "themes_v2", "0") != "1") { // его выбор: тем всего две — «Основная тема» и «Свои цвета»; прежние атмосферы → основная
+            Config::SetValue("look", "themes_v2", "1");
+            if (g_atmosphere != Theme::kAtmosphereCustom && g_atmosphere != Theme::kAtmosphereAurora) {
+                g_atmosphere = Theme::kAtmosphereAurora;
+                Config::SetValue("look", "atmosphere", std::to_string(Theme::kAtmosphereAurora));
+            }
+        }
+        if (Config::Value("look", "themes_v3", "0") != "1") { // его выбор: по умолчанию — системная тема (тёмная или светлая), остальные — на выбор
+            Config::SetValue("look", "themes_v3", "1");
+            g_atmosphere = 0;
+            Config::SetValue("look", "atmosphere", "0");
+        }
+        g_cozy = false; g_cozyDark = false; // «Тетрадь с рисунками» убрана (её просьба) — вместо неё атмосфера «Домашний уют»
         g_style = std::clamp(std::atoi(Config::Value("look", "style", "0").c_str()), 0, 3);
         if (Config::Value("look", "style_v2", "0") != "1") { // старые «капли» и «стикеры» убраны — один раз на обычные
             g_style = 0;
@@ -157,6 +191,12 @@ namespace {
             ImFontConfig merge;
             merge.MergeMode = true;
             io.Fonts->AddFontFromFileTTF(symbols, size, &merge);
+        }
+        const char* emoji = "C:\\Windows\\Fonts\\seguiemj.ttf"; // эмодзи — одноцветными контурами (одежда в виджете погоды)
+        if (font && FileExists(emoji)) {
+            ImFontConfig merge;
+            merge.MergeMode = true;
+            io.Fonts->AddFontFromFileTTF(emoji, size, &merge);
         }
         return font;
     }
@@ -227,6 +267,20 @@ void Theme::Init(float dpiScale) {
     LoadFonts();
 }
 
+void Theme::FontFiles(std::string& regular, std::string& bold) {
+    ReadOptions();
+    const FontFace& chosen = kFaces[g_face == 0 && g_cozy ? kHandwriting : g_face];
+    regular = chosen.regular, bold = chosen.bold;
+    if (g_face == 0 && !g_cozy) SystemFont(regular, bold);
+    const auto full = [](std::string& f) {
+        if (f.empty()) return;
+        f = f[0] == '@' ? Text::ToUtf8(Text::ExecutableDirectory()) + "\\fonts\\" + f.substr(1)
+          : (f.find('\\') == std::string::npos && f.find(':') == std::string::npos ? std::string("C:\\Windows\\Fonts\\") + f : f);
+    };
+    full(regular);
+    full(bold);
+}
+
 void Theme::LoadFonts() {
     ImGuiIO& io = ImGui::GetIO();
     dpi = g_systemDpi * SystemTextScale() * g_fontScale / 100.0f; // весь интерфейс растёт вместе с текстом: блоки, отступы, значки
@@ -257,7 +311,13 @@ void Theme::LoadFonts() {
     if (!display) display = semibold;
     if (!hero) hero = body;
     if (!poster) poster = hero;
+    nameFont = LoadFont("@PlayfairDisplay-Italic.ttf", Px(66.0f * k)); // её выбор: изящный курсив, «чтобы бросалось в глаза»
+    if (!nameFont) nameFont = poster;
     if (!mono) mono = semibold;
+    num = LoadFont("segoeuib.ttf", Px(22.0f * k));
+    if (!num) num = semibold;
+    ui = LoadFont("segoeui.ttf", Px(15.0f * k));
+    if (!ui) ui = body;
     io.FontDefault = body;
     ApplyStyle();
 }
@@ -322,8 +382,13 @@ Theme::Atmo Theme::AtmospherePalette(int atmosphere, bool light) {
             static const Color kDark[5] = { { 212, 168, 126 }, { 226, 150, 162 }, { 160, 190, 146 }, { 186, 166, 226 }, { 150, 174, 222 } };
             const int k = std::clamp(g_cozyAccent, 0, 4);
             if (light) return { { 250, 246, 240 }, { 239, 230, 217 }, { 255, 251, 245 }, kLight[k], { 58, 44, 36 }, { 120, 84, 52 } };
-            return { { 46, 38, 33 }, { 27, 23, 21 }, { 60, 51, 45 }, kDark[k], { 242, 234, 222 }, { 8, 4, 2 } };
+            return { { 30, 25, 23 }, { 17, 14, 13 }, { 44, 38, 35 }, kDark[k], { 242, 234, 222 }, { 4, 2, 1 } }; // тёмный шоколад, не жёлтый (его просьба)
         }
+    case 5: // Аврора (редизайн А1): глубокий сине-фиолетовый, стекло и градиент логотипа
+        // «компактный минимализм»: светлая — как Telegram/Discord (почти белый нейтральный фон, чёткий тёмный текст, серые поверхности)
+        // светлая по образцу Telegram/Discord: нейтральный серо-белый фон без сиреневого, белые поверхности, почти чёрный текст, один акцент
+        if (light) return { { 242, 243, 245 }, { 236, 237, 240 }, { 253, 253, 254 }, { 88, 70, 216 }, { 30, 31, 36 }, { 16, 18, 28 } };
+        return { { 27, 19, 36 }, { 15, 11, 21 }, { 34, 27, 44 }, { 164, 139, 255 }, { 239, 234, 246 }, { 0, 0, 0 } };
     case 3: // Midnight: слива и приглушённый фиолетовый
         if (light) return { { 240, 233, 243 }, { 230, 220, 236 }, { 252, 248, 253 }, { 120, 70, 150 }, { 40, 22, 48 }, { 60, 20, 70 } };
         return { { 34, 20, 40 }, { 16, 9, 22 }, { 48, 30, 54 }, { 190, 140, 240 }, { 244, 238, 250 }, { 0, 0, 0 } };
@@ -333,7 +398,7 @@ Theme::Atmo Theme::AtmospherePalette(int atmosphere, bool light) {
 }
 
 const char* Theme::AtmosphereName(int atmosphere) {
-    static const char* kNames[kAtmospheres] = { "Системная", "Airy", "Домашний уют", "Midnight", "Свои цвета" };
+    static const char* kNames[kAtmospheres] = { "Системная", "Airy", "Домашний уют", "Midnight", "Свои цвета", "Минимализм" };
     return kNames[std::clamp(atmosphere, 0, kAtmospheres - 1)];
 }
 int Theme::Atmosphere() { ReadOptions(); return g_atmosphere; }
@@ -358,7 +423,7 @@ void Theme::Apply(const Settings& s) {
     if (g_fontsDirty) { g_fontsDirty = false; LoadFonts(); g_prebake = true; }
     if (g_prebake) { // все буквы готовим заранее: иначе первое появление новых букв при переходе даёт рывок
         g_prebake = false;
-        for (ImFont* font : { body, semibold, title, display, hero, poster, mono }) {
+        for (ImFont* font : { body, semibold, title, display, hero, poster, nameFont, mono, num, ui }) {
             if (!font) continue;
             ImFontBaked* baked = font->GetFontBaked(font->LegacySize);
             for (ImWchar c = 0x20; c < 0x7F; ++c) baked->FindGlyph(c);
@@ -374,13 +439,13 @@ void Theme::Apply(const Settings& s) {
     }
     g_glass = s.glass;
     g_plates = s.buttonPlates;
-    g_cozyDark = false; // тетрадь — всегда белый лист в клетку с рисунками карандашом (тёмный вариант убран)
+    // тетрадь: белый лист с карандашом или тёмная «доска» с мелом (её просьба вернуть тёмную)
     g_paper = g_cozy && !g_cozyDark;
     g_doodleColor = s.animationColor;
     if (g_cozy) { // тетрадь слушается настроек цвета; без них — свой тёплый лист
         if (g_paper) { // всегда белый тёплый лист: свой цвет фона на тетрадь не действует (иначе был «просто тёмный фон»)
             g_look = { { 251, 245, 230 }, { 243, 232, 209 }, { 255, 251, 241 } };
-        } else if (static_cast<int>(s.look) == 0) {
+        } else { // тёмный лист — всегда свой тёплый графитовый, чтобы мел читался
             g_look = { { 42, 37, 46 }, { 28, 25, 33 }, { 54, 48, 58 } };
         }
         if (g_paper) g_accent = g_accent.Mix({ 90, 55, 40 }, 0.2f); // бледный цвет на бумаге не видно
@@ -419,12 +484,16 @@ void Theme::Apply(const Settings& s) {
     kInk = inkColor.WithAlpha(1.0f);
     kInkSoft = inkColor.WithAlpha(g_paper ? 225.0f / 255.0f : 220.0f / 255.0f);
     kInkMuted = inkColor.WithAlpha(g_paper ? 190.0f / 255.0f : 175.0f / 255.0f);
+    if (!g_cozy && g_atmosphere == kAtmosphereAurora) { // «Аврора»: второстепенный текст тише (мокап — 66 % и 40 %, общие — чуть плотнее: старые страницы должны читаться)
+        kInkSoft = inkColor.WithAlpha(g_light ? 0.74f : 0.62f); // светлая: второстепенный как #5C5E66 у Discord — читается
+        kInkMuted = inkColor.WithAlpha(g_light ? 0.54f : 0.38f);
+    }
 
     ImVec4* c = ImGui::GetStyle().Colors;
     auto accent = [&](float a) { return ImGui::ColorConvertU32ToFloat4(g_accent.WithAlpha(a)); };
     c[ImGuiCol_WindowBg] = ImGui::ColorConvertU32ToFloat4(g_look.surface.WithAlpha(g_glass ? 0.94f : 1.0f)); // панель разговора
     // меню и подсказки — «акрил»: плотнее панелей, но фон чуть угадывается
-    c[ImGuiCol_PopupBg] = ImGui::ColorConvertU32ToFloat4(g_look.surface.Mix({ 0, 0, 0 }, g_light ? 0.0f : 0.2f).Mix(g_accent, 0.03f).WithAlpha(g_glass ? 0.96f : 0.99f));
+    c[ImGuiCol_PopupBg] = ImGui::ColorConvertU32ToFloat4(g_look.surface.Mix({ 0, 0, 0 }, g_light ? 0.0f : 0.2f).Mix(g_accent, 0.03f).WithAlpha(1.0f)); // всплывающее — всегда плотное: со «стеклом» сквозь окна подтверждений просвечивал текст страницы
     const ImVec4 ink = ImGui::ColorConvertU32ToFloat4(kInk);
     c[ImGuiCol_Text] = ink;
     c[ImGuiCol_TextDisabled] = ImVec4(ink.x, ink.y, ink.z, g_paper ? 0.58f : 0.40f);
@@ -451,8 +520,17 @@ void Theme::Apply(const Settings& s) {
 }
 
 Theme::Color Theme::Accent() { return g_accent; }
+Theme::Color Theme::Tone(ToneId tone) {
+    static constexpr Color kDark[6] = { { 164, 139, 255 }, { 127, 168, 255 }, { 111, 211, 192 }, { 255, 174, 138 }, { 240, 143, 192 }, { 242, 196, 109 } };
+    static constexpr Color kLight[6] = { { 91, 69, 214 }, { 47, 111, 224 }, { 21, 154, 134 }, { 217, 100, 58 }, { 196, 64, 127 }, { 183, 134, 15 } };
+    const int i = std::clamp(static_cast<int>(tone), 0, 5);
+    return g_light ? kLight[i] : kDark[i];
+}
 Theme::Color Theme::Background(int index) { return index == 0 ? g_look.top : g_look.bottom; }
-ImU32 Theme::SurfaceSolid() { return g_look.surface.WithAlpha(1.0f); }
+ImU32 Theme::SurfaceSolid() {
+    if (!g_cozy && g_atmosphere == kAtmosphereAurora) return (g_light ? Color{ 250, 250, 251 } : Color{ 30, 24, 40 }).WithAlpha(1.0f);
+    return g_look.surface.WithAlpha(1.0f);
+}
 ImU32 Theme::Surface(float alpha) { return g_look.surface.WithAlpha(g_cozy ? 1.0f : alpha * (g_glass ? 0.82f : 1.0f)); }
 ImU32 Theme::Control(int level) {
     if (g_light) return IM_COL32(255, 255, 255, std::clamp(165 + level * 4, 0, 255));
@@ -460,6 +538,7 @@ ImU32 Theme::Control(int level) {
 }
 ImU32 Theme::Overlay(int alpha) {
     if (!g_paper || alpha >= 90) return IM_COL32(255, 255, 255, std::clamp(alpha, 0, 255)); // яркое — ручки, текст на кнопках — остаётся белым
+    if (g_light && !g_cozy && g_atmosphere == kAtmosphereAurora) return IM_COL32(24, 26, 34, std::clamp(alpha * 2, 0, 255)); // минимализм: наведение нейтрально-серое, как в Telegram
     return g_light ? IM_COL32(50, 30, 90, std::clamp(alpha * 2, 0, 255)) : IM_COL32(70, 50, 30, std::clamp(alpha * 2, 0, 255));
 }
 
@@ -606,6 +685,13 @@ float StyleRounding(float rounding, float height, bool control) {
 // Никаких бликов и цветных пятен: порядок и воздух, любимый цвет — только там, где выбор или наведение.
 void Theme::Plate(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 fill, float rounding, float glow) {
     const float fillAlpha = ((fill >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+    if (Aurora() && g_style == 0) { // «Аврора»: все плашки — стекло; прозрачность заливки (плавное появление) действует на всю плашку
+        const int start = dl->VtxBuffer.Size;
+        Glass(dl, a, b, std::max(rounding, Mk(18)), glow);
+        const float k = std::clamp(fillAlpha / 0.7f, 0.0f, 1.0f);
+        if (k < 0.999f) for (int i = start; i < dl->VtxBuffer.Size; ++i) MulAlpha(dl->VtxBuffer[i], k);
+        return;
+    }
     rounding = StyleRounding(rounding, b.y - a.y, false);
     if (g_style == 3) { // «контур»: почти прозрачная плашка и тонкая рамка любимого цвета
         dl->AddRectFilled(a, b, (fill & ~IM_COL32_A_MASK) | (static_cast<ImU32>(fillAlpha * 70) << IM_COL32_A_SHIFT), rounding);
@@ -760,3 +846,191 @@ void Theme::SetCozy(bool on, int pattern) {
 }
 
 bool Theme::ButtonPlates() { return g_plates; }
+
+// ---------------------------------------------------------------------- «Аврора» (редизайн А1)
+bool Theme::Aurora() { ReadOptions(); return !g_cozy; } // его решение: новый вид интерфейса (настройки как в Telegram и т. д.) — во всех темах; темы меняют только цвета
+ImU32 Theme::Line(float k) { return g_light ? Color{ 20, 22, 30 }.WithAlpha(0.10f * k) : Color{ 255, 255, 255 }.WithAlpha(0.08f * k); }
+ImU32 Theme::AccentSoft(float k) { return g_accent.WithAlpha((g_light ? 0.10f : 0.16f) * k); }
+ImU32 Theme::GlowColor(float k) {
+    if (Aurora()) return g_light ? Color{ 120, 90, 255 }.WithAlpha(0.26f * k) : Color{ 140, 110, 255 }.WithAlpha(0.42f * k);
+    return g_accent.WithAlpha((g_light ? 0.24f : 0.38f) * k);
+}
+ImU32 Theme::ShadowColor(float k) { return g_shadow.WithAlpha((g_light ? 0.06f : 0.35f) * k); }
+ImU32 Theme::InkSoft2() { return (kInk & ~IM_COL32_A_MASK) | (static_cast<ImU32>(g_light && Aurora() ? 184 : 158) << IM_COL32_A_SHIFT); } // 62 % (светлая минимализма — 72 %)
+ImU32 Theme::InkFaint() { return (kInk & ~IM_COL32_A_MASK) | (static_cast<ImU32>(g_light ? (Aurora() ? 138 : 102) : 97) << IM_COL32_A_SHIFT); } // 40 / 38 % (светлая минимализма — 54 %)
+Theme::Color Theme::GradStop(int index) {
+    index = std::clamp(index, 0, 2);
+    if (Aurora()) {
+        static constexpr Color kG[3] = { { 179, 155, 255 }, { 126, 98, 242 }, { 94, 123, 245 } };
+        return kG[index];
+    }
+    // другие атмосферы: тот же переход, но из их любимого цвета
+    const Color stops[3] = { g_accent.Mix({ 255, 255, 255 }, 0.25f), g_accent.Mix({ 0, 0, 0 }, 0.08f), g_accent.Mix({ 94, 123, 245 }, 0.45f) };
+    return stops[index];
+}
+
+void Theme::Shade(ImDrawList* dl, int vtxStart, ImVec2 a, ImVec2 b, const ImU32* colors, const float* positions, int count, float angleDeg) {
+    if (count < 1 || vtxStart >= dl->VtxBuffer.Size) return;
+    const float rad = angleDeg * 3.14159265f / 180.0f;
+    const ImVec2 d(std::sin(rad), -std::cos(rad)); // CSS: 0° — вверх, 90° — вправо
+    const float w = b.x - a.x, h = b.y - a.y;
+    const float len = std::max(std::fabs(w * d.x) + std::fabs(h * d.y), 1.0f);
+    const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+    for (int i = vtxStart; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        const float t = std::clamp(((v.pos.x - c.x) * d.x + (v.pos.y - c.y) * d.y) / len + 0.5f, 0.0f, 1.0f);
+        int k = 0;
+        while (k < count - 1 && t > positions[k + 1]) ++k;
+        ImVec4 col = ImGui::ColorConvertU32ToFloat4(colors[k]);
+        if (k < count - 1) {
+            const float span = std::max(positions[k + 1] - positions[k], 1e-4f);
+            const float f = std::clamp((t - positions[k]) / span, 0.0f, 1.0f);
+            const ImVec4 n = ImGui::ColorConvertU32ToFloat4(colors[k + 1]);
+            col = ImVec4(col.x + (n.x - col.x) * f, col.y + (n.y - col.y) * f, col.z + (n.z - col.z) * f, col.w + (n.w - col.w) * f);
+        }
+        col.w *= ((v.col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+        v.col = ImGui::ColorConvertFloat4ToU32(col);
+    }
+}
+
+void Theme::SoftShadow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float offsetY, float blur, ImU32 color) {
+    // размытая тень слоями: каждый следующий шире и прозрачнее — в сумме мягкий спад, как box-shadow
+    const float alpha = ((color >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+    if (alpha <= 0.003f || blur <= 0.5f) return;
+    constexpr int kLayers = 7;
+    const float per = 1.0f - std::pow(1.0f - std::min(alpha, 0.95f), 1.0f / kLayers);
+    const ImU32 c = (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(per * 255.0f + 0.5f) << IM_COL32_A_SHIFT);
+    for (int i = kLayers; i >= 1; --i) {
+        const float g = blur * 0.5f * i / kLayers;
+        dl->AddRectFilled(ImVec2(a.x - g, a.y - g + offsetY), ImVec2(b.x + g, b.y + g + offsetY), c, rounding + g);
+    }
+}
+
+void Theme::FillG(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float alpha, bool glow) {
+    if (alpha <= 0.01f) return;
+    if (Aurora()) { dl->AddRectFilled(a, b, g_accent.WithAlpha(alpha), rounding); return; } // минимализм: ровный акцент, без градиента и свечения
+    if (glow) { // свечение по размеру: у маленьких (переключатель, кнопка) — короче и тише, чтобы не было «ореола»
+        const float k = std::clamp((b.y - a.y) / Mk(46), 0.3f, 1.0f);
+        SoftShadow(dl, a, b, rounding, Mk(6) * k, Mk(24) * k, GlowColor(alpha * (0.35f + 0.65f * k)));
+    }
+    const ImU32 stops[3] = { GradStop(0).WithAlpha(alpha), GradStop(1).WithAlpha(alpha), GradStop(2).WithAlpha(alpha) };
+    const float pos[3] = { 0.0f, 0.55f, 1.0f };
+    int start = dl->VtxBuffer.Size;
+    dl->AddRectFilled(a, b, IM_COL32_WHITE, rounding);
+    Shade(dl, start, a, b, stops, pos, 3, 140.0f);
+    // блик 1 px по верхнему краю (белый 35 %), книзу тает
+    start = dl->VtxBuffer.Size;
+    dl->AddRect(a, b, IM_COL32(255, 255, 255, static_cast<int>(90 * alpha)), rounding, 0, Px(1.0f));
+    const float h = std::max(b.y - a.y, 1.0f);
+    for (int i = start; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        MulAlpha(v, std::clamp(1.0f - (v.pos.y - a.y) / (h * 0.3f), 0.0f, 1.0f));
+    }
+}
+
+void Theme::Glass(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float hover) {
+    // минимализм: полупрозрачная поверхность, тонкая линия и мягкая короткая тень — без бликов и цветных краёв
+    SoftShadow(dl, a, b, rounding, Px(6), Px(22), ShadowColor(1.0f));
+    const Color base = g_light ? Color{ 250, 250, 251 } : g_look.surface;
+    dl->AddRectFilled(a, b, base.Mix(g_light ? Color{ 255, 255, 255 } : g_accent, 0.05f * hover).WithAlpha((g_light ? 0.94f : 0.62f) + 0.04f * hover), rounding);
+    dl->AddRect(a, b, Line(1.0f + 0.6f * hover), rounding, 0, Px(1.0f));
+}
+
+void Theme::IconTile(ImDrawList* dl, ImVec2 a, float size, float rounding) {
+    const ImVec2 b(a.x + size, a.y + size);
+    const int start = dl->VtxBuffer.Size;
+    dl->AddRectFilled(a, b, IM_COL32_WHITE, rounding);
+    const ImU32 stops[2] = { AccentSoft(1.2f), g_accent.WithAlpha(0.0f) };
+    const float pos[2] = { 0.0f, 1.0f };
+    Shade(dl, start, a, b, stops, pos, 2, 140.0f);
+    dl->AddRect(a, b, Line(1.3f), rounding, 0, Px(1.0f));
+}
+
+void Theme::NameGradient(ImDrawList* dl, int vtxStart, ImVec2 a, ImVec2 b) {
+    ImU32 stops[3];
+    if (Aurora()) {
+        if (g_light) { stops[0] = IM_COL32(42, 30, 92, 255); stops[1] = IM_COL32(91, 69, 214, 255); stops[2] = IM_COL32(63, 107, 224, 255); }
+        else { stops[0] = IM_COL32(241, 236, 255, 255); stops[1] = IM_COL32(185, 166, 255, 255); stops[2] = IM_COL32(127, 162, 255, 255); }
+    } else { // другие атмосферы: от чернил к любимому цвету
+        const Color ink = g_light ? Color{ 30, 26, 34 } : Color{ 255, 248, 242 };
+        stops[0] = ink.WithAlpha(1.0f); stops[1] = ink.Mix(g_accent, 0.5f).WithAlpha(1.0f); stops[2] = g_accent.WithAlpha(1.0f);
+    }
+    const float pos[3] = { 0.0f, 0.45f, 1.0f };
+    Shade(dl, vtxStart, a, b, stops, pos, 3, 100.0f);
+}
+
+void Theme::SoftBlob(ImDrawList* dl, ImVec2 c, ImVec2 r, ImU32 color, int rings) {
+    // эллипс, который плавно тает к краю (1 − smoothstep): сетка колец, цвет между ними плавно переливает видеокарта — без ступенек
+    const float alpha = ((color >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+    if (alpha <= 0.003f || r.x < 1 || r.y < 1) return;
+    rings = std::clamp(rings, 3, 32);
+    constexpr int kSeg = 48;
+    const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+    const ImU32 rgb = color & ~IM_COL32_A_MASK;
+    const auto col = [&](float t) {
+        const float s = t * t * (3.0f - 2.0f * t);
+        return rgb | (static_cast<ImU32>(alpha * (1.0f - s) * 255.0f + 0.5f) << IM_COL32_A_SHIFT);
+    };
+    dl->PrimReserve(kSeg * 3 + (rings - 1) * kSeg * 6, 1 + rings * kSeg);
+    const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+    dl->PrimWriteVtx(c, uv, col(0.0f));
+    for (int k = 1; k <= rings; ++k) {
+        const float t = static_cast<float>(k) / rings;
+        const ImU32 cc = col(t);
+        for (int i = 0; i < kSeg; ++i) {
+            const float ang = i * 6.2831853f / kSeg;
+            dl->PrimWriteVtx(ImVec2(c.x + std::cos(ang) * r.x * t, c.y + std::sin(ang) * r.y * t), uv, cc);
+        }
+    }
+    for (int i = 0; i < kSeg; ++i) {
+        dl->PrimWriteIdx(base);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + i));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + (i + 1) % kSeg));
+    }
+    for (int k = 1; k < rings; ++k) {
+        const ImDrawIdx in = static_cast<ImDrawIdx>(base + 1 + (k - 1) * kSeg), out = static_cast<ImDrawIdx>(base + 1 + k * kSeg);
+        for (int i = 0; i < kSeg; ++i) {
+            const int j = (i + 1) % kSeg;
+            dl->PrimWriteIdx(static_cast<ImDrawIdx>(in + i)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(out + i)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(out + j));
+            dl->PrimWriteIdx(static_cast<ImDrawIdx>(in + i)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(out + j)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(in + j));
+        }
+    }
+}
+
+float Theme::TrackedWidth(ImFont* font, float size, const char* text, float tracking) {
+    float w = 0;
+    for (const char* p = text; *p;) {
+        const char* q = p + 1;
+        while (*q && (static_cast<unsigned char>(*q) & 0xC0) == 0x80) ++q;
+        w += font->CalcTextSizeA(size, FLT_MAX, 0.0f, p, q).x + tracking;
+        p = q;
+    }
+    return std::max(0.0f, w - tracking);
+}
+
+void Theme::TrackedText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 color, const char* text, float tracking) {
+    float x = pos.x;
+    for (const char* p = text; *p;) {
+        const char* q = p + 1;
+        while (*q && (static_cast<unsigned char>(*q) & 0xC0) == 0x80) ++q;
+        dl->AddText(font, size, ImVec2(std::round(x), pos.y), color, p, q);
+        x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, p, q).x + tracking;
+        p = q;
+    }
+}
+
+namespace {
+    std::string Upper(const char* text) {
+        std::wstring w = Text::ToWide(text);
+        if (!w.empty()) CharUpperBuffW(w.data(), static_cast<DWORD>(w.size()));
+        return Text::ToUtf8(w);
+    }
+}
+float Theme::GroupCaptionWidth(const char* text) {
+    const float size = Aurora() ? Px(12) : Mk(11);
+    return TrackedWidth(semibold, size, Upper(text).c_str(), size * 0.14f);
+}
+void Theme::GroupCaption(ImDrawList* dl, ImVec2 pos, const char* text, ImU32 color) {
+    const float size = Aurora() ? Px(12) : Mk(11); // минимализм: подпись группы 12 px
+    TrackedText(dl, semibold, size, pos, color ? color : InkFaint(), Upper(text).c_str(), size * 0.14f);
+}

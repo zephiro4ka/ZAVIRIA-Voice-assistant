@@ -1,4 +1,6 @@
-#include "Visuals.h"
+﻿#include "Visuals.h"
+#include "ShaderBackdrop.h"
+#include "Settings.h"
 #include "CozyArt.h"
 #include "Logo.h"
 
@@ -20,12 +22,8 @@ using Theme::Px;
 
 namespace {
     struct Dust { float angle, radius, speed, depth; };
-    struct Star { float x, y, depth; };
-    struct WarpStar { float x, y, z; }; // звёздный полёт: z — расстояние до зрителя
 
     std::vector<Dust> g_dust;
-    std::vector<Star> g_stars;
-    std::vector<WarpStar> g_warp;
     float g_backdropTime = 0.0f; // своё время фона: с учётом скорости и паузы
 
     float g_energy = 0.0f;     // насколько «возбуждена» сфера, 0..1
@@ -160,191 +158,142 @@ void Visuals::Init() {
     std::srand(static_cast<unsigned>(std::time(nullptr)));
     for (int i = 0; i < 120; ++i)
         g_dust.push_back({ Random01() * 6.2832f, 1.22f + Random01() * 0.8f, (0.15f + Random01() * 0.7f) * (Random01() < 0.5f ? -1.0f : 1.0f), Random01() });
-    for (int i = 0; i < 140; ++i)
-        g_stars.push_back({ Random01(), Random01(), Random01() });
-    for (int i = 0; i < 260; ++i)
-        g_warp.push_back({ Random01() * 2.0f - 1.0f, Random01() * 2.0f - 1.0f, 0.05f + Random01() });
 }
 
 namespace {
-    using Theme::Color;
-
-    // Три цвета анимации: свой цвет (с оттенками) или палитра настроения
-    struct Tints { Color c[3]; };
-    Tints MakeTints(const Visuals::BackdropOptions& o) {
-        if (!o.customColor) return { { Palette(0), Palette(1), Palette(2) } };
-        return { { o.color, o.color.Mix({ 255, 255, 255 }, 0.3f), o.color.Mix({ 40, 20, 80 }, 0.35f) } };
+    // Настройки «Каракуль» (его просьба 28.11, раздел «Каракули» под стрелочкой): узор-основа, сколько рисунков,
+    // размер, яркость, где они, какие и качаются ли. Читаем раз в полсекунды, не каждый кадр.
+    struct DoodleOpts { int pattern = 0, amount = 100, size = 100, bright = 100, place = 0, kinds = 63; bool motion = true; };
+    const DoodleOpts& ReadDoodleOpts() {
+        static DoodleOpts o;
+        static double at = -1.0;
+        const double now = ImGui::GetTime();
+        if (now - at < 0.5) return o;
+        at = now;
+        const auto num = [](const char* key, const char* def, int lo, int hi) { return std::clamp(std::atoi(Config::Value("doodles", key, def).c_str()), lo, hi); };
+        o.pattern = num("pattern", "0", 0, 3);
+        o.amount = num("amount", "100", 0, 200);
+        o.size = num("size", "100", 50, 200);
+        o.bright = num("bright", "100", 30, 250);
+        o.place = num("place", "0", 0, 2);
+        o.kinds = num("kinds", "63", 0, 63);
+        o.motion = Config::Value("doodles", "motion", "1") == "1";
+        return o;
     }
 
-    void Stars(ImDrawList* dl, ImVec2 size, float t, float alpha, bool twinkle) {
-        for (const auto& s : g_stars) {
-            const float glow = twinkle ? 0.25f + 0.75f * std::fabs(std::sin(t * (0.4f + s.depth) + s.depth * 40.0f)) : 0.6f;
-            dl->AddCircleFilled(ImVec2(s.x * size.x, s.y * size.y), Px(0.6f + s.depth * 0.9f),
-                IM_COL32(255, 240, 255, static_cast<int>(glow * 70 * s.depth * alpha)), 6);
+    // основа «тетради»: 1 клетка, 2 линейка с полем, 3 точки
+    void NotebookPaper(ImDrawList* dl, ImVec2 size, int pattern, ImU32 line, ImU32 margin) {
+        const float step = Theme::Px(26.0f), th = Theme::Px(1.0f);
+        if (pattern == 1) {
+            for (float x = std::fmod(size.x * 0.5f, step); x < size.x; x += step) dl->AddLine(ImVec2(x, 0), ImVec2(x, size.y), line, th);
+            for (float y = std::fmod(size.y * 0.5f, step); y < size.y; y += step) dl->AddLine(ImVec2(0, y), ImVec2(size.x, y), line, th);
+        } else if (pattern == 2) {
+            for (float y = step * 3.0f; y < size.y; y += step * 1.2f) dl->AddLine(ImVec2(0, y), ImVec2(size.x, y), line, th);
+            dl->AddLine(ImVec2(Theme::Px(84), 0), ImVec2(Theme::Px(84), size.y), margin, th * 1.4f); // поле, как в школьной тетради
+        } else if (pattern == 3) {
+            for (float y = std::fmod(size.y * 0.5f, step); y < size.y; y += step)
+                for (float x = std::fmod(size.x * 0.5f, step); x < size.x; x += step) dl->AddCircleFilled(ImVec2(x, y), Theme::Px(1.3f), line, 6);
         }
     }
 
-    // Сияние: медленно плывущие пятна света
-    void Aurora(ImDrawList* dl, ImVec2 size, float t, const Tints& tint, float strength = 1.0f) {
-        struct Spot { float x, y, radius, speed, phase; int color; float alpha; };
-        static const Spot kSpots[] = {
-            { 0.12f, 0.10f, 0.55f, 0.07f, 0.0f, 0, 0.16f },
-            { 0.92f, 0.95f, 0.60f, 0.05f, 2.0f, 1, 0.14f },
-            { 0.60f, 0.55f, 0.40f, 0.09f, 4.0f, 2, 0.08f },
-        };
-        const float span = std::max(size.x, size.y);
-        for (const auto& a : kSpots) {
-            const ImVec2 c(size.x * (a.x + 0.06f * std::sin(t * a.speed + a.phase)), size.y * (a.y + 0.07f * std::cos(t * a.speed * 1.3f + a.phase)));
-            const float r = span * a.radius * (1.0f + 0.08f * std::sin(t * a.speed * 2.0f + a.phase));
-            const float radii[] = { 0.0f, r * 0.45f, r };
-            const float alpha = a.alpha * strength;
-            const ImU32 colors[] = { tint.c[a.color].WithAlpha(alpha), tint.c[a.color].WithAlpha(alpha * 0.45f), tint.c[a.color].WithAlpha(0.0f) };
-            Visuals::RadialGradient(dl, c, radii, colors, 3, 48);
-        }
-    }
-
-    // Нити: пучок тонких линий, которые плавно изгибаются через весь экран
-    void Threads(ImDrawList* dl, ImVec2 size, float t, const Tints& tint) {
-        constexpr int kLines = 22;
-        constexpr int kMaxPoints = 160;
-        const int points = std::clamp(static_cast<int>(size.x / Px(14)), 24, kMaxPoints);
-        ImVec2 line[kMaxPoints];
-        for (int l = 0; l < kLines; ++l) {
-            const float k = static_cast<float>(l) / (kLines - 1); // 0…1 поперёк пучка
-            const float spread = (k - 0.5f) * Px(150);
-            const Color color = tint.c[0].Mix(tint.c[1], k);
-            for (int i = 0; i < points; ++i) {
-                const float u = static_cast<float>(i) / (points - 1);
-                const float wave = 0.16f * std::sin(u * 3.0f + t * 0.32f + k * 0.9f) + 0.06f * std::sin(u * 7.4f - t * 0.55f + k * 2.1f);
-                const float fan = spread * (0.35f + 0.65f * (0.5f + 0.5f * std::sin(u * 2.4f + t * 0.21f)));
-                line[i] = ImVec2(u * size.x, size.y * (0.58f + wave) + fan);
-            }
-            const float middle = 1.0f - std::fabs(k - 0.5f) * 1.6f;
-            dl->AddPolyline(line, points, color.WithAlpha(0.05f + 0.22f * middle), 0, Px(1.3f));
-        }
-    }
-
-    // Волны: несколько полупрозрачных слоёв у нижнего края
-    void Waves(ImDrawList* dl, ImVec2 size, float t, const Tints& tint) {
-        const ImVec2 uv = dl->_Data->TexUvWhitePixel;
-        const int points = std::clamp(static_cast<int>(size.x / Px(12)), 24, 200);
-        for (int layer = 0; layer < 4; ++layer) {
-            const float base = size.y * (0.60f + layer * 0.09f), amplitude = Px(22.0f + layer * 8.0f);
-            const ImU32 top = tint.c[layer % 3].WithAlpha(0.16f - layer * 0.02f), bottom = tint.c[layer % 3].WithAlpha(0.02f);
-            dl->PrimReserve((points - 1) * 6, points * 2);
-            const auto first = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
-            for (int i = 0; i < points; ++i) {
-                const float u = static_cast<float>(i) / (points - 1);
-                const float y = base + amplitude * (std::sin(u * (2.6f + layer * 0.7f) * 3.1416f + t * (0.45f + layer * 0.12f) + layer * 1.3f) * 0.7f +
-                                                    std::sin(u * 9.0f - t * 0.8f + layer) * 0.3f);
-                dl->PrimWriteVtx(ImVec2(u * size.x, y), uv, top);
-                dl->PrimWriteVtx(ImVec2(u * size.x, size.y), uv, bottom);
-            }
-            for (int i = 0; i + 1 < points; ++i) {
-                const auto a = static_cast<ImDrawIdx>(first + i * 2), b = static_cast<ImDrawIdx>(a + 1);
-                const auto c = static_cast<ImDrawIdx>(a + 2), d = static_cast<ImDrawIdx>(a + 3);
-                dl->PrimWriteIdx(a); dl->PrimWriteIdx(b); dl->PrimWriteIdx(d);
-                dl->PrimWriteIdx(a); dl->PrimWriteIdx(d); dl->PrimWriteIdx(c);
-            }
-        }
-    }
-
-    // Звёзды: медленный полёт сквозь звёздное поле
-    void Warp(ImDrawList* dl, ImVec2 size, float step, const Tints& tint) {
-        const ImVec2 c(size.x * 0.5f, size.y * 0.42f);
-        const float scale = std::max(size.x, size.y) * 0.18f;
-        const Color color = tint.c[0].Mix({ 255, 255, 255 }, 0.6f);
-        for (auto& s : g_warp) {
-            s.z -= step * 0.06f;
-            if (s.z <= 0.04f) s = { Random01() * 2.0f - 1.0f, Random01() * 2.0f - 1.0f, 1.0f };
-            const ImVec2 p(c.x + s.x / s.z * scale, c.y + s.y / s.z * scale);
-            if (p.x < -10 || p.y < -10 || p.x > size.x + 10 || p.y > size.y + 10) continue;
-            const float closeness = std::clamp(1.0f - s.z, 0.0f, 1.0f); // («near» — макрос Windows)
-            dl->AddCircleFilled(p, Px(0.5f + closeness * 2.0f), color.WithAlpha(0.15f + closeness * 0.7f), 8);
-        }
-    }
-}
-
-// «Домашний уют»: не картинка комнаты, а ощущение мягкого вечернего света — тёплые пятна света медленно плывут,
-// крупные размытые формы цвета песка и карамели, тонкая фактура, как у бумаги или льна. Без неона и бликов.
-namespace {
-    float g_cozyTime = 0.0f;
-    void CozyLight(ImDrawList* dl, ImVec2 c, float r, Theme::Color color, float alpha) {
-        const float radii[4] = { 0.0f, r * 0.4f, r * 0.75f, r };
-        const ImU32 colors[4] = { color.WithAlpha(alpha), color.WithAlpha(alpha * 0.6f), color.WithAlpha(alpha * 0.2f), color.WithAlpha(0.0f) };
-        Visuals::RadialGradient(dl, c, radii, colors, 4, 72);
-    }
-    void CozyBackdrop(ImDrawList* dl, ImVec2 size, float step) {
-        g_cozyTime += step;
-        const float t = g_cozyTime;
+    // «Каракули» (его выбор 27.11, по примеру Astra): тихие рисунки от руки — звёздочки, сердечки, спирали,
+    // волны, плюсики, искорки. Под именем и полем ввода — тише. Чуть покачиваются; «меньше движения» — стоят.
+    void Doodles(ImDrawList* dl, ImVec2 size, float opacity, float time) {
+        const DoodleOpts& op = ReadDoodleOpts();
         const bool light = Theme::Light();
-        const Theme::Color top = Theme::Background(0), bottom = Theme::Background(1);
-        dl->AddRectFilledMultiColor(ImVec2(0, 0), size, top.WithAlpha(1), top.Mix(bottom, 0.35f).WithAlpha(1), bottom.WithAlpha(1), bottom.Mix(top, 0.25f).WithAlpha(1));
-        const float w = size.x, h = size.y, s = std::max(w, h);
-        // рассеянный тёплый свет: одно большое пятно сверху слева (как от окна вечером) и тёплый отсвет внизу справа
-        const Theme::Color warm = light ? Theme::Color{ 255, 236, 210 } : Theme::Color{ 214, 160, 112 };
-        const Theme::Color rose = light ? Theme::Color{ 236, 196, 176 } : Theme::Color{ 170, 104, 86 };
-        const Theme::Color sand = light ? Theme::Color{ 226, 206, 176 } : Theme::Color{ 120, 94, 72 };
-        CozyLight(dl, ImVec2(w * (0.18f + 0.03f * std::sin(t * 0.05f)), h * (0.1f + 0.03f * std::cos(t * 0.04f))), s * 0.65f, warm, light ? 0.55f : 0.16f);
-        CozyLight(dl, ImVec2(w * (0.86f + 0.03f * std::cos(t * 0.045f)), h * (0.92f + 0.03f * std::sin(t * 0.05f))), s * 0.55f, rose, light ? 0.28f : 0.12f);
-        // мягкие абстрактные формы — крупные, едва заметные, медленно дышат
-        CozyLight(dl, ImVec2(w * (0.62f + 0.04f * std::sin(t * 0.03f + 1.0f)), h * 0.34f), s * 0.32f, sand, light ? 0.22f : 0.10f);
-        CozyLight(dl, ImVec2(w * 0.3f, h * (0.78f + 0.03f * std::sin(t * 0.035f + 2.0f))), s * 0.28f, warm.Mix(sand, 0.5f), light ? 0.2f : 0.08f);
-        // фактура: тысячи мелких неподвижных крапинок, как у бумаги ручной работы (одни и те же каждый кадр)
-        const ImU32 speck = light ? IM_COL32(120, 90, 60, 9) : IM_COL32(255, 230, 200, 6);
-        const ImU32 speck2 = light ? IM_COL32(255, 255, 255, 40) : IM_COL32(0, 0, 0, 30);
-        unsigned seed = 1234567u;
-        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0f / 16777216.0f); };
-        const int count = static_cast<int>(w * h / (Theme::Px(18) * Theme::Px(18)));
-        for (int i = 0; i < count; ++i) {
-            const ImVec2 p(rnd() * w, rnd() * h);
-            const float r = Theme::Px(0.6f + rnd() * 0.9f);
-            dl->AddRectFilled(p, ImVec2(p.x + r, p.y + r), rnd() < 0.5f ? speck : speck2);
-        }
-        CozyArt::Doodles(dl, size, Theme::CozyPattern(), light); // тетрадь с каракулями, как раньше, — в тёплых тонах
-        // края чуть глубже — свет собирается к середине, как в комнате
-        const ImU32 edge = light ? IM_COL32(150, 110, 70, 22) : IM_COL32(8, 4, 2, 90), clear = edge & ~IM_COL32_A_MASK;
-        dl->AddRectFilledMultiColor(ImVec2(0, h * 0.75f), size, clear, clear, edge, edge);
-        dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(w * 0.1f, h), edge, clear, clear, edge);
-        dl->AddRectFilledMultiColor(ImVec2(w * 0.9f, 0), size, clear, edge, edge, clear);
+        const Theme::Color ink = light ? Theme::Color{ 60, 40, 120 } : Theme::Color{ 255, 255, 255 };
+        const float base = (light ? 0.10f : 0.075f) * opacity * op.bright / 100.0f;
+        NotebookPaper(dl, size, op.pattern, ink.WithAlpha(base * 0.55f), Theme::Accent().WithAlpha(std::min(0.6f, base * 2.2f)));
+        if (op.amount <= 0 || op.kinds == 0) return;
+        int allowed[6], nAllowed = 0;
+        for (int k = 0; k < 6; ++k) if (op.kinds & (1 << k)) allowed[nAllowed++] = k;
+        const float cell = Theme::Px(150.0f) * std::clamp(std::sqrt(100.0f / op.amount), 0.6f, 2.5f);
+        const float th = Theme::Px(1.6f);
+        const ImVec2 mid(size.x * 0.5f, size.y * 0.45f);
+        const int cols = static_cast<int>(size.x / cell) + 2, rows = static_cast<int>(size.y / cell) + 2;
+        for (int j = 0; j < rows; ++j)
+            for (int i = 0; i < cols; ++i) {
+                const uint32_t h = static_cast<uint32_t>(i) * 73856093u ^ static_cast<uint32_t>(j) * 19349663u;
+                const auto rnd = [h](uint32_t k) { uint32_t x = h + k * 0x9E3779B9u; x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return (x & 0xFFFF) / 65535.0f; };
+                if (rnd(0) < 0.2f) continue; // пустые клетки — воздух
+                const float bob = op.motion ? std::sin(time * 0.35f + rnd(5) * 6.2832f) * Theme::Px(3) : 0.0f;
+                const ImVec2 c((i - 0.3f + 0.6f * rnd(1)) * cell, (j - 0.3f + 0.6f * rnd(2)) * cell + bob);
+                const float ex = (c.x - mid.x) / (size.x * 0.5f), ey = (c.y - mid.y) / (size.y * 0.5f);
+                if (op.place == 1 && ex * ex + ey * ey < 0.55f) continue;                   // только по краям
+                if (op.place == 2 && (std::fabs(ex) < 0.6f || std::fabs(ey) < 0.45f)) continue; // только в углах
+                const float dx = (c.x - mid.x) / (size.x * 0.3f), dy = (c.y - mid.y) / (size.y * 0.26f);
+                const float quiet = std::clamp(std::sqrt(dx * dx + dy * dy), 0.3f, 1.0f);
+                const ImU32 col = ink.WithAlpha(base * quiet);
+                const float s = Theme::Px(9 + 8 * rnd(3)) * op.size / 100.0f, rot = (rnd(4) - 0.5f) * 0.9f, cs = std::cos(rot), sn = std::sin(rot);
+                const auto P = [&](float x, float y) { return ImVec2(c.x + (x * cs - y * sn) * s, c.y + (x * sn + y * cs) * s); };
+                switch (allowed[std::min(nAllowed - 1, static_cast<int>(rnd(6) * nAllowed))]) {
+                case 0: // звёздочка
+                    for (int k = 0; k <= 10; ++k) { const float a = -1.5708f + k * 0.62832f, r = (k & 1) ? 0.45f : 1.0f; dl->PathLineTo(P(std::cos(a) * r, std::sin(a) * r)); }
+                    dl->PathStroke(col, ImDrawFlags_None, th); break;
+                case 1: // сердечко
+                    dl->PathLineTo(P(0, 0.9f));
+                    dl->PathBezierCubicCurveTo(P(-1.1f, 0.1f), P(-0.7f, -0.9f), P(0, -0.35f));
+                    dl->PathBezierCubicCurveTo(P(0.7f, -0.9f), P(1.1f, 0.1f), P(0, 0.9f));
+                    dl->PathStroke(col, ImDrawFlags_None, th); break;
+                case 2: // спираль
+                    for (int k = 0; k <= 40; ++k) { const float a = k * 0.42f, r = 0.08f + k * 0.024f; dl->PathLineTo(P(std::cos(a) * r, std::sin(a) * r)); }
+                    dl->PathStroke(col, ImDrawFlags_None, th); break;
+                case 3: // волна
+                    for (int k = 0; k <= 24; ++k) { const float x = -1.2f + k * 0.1f; dl->PathLineTo(P(x, std::sin(x * 5.0f) * 0.25f)); }
+                    dl->PathStroke(col, ImDrawFlags_None, th); break;
+                case 4: // плюсик
+                    dl->AddLine(P(-0.6f, 0), P(0.6f, 0), col, th);
+                    dl->AddLine(P(0, -0.6f), P(0, 0.6f), col, th); break;
+                default: // искорка
+                    dl->PathLineTo(P(0, -1));
+                    dl->PathBezierQuadraticCurveTo(P(0, 0), P(1, 0));
+                    dl->PathBezierQuadraticCurveTo(P(0, 0), P(0, 1));
+                    dl->PathBezierQuadraticCurveTo(P(0, 0), P(-1, 0));
+                    dl->PathBezierQuadraticCurveTo(P(0, 0), P(0, -1));
+                    dl->PathStroke(col, ImDrawFlags_None, th); break;
+                }
+            }
     }
 }
 
 void Visuals::DrawBackground(ImDrawList* dl, ImVec2 size, float dt, const BackdropOptions& o) {
-    // ореол под буквами нужен только на своих обоях: каждая надпись с ним рисуется 5 раз — без обоев это лишние тормоза
-    GImTextHalo = 0; // светлая тема держит читаемость пеленой «слюды», а не ореолом под буквами (он и тормозил)
-    if (Theme::Cozy()) { CozyArt::Background(dl, size, Theme::CozyPattern()); return; }
-    if (Theme::CozyAtmosphere()) { CozyBackdrop(dl, size, o.animate ? dt * o.speed : 0.0f); return; } // «Уют» — свой фон вместо обоев и анимации
-    const float step = o.animate ? dt * o.speed : 0.0f;
-    g_backdropTime += step;
-    const float t = g_backdropTime;
-
+    GImTextHalo = 0; // светлая тема держит читаемость пеленой «слюды», а не ореолом под буквами
+    const bool still = ShaderBackdrop::ReducedMotion(); // в Windows выключены анимации — один неподвижный кадр
+    if (o.animate && !still) g_backdropTime += dt * o.speed;
     const Theme::Color top = Theme::Background(0), bottom = Theme::Background(1);
     float a = o.opacity;
     if (Wallpaper::Loaded()) { // свои обои, а поверх — затемнение цветом темы, чтобы текст читался
         Wallpaper::Draw(dl, size, o.opacity);
         a = o.opacity * o.wallpaperDim;
-        if (Theme::Light()) // светлая «слюда», как в Windows 11: обои угадываются мягким цветным пятном, тёмный текст читается сам
-            a = o.opacity * std::clamp(0.70f + o.wallpaperDim * 0.2f, 0.66f, 0.88f);
+        if (Theme::Light()) a = o.opacity * std::clamp(0.70f + o.wallpaperDim * 0.2f, 0.66f, 0.88f);
     }
     dl->AddRectFilledMultiColor(ImVec2(0, 0), size, top.WithAlpha(a), top.Mix(bottom, 0.4f).WithAlpha(a),
         bottom.WithAlpha(a), top.Mix(bottom, 0.6f).WithAlpha(a));
-
-    const Tints tint = MakeTints(o);
-    const bool additive = !Theme::Light(); // на светлом сложение цветов выжигает всё в белый
-    if (additive) Graphics::BeginAdditive(dl);
-    switch (o.style) {
-    case 1: Aurora(dl, size, t, tint, 0.55f); Threads(dl, size, t, tint); break;
-    case 2: Aurora(dl, size, t, tint, 0.5f); Waves(dl, size, t, tint); Stars(dl, size, t, 0.6f, true); break;
-    case 3: Aurora(dl, size, t, tint, 0.35f); Warp(dl, size, step, tint); break;
-    case 4: Stars(dl, size, t, 0.7f, false); break; // спокойный: без движения
-    default: Aurora(dl, size, t, tint); Stars(dl, size, t, 1.0f, true); break;
+    if (o.style == static_cast<int>(Backdrop::Doodles) && !Wallpaper::Loaded()) { Doodles(dl, size, a, g_backdropTime); return; }
+    if (o.style == static_cast<int>(Backdrop::Glow) && !Wallpaper::Loaded()) { // «Свечение» (его выбор 27.11): мягкий свет акцента за капсулой, медленно дышит
+        const Theme::Color acc = o.customColor ? o.color : Theme::Accent();
+        const float k = (Theme::Light() ? 0.13f : 0.20f) * (0.9f + 0.1f * std::sin(g_backdropTime * 0.5f)) * a;
+        const float r = std::max(size.x, size.y) * 0.42f;
+        const ImVec2 at(size.x * 0.5f, size.y * 0.44f);
+        const float radii[3] = { 0.0f, r * 0.45f, r };
+        const ImU32 colors[3] = { acc.WithAlpha(k), acc.WithAlpha(k * 0.45f), acc.WithAlpha(0.0f) };
+        RadialGradient(dl, at, radii, colors, 3, 64);
+        return;
     }
-    if (additive) Graphics::EndAdditive(dl);
-    // на светлом фоне без сложения цвета анимации ложатся слишком густо — приглушаем их цветом фона
-    // на светлом без сложения цвета анимации ложатся грязно-серым — почти закрываем их светлым фоном, остаётся лёгкое движение
-    else { const float v = std::max(a, 0.9f) * 0.93f; // светлые атмосферы остаются молочными, движение лишь угадывается
-        dl->AddRectFilledMultiColor(ImVec2(0, 0), size, top.WithAlpha(v), top.Mix(bottom, 0.4f).WithAlpha(v), bottom.WithAlpha(v), top.Mix(bottom, 0.6f).WithAlpha(v)); }
+    if (!ShaderBackdrop::Supports(o.style) || Wallpaper::Loaded()) return; // фон выключен, обои или шейдер не собрался — ровный цвет темы
+    ShaderBackdrop::Params sp;
+    sp.style = o.style;
+    sp.time = g_backdropTime;
+    sp.opacity = a;
+    sp.light = Theme::Light();
+    sp.level = std::max(g_app.micLevel.load() * (g_app.capturing ? 1.0f : 0.0f), g_app.mouth.load() * (g_app.speaking ? 1.0f : 0.0f)); // «Голос» качается, когда Ави слушает или говорит
+    const Theme::Color bg = top.Mix(bottom, 0.5f);
+    const Theme::Color accent = o.customColor ? o.color : Theme::Accent(); // любимый цвет
+    const Theme::Color tones[4] = { accent, Theme::Tone(Theme::ToneId::Blu), Theme::Tone(Theme::ToneId::Ros), Theme::Tone(Theme::ToneId::Tea) };
+    const auto put = [](float* d, const Theme::Color& c) { d[0] = c.r / 255.0f; d[1] = c.g / 255.0f; d[2] = c.b / 255.0f; };
+    put(sp.bg, bg);
+    for (int i = 0; i < 4; ++i) put(sp.c[i], tones[i]);
+    ShaderBackdrop::Draw(dl, size, sp);
 }
 
 void Visuals::DrawOrb(ImDrawList* dl, ImVec2 center, float radius, Mood mood, float t, float dt) {
@@ -359,6 +308,7 @@ void Visuals::DrawOrb(ImDrawList* dl, ImVec2 center, float radius, Mood mood, fl
     const float r = radius * (1.0f + e * 0.08f + 0.012f * std::sin(t * 1.3f)); // лёгкое «дыхание»
 
     // в центре — логотип приложения (или своя картинка из «Кто в центре»), а не абстрактный шар
+    if (CozyArt::Mascot() == CozyArt::kMascotLogo && !Theme::CozyAtmosphere()) return; // её выбор: в центре ничего, только имя
     {
         const ImVec2 at(center.x, center.y + std::sin(t * 1.1f) * radius * 0.025f);
         Graphics::BeginAdditive(dl);

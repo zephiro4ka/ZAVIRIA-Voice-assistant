@@ -36,6 +36,12 @@ namespace {
         return Http::Local(kPort, L"GET", L"/health", "", 2000, [](const std::string&) { return true; }) == 200;
     }
 
+    bool HaveFiles() {
+        return !Sidecar::FindUpwards({ L"third_party\\silero\\venv\\Scripts\\python.exe", L"ZAVIRIA\\third_party\\silero\\venv\\Scripts\\python.exe" }).empty() &&
+               !Sidecar::FindUpwards({ L"third_party\\silero\\silero_server.py", L"ZAVIRIA\\third_party\\silero\\silero_server.py" }).empty() &&
+               !Sidecar::FindUpwards({ L"models\\silero\\v5_6_ru.pt", L"ZAVIRIA\\models\\silero\\v5_6_ru.pt" }).empty();
+    }
+
     void StartBlocking() {
         const std::wstring python = Sidecar::FindUpwards({ L"third_party\\silero\\venv\\Scripts\\python.exe", L"ZAVIRIA\\third_party\\silero\\venv\\Scripts\\python.exe" });
         const std::wstring script = Sidecar::FindUpwards({ L"third_party\\silero\\silero_server.py", L"ZAVIRIA\\third_party\\silero\\silero_server.py" });
@@ -62,6 +68,8 @@ namespace {
 }
 
 void SileroVoice::Start() { std::thread(StartBlocking).detach(); }
+
+bool SileroVoice::Installed() { static const bool have = HaveFiles(); return have; }
 
 bool SileroVoice::IsReady() { return g_ready; }
 

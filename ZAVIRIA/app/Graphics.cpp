@@ -3,9 +3,11 @@
 #include "../ImGui/imgui.h"
 
 #include <dcomp.h>
-#include <dxgi1_3.h>
+#include <dxgi1_6.h>
+#include "Settings.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -90,12 +92,66 @@ namespace {
     }
 }
 
+namespace {
+    // Где рисовать интерфейс. [look] gpu: 0 — само (встроенная, если есть и рядом отдельная, а памяти от 8 ГБ),
+    // 1 — всегда встроенная, 2 — всегда отдельная. Нейросети (llama.cpp на Vulkan) работают на отдельной —
+    // так интерфейс не отнимает у них видеокарту и не будит её на ноутбуке.
+    IDXGIAdapter1* PickAdapter() {
+        const int mode = std::atoi(Config::Value("look", "gpu", "0").c_str());
+        // фоны считает видеокарта (ShaderBackdrop): если фон включён, а есть отдельная — всё рисуем на ней, встроенной не хватает
+        const bool heavyBackdrop = Config::Value("look", "backdrop_on", "1") == "1";
+        IDXGIFactory6* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return nullptr;
+        IDXGIAdapter1* integrated = nullptr;
+        IDXGIAdapter1* best = nullptr; SIZE_T bestMem = 0; // самая мощная отдельная
+        bool discrete = false;
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            const bool soft = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            const bool isIntegrated = !soft && d.DedicatedVideoMemory < 1024ull * 1024 * 1024; // у встроенной своей памяти почти нет
+            if (soft) { a->Release(); continue; }
+            if (isIntegrated && !integrated) { integrated = a; continue; }
+            if (!isIntegrated) {
+                discrete = true;
+                if (d.DedicatedVideoMemory > bestMem) { if (best) best->Release(); best = a; bestMem = d.DedicatedVideoMemory; continue; }
+            }
+            a->Release();
+        }
+        factory->Release();
+        if (best && (mode == 2 || (mode == 0 && heavyBackdrop))) { if (integrated) integrated->Release(); return best; }
+        if (best) best->Release();
+        MEMORYSTATUSEX mem{ sizeof(mem) };
+        GlobalMemoryStatusEx(&mem);
+        const bool enoughRam = mem.ullTotalPhys >= 7ull * 1024 * 1024 * 1024; // встроенная берёт память из общей
+        if (integrated && (mode == 1 || (discrete && enoughRam))) return integrated;
+        if (integrated) integrated->Release();
+        return nullptr;
+    }
+}
+
 bool Graphics::Create(HWND window) {
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+    IDXGIAdapter1* adapter = PickAdapter();
+    HRESULT hr = E_FAIL;
+    if (adapter) {
+        hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+                               &g_device, nullptr, &g_context);
+        adapter->Release();
+    }
+    if (FAILED(hr) && FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
             &g_device, nullptr, &g_context)))
         return false;
-    if (!CreateSwapChain(window)) return false;
+    if (!CreateSwapChain(window)) {
+        // на встроенной не вышло (например, монитор подключён к отдельной и драйвер против) — как раньше, по умолчанию
+        if (FAILED(hr)) return false;
+        SafeRelease(g_context);
+        SafeRelease(g_device);
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+                &g_device, nullptr, &g_context)) || !CreateSwapChain(window))
+            return false;
+    }
     CreateTarget();
 
     D3D11_BLEND_DESC bd{};

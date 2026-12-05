@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // Перевод области экрана: сочетание клавиш → выделяешь мышкой место на экране → текст распознаётся (OCR Windows,
 // если не вышло — «глазами» нейросети) и переводится на язык из настроек. Перевод — в окошке рядом с выделением.
@@ -9,6 +11,10 @@ namespace ScreenTranslate {
     void Start();
     void Reload();                      // поменяли сочетание — перерегистрировать
     void Run();                         // начать выделение сейчас (кнопка в настройках)
+    void RunShot();                     // снимок области в буфер обмена (как Ctrl+Alt)
+    void RunSearch();                   // то же для поиска по выделению ([search] hotkey, свой выключатель [search] enabled)
+    inline constexpr const char* kSearchHotkeyDefault = "2|k|83"; // Alt+S
+    std::string Recognize(const std::vector<uint32_t>& px, int w, int h); // текст с картинки (OCR Windows), пусто — не нашлось
     struct Language { const char* code; const char* name; const char* english; };
     const Language* Languages(int& count);
 }

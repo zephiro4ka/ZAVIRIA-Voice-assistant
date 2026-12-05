@@ -88,7 +88,7 @@ namespace {
     std::string Simplify(const std::string& text) {
         std::wstring out;
         for (wchar_t ch : Text::LowerRu(Text::ToWide(text))) {
-            if (IsCharAlphaNumericW(ch) || ch == L'-') out.push_back(ch);
+            if (Os::IsLetterOrDigit(ch) || ch == L'-') out.push_back(ch);
             else if (!out.empty() && out.back() != L' ') out.push_back(L' ');
         }
         while (!out.empty() && out.back() == L' ') out.pop_back();

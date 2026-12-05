@@ -145,7 +145,7 @@ void Security::HardenDllSearch() {
 std::vector<std::string> Security::ChangedFiles() {
     std::vector<std::string> changed;
     if (g_accepted) return changed;
-    const std::wstring base = Text::ExecutableDirectory() + L"\\";
+    const std::wstring base = Text::RuntimeDirectory() + L"\\";
     for (const KnownFile& known : kKnownFiles) {
         const std::wstring path = base + known.path;
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue; // необязательный файл не поставлен

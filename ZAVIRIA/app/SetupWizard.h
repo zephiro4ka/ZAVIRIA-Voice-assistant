@@ -6,7 +6,7 @@
 #include "../ImGui/imgui.h"
 
 namespace SetupWizard {
-    bool Needed();     // ещё не настраивали ([anya] setup нет)
+    bool Needed();     // ещё не настраивали ([app] setup нет)
     void Open();
     void OpenAt(int step); // проверка: сразу нужный шаг
     bool IsOpen();

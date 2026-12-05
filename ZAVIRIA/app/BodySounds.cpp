@@ -12,7 +12,7 @@ namespace {
     constexpr int kFrame = 320;            // 20 мс при 16 кГц
     constexpr int kFrameMs = 20;
 
-    // Пороги «по звуку». Настраиваются в anya.ini, раздел [sounds], — под свой микрофон
+    // Пороги «по звуку». Настраиваются в zaviria.ini, раздел [sounds], — под свой микрофон
     struct Thresholds {
         int maxDurationMs;
         int maxAttackMs;
