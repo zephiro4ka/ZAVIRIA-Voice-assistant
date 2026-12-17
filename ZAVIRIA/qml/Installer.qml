@@ -2,22 +2,24 @@ import QtQuick
 import QtQuick.Controls.Basic
 import Zaviria
 
-// Установщик для Linux (ZAVIRIA-Setup.run → ZAVIRIA --install). Честно: ничего лишнего не включено,
-// каждый модуль виден и настраивается здесь же; «Отмена» работает и во время копирования — после неё ничего не остаётся.
+// Установщик для Linux (ZAVIRIA-Setup.run → ZAVIRIA --install), вид «Островок»: фон и линия Ави как у программы,
+// сверху островок с ходом установки. Честно: ничего лишнего не включено, каждый модуль виден и настраивается здесь же;
+// «Отмена» работает и во время копирования — после неё ничего не остаётся.
 Window {
     id: win
     width: 760; height: 680
-    minimumWidth: 640; minimumHeight: 560
+    minimumWidth: 640; minimumHeight: 580
     visible: true
     title: qsTr("Установка ZAVIRIA")
-    color: "#111114"
+    color: "#0C0C0E"
 
-    readonly property color card: "#1a1a20"
-    readonly property color line: "#2a2a33"
-    readonly property color ink: "#f3f3f7"
-    readonly property color muted: "#9a9aa8"
-    readonly property color accent: "#7c5cff"
+    readonly property color ink: "#F2F2F4"
+    readonly property color muted: Qt.rgba(1, 1, 1, 0.50)
+    readonly property color faint: Qt.rgba(1, 1, 1, 0.38)
+    readonly property color accent: "#8C6CFF"
+    readonly property color danger: "#ff9fb0"
     readonly property string font: "Inter"
+    readonly property string fontHero: "Inter Display"
     property bool askCancel: false
 
     // модули: ключ настройки → включён ли; у некоторых — главная настройка
@@ -35,6 +37,34 @@ Window {
     property bool menu: true
     property bool autostart: false
 
+    // шаги до установки: 0 — модули, 1 — папка. При обновлении модули не спрашиваем
+    property int page: Setup.update ? 1 : 0
+    readonly property bool choosing: Setup.state === 0 || Setup.state === 3
+    readonly property int stepCount: Setup.update ? 2 : 3
+    readonly property int stepNow: choosing ? (Setup.update ? 0 : page) : stepCount - 1
+    readonly property bool roomOk: Setup.freeMb < 0 || Setup.freeMb >= Setup.needMb
+
+    function toggleModule(i) { const m = win.modules.slice(); m[i] = Object.assign({}, m[i], { on: !m[i].on }); win.modules = m }
+    function pickOpt(i, o) { const m = win.modules.slice(); m[i] = Object.assign({}, m[i], { opt: o }); win.modules = m }
+    function next() {
+        if (!choosing) return
+        if (page === 0) { page = 1; return }
+        if (!roomOk) return
+        Setup.target = path.text
+        const map = {}
+        for (const m of win.modules) {
+            map[m.key] = m.on
+            if (m.on && m.optKey) map[m.optKey] = m.opts[m.opt][1]
+        }
+        Setup.start(map, win.menu, win.autostart)
+    }
+    function size(mb) { // 850 МБ, 1,6 ГБ, 1,4 ТБ
+        if (mb < 1000) return Math.max(1, Math.round(mb)) + qsTr(" МБ")
+        if (mb < 1000 * 1024) return (mb / 1024).toLocaleString(Qt.locale(), "f", mb < 10240 ? 1 : 0) + qsTr(" ГБ")
+        return (mb / 1048576).toLocaleString(Qt.locale(), "f", 1) + qsTr(" ТБ")
+    }
+    function back() { if (choosing && page === 1 && !Setup.update) page = 0 }
+
     onClosing: (close) => {
         if (Setup.state === 1) { close.accepted = false; askCancel = true }
     }
@@ -45,178 +75,336 @@ Window {
     property bool closingAfterCancel: false
 
     component Label_: Text { font.family: win.font; color: win.ink; wrapMode: Text.Wrap }
-    component Btn: Rectangle {
+
+    // белая кнопка-капсула — главное действие экрана
+    component MainBtn: Rectangle {
         id: b
         property alias text: t.text
-        property bool primary: false
-        property bool danger: false
         signal clicked()
-        implicitWidth: Math.max(120, t.implicitWidth + 40); implicitHeight: 40; radius: 12
-        color: !enabled ? "#24242b" : primary ? (ma.containsMouse ? Qt.lighter(win.accent, 1.12) : win.accent)
-                                      : danger ? (ma.containsMouse ? "#5a2230" : "#3a1a22") : (ma.containsMouse ? "#2a2a33" : "#202027")
-        border.width: primary ? 0 : 1; border.color: win.line
-        opacity: enabled ? 1 : 0.5
+        width: Math.max(220, t.implicitWidth + 64); height: 50; radius: 25
+        activeFocusOnTab: true
+        color: !enabled ? Qt.rgba(1, 1, 1, 0.12) : ma.pressed ? "#D9D9DF" : ma.containsMouse ? "#FFFFFF" : win.ink
+        scale: ma.pressed ? 0.97 : 1
         Behavior on color { ColorAnimation { duration: 120 } }
-        Text { id: t; anchors.centerIn: parent; font.family: win.font; font.pixelSize: 14; font.weight: Font.DemiBold; color: b.danger ? "#ff9fb0" : win.ink }
-        MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: if (b.enabled) b.clicked() }
+        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        Rectangle { anchors.fill: parent; anchors.margins: -4; radius: parent.radius + 4; color: "transparent"
+                    border.width: 2; border.color: win.accent; visible: b.activeFocus }
+        Text { id: t; anchors.centerIn: parent; font.family: win.font; font.pixelSize: 15; font.weight: Font.DemiBold
+               color: b.enabled ? "#0C0C0E" : win.faint }
+        MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: b.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: if (b.enabled) b.clicked() }
+        Keys.onReturnPressed: if (enabled) clicked()
+        Keys.onSpacePressed: if (enabled) clicked()
     }
-    component Switch_: Rectangle {
-        id: s
-        property bool checked: false
+    // тихая кнопка-ссылка под главной
+    component LinkBtn: Text {
+        id: l
+        signal clicked()
+        property bool warn: false
+        activeFocusOnTab: true
+        font.family: win.font; font.pixelSize: 13; font.underline: activeFocus
+        color: warn ? (lm.containsMouse ? "#ffc2cd" : win.danger) : lm.containsMouse ? win.ink : win.muted
+        Behavior on color { ColorAnimation { duration: 120 } }
+        MouseArea { id: lm; anchors.fill: parent; anchors.margins: -8; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: l.clicked() }
+        Keys.onReturnPressed: clicked()
+        Keys.onSpacePressed: clicked()
+    }
+    // карточка-переключатель: нажал — загорелась
+    component Tile: Rectangle {
+        id: tile
+        property string title
+        property string hint
+        property bool on: false
+        property var opts: null
+        property int opt: 0
         signal toggled()
-        width: 44; height: 24; radius: 12
-        color: checked ? win.accent : "#33333d"
-        Behavior on color { ColorAnimation { duration: 140 } }
-        Rectangle { width: 18; height: 18; radius: 9; y: 3; x: s.checked ? 23 : 3; color: "white"; Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } } }
-        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: s.toggled() }
-    }
-
-    // шапка
-    Row {
-        id: head
-        x: 32; y: 26; spacing: 16
-        Image { source: "qrc:/img/logo.png"; width: 52; height: 52; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true }
-        Column {
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 2
-            Label_ { text: Setup.update ? qsTr("Обновление ZAVIRIA") : qsTr("Установка ZAVIRIA"); font.pixelSize: 24; font.weight: Font.Bold }
-            Label_ { text: qsTr("Голосовая помощница · версия 1.6"); color: win.muted; font.pixelSize: 13 }
-        }
-    }
-
-    // шаг 1: выбор
-    Flickable {
-        id: choose
-        visible: Setup.state === 0 || Setup.state === 3
-        anchors { left: parent.left; right: parent.right; top: head.bottom; bottom: footer.top; margins: 32; topMargin: 22; bottomMargin: 12 }
-        contentHeight: col.height
+        signal picked(int index)
+        readonly property bool expanded: on && !!opts
+        height: expanded ? 128 : 84; radius: 22
+        activeFocusOnTab: true
+        color: on ? (tm.containsMouse ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(1, 1, 1, 0.10))
+                  : (tm.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : Qt.rgba(1, 1, 1, 0.035))
+        border.width: 1; border.color: activeFocus ? win.accent : on ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+        scale: tm.pressed ? 0.98 : 1
         clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-        Column {
-            id: col
-            width: choose.width - 12
-            spacing: 8
-            Label_ { width: parent.width; text: Setup.update ? qsTr("Новая версия встанет на место старой. Настройки, чаты и модели останутся.")
-                                                          : qsTr("Что включить сразу. Лишнее выключено — всё меняется потом в настройках."); color: win.muted; font.pixelSize: 14 }
-            Item { width: 1; height: 4 }
+        Behavior on height { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+        Behavior on color { ColorAnimation { duration: 140 } }
+        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        MouseArea { id: tm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: tile.toggled() }
+        Keys.onSpacePressed: toggled()
+        Keys.onReturnPressed: toggled()
+        Rectangle { // круг: «+» или галка
+            x: 16; y: 22; width: 40; height: 40; radius: 20
+            color: tile.on ? win.accent : Qt.rgba(1, 1, 1, 0.06)
+            scale: tile.on ? 1 : 0.92
+            Behavior on color { ColorAnimation { duration: 160 } }
+            Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
+            Text { anchors.centerIn: parent; text: tile.on ? "✓" : "+"; font.family: win.font; font.pixelSize: 17; font.weight: Font.Bold
+                   color: tile.on ? "white" : win.muted }
+        }
+        Label_ { x: 70; y: 20; width: parent.width - 86; text: tile.title; font.pixelSize: 15; font.weight: Font.DemiBold; elide: Text.ElideRight; wrapMode: Text.NoWrap }
+        Label_ { x: 70; y: 44; width: parent.width - 86; text: tile.hint; color: win.muted; font.pixelSize: 13; elide: Text.ElideRight; wrapMode: Text.NoWrap }
+        Row { // главная настройка модуля — только у включённого
+            x: 70; y: 84; spacing: 6
+            opacity: tile.expanded ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 160 } }
             Repeater {
-                model: Setup.update ? [] : win.modules
+                model: tile.opts || []
                 delegate: Rectangle {
                     required property var modelData
                     required property int index
-                    width: col.width; radius: 14
-                    height: modelData.on && modelData.opts ? 92 : 60
-                    color: modelData.on ? "#1e1e26" : win.card
-                    border.width: 1; border.color: modelData.on ? "#3a3450" : win.line
-                    Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                    clip: true
-                    Label_ { x: 16; y: 11; text: modelData.title; font.pixelSize: 15; font.weight: Font.DemiBold }
-                    Label_ { x: 16; y: 33; width: parent.width - 100; text: modelData.hint; color: win.muted; font.pixelSize: 12.5; elide: Text.ElideRight; wrapMode: Text.NoWrap }
-                    Switch_ { anchors.right: parent.right; anchors.rightMargin: 16; y: 18; checked: modelData.on
-                              onToggled: { const m = win.modules.slice(); m[index].on = !m[index].on; win.modules = m } }
-                    Row {
-                        visible: !!modelData.opts
-                        x: 16; y: 58; spacing: 6
-                        Repeater {
-                            model: modelData.opts || []
-                            delegate: Rectangle {
-                                required property var modelData
-                                required property int index
-                                readonly property int mod: parent.parent.index
-                                width: 104; height: 26; radius: 8
-                                color: win.modules[mod].opt === index ? "#3a2f6b" : "#24242c"
-                                border.width: 1; border.color: win.modules[mod].opt === index ? win.accent : win.line
-                                Text { anchors.centerIn: parent; text: modelData[0]; font.family: win.font; font.pixelSize: 12.5; color: win.ink }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                            onClicked: { const m = win.modules.slice(); m[parent.mod].opt = parent.index; win.modules = m } }
-                            }
+                    readonly property bool sel: tile.opt === index
+                    width: Math.min(96, (tile.width - 86 - 12) / 3); height: 28; radius: 14
+                    color: sel ? win.ink : om.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Text { anchors.centerIn: parent; width: parent.width - 8; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                           text: modelData[0]; font.family: win.font; font.pixelSize: 12; font.weight: Font.Medium
+                           color: parent.sel ? "#0C0C0E" : win.ink }
+                    MouseArea { id: om; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: tile.picked(parent.index) }
+                }
+            }
+        }
+    }
+
+    // фон программы: графит и линия Ави. 30 кадров в секунду и только пока окно в фокусе
+    ShaderEffect {
+        id: bg
+        anchors.fill: parent
+        property real time: 6
+        property real aspect: width / Math.max(1, height)
+        property real light: 0
+        property real level: Setup.state === 1 ? Setup.progress : Setup.state === 2 ? 1 : 0
+        property color topColor: "#0C0C0E"
+        property color bottomColor: "#17161B"
+        property real style: 0
+        fragmentShader: "qrc:/shaders/graphite.frag.qsb"
+        Behavior on level { NumberAnimation { duration: 400 } }
+    }
+    Timer {
+        interval: 33; repeat: true; running: win.active && win.visibility !== Window.Minimized
+        property double last: Date.now()
+        onRunningChanged: last = Date.now()
+        onTriggered: { const now = Date.now(); bg.time = (bg.time + Math.min(0.1, (now - last) / 1000) * 0.6) % 48.0; last = now }
+    }
+
+    // островок: шаг, ход установки, итог
+    Rectangle {
+        id: island
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 16; height: 44; radius: 22; color: "#000000"
+        border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.06)
+        width: islandRow.implicitWidth + 24
+        Behavior on width { NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
+        clip: true
+        Row {
+            id: islandRow
+            x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+            Image { source: "qrc:/img/logo.png"; width: 26; height: 26; anchors.verticalCenter: parent.verticalCenter; mipmap: true; smooth: true }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                font.family: win.font; font.pixelSize: 13; font.weight: Font.Medium; color: win.ink; font.features: { "tnum": 1 }
+                text: Setup.state === 1 ? qsTr("Ставлю · %1%").arg(Math.round(Setup.progress * 100))
+                    : Setup.state === 2 ? qsTr("Готово")
+                    : Setup.state === 4 ? qsTr("Отменено")
+                    : Setup.state === 3 ? qsTr("Не получилось")
+                    : qsTr("Шаг %1 из %2 · %3").arg(win.stepNow + 1).arg(win.stepCount)
+                                           .arg(win.page === 0 ? qsTr("модули") : qsTr("папка"))
+            }
+            Item { width: 4; height: 1 }
+            Row { // точки шагов; во время установки — полоска хода
+                visible: Setup.state !== 1
+                anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                Repeater {
+                    model: win.stepCount
+                    Rectangle {
+                        required property int index
+                        width: index === win.stepNow && Setup.state !== 2 ? 18 : 6; height: 6; radius: 3
+                        color: Setup.state === 2 || index < win.stepNow ? win.accent : index === win.stepNow ? win.ink : Qt.rgba(1, 1, 1, 0.2)
+                        Behavior on width { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+                        Behavior on color { ColorAnimation { duration: 200 } }
+                    }
+                }
+            }
+            Rectangle {
+                visible: Setup.state === 1
+                anchors.verticalCenter: parent.verticalCenter
+                width: 90; height: 6; radius: 3; color: Qt.rgba(1, 1, 1, 0.14)
+                Rectangle { height: parent.height; radius: 3; color: win.accent; width: parent.width * Setup.progress
+                            Behavior on width { NumberAnimation { duration: 200 } } }
+            }
+            Item { width: 2; height: 1 }
+        }
+    }
+
+    // заголовок экрана
+    Column {
+        id: heading
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: choosing ? 96 : Math.max(120, (win.height - 300) / 2)
+        Behavior on y { NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
+        width: Math.min(win.width - 80, 620)
+        spacing: 10
+        Label_ {
+            width: parent.width; horizontalAlignment: Text.AlignHCenter
+            font.family: win.fontHero; font.pixelSize: win.width < 700 ? 32 : 38; font.weight: Font.Black; font.letterSpacing: -0.8
+            text: Setup.state === 1 ? qsTr("Ставлю ZAVIRIA")
+                : Setup.state === 2 ? qsTr("Готово!")
+                : Setup.state === 4 ? qsTr("Отменено")
+                : win.page === 0 ? qsTr("Что включить сразу?")
+                : Setup.update ? qsTr("Обновить ZAVIRIA?") : qsTr("Куда поставить?")
+        }
+        Label_ {
+            width: parent.width; horizontalAlignment: Text.AlignHCenter; color: win.muted; font.pixelSize: 14
+            text: Setup.state === 1 || Setup.state === 4 ? Setup.stage
+                : Setup.state === 2 ? qsTr("Ави ждёт — скажи «Ави» или напиши в строке.")
+                : win.page === 0 ? qsTr("Нажми, чтобы включить. Остальное — потом в настройках.")
+                : Setup.update ? qsTr("Новая версия встанет на место старой. Настройки, чаты и модели останутся.")
+                : qsTr("Пароль не нужен: всё живёт в твоей домашней папке.")
+        }
+    }
+
+    // шаг «модули»
+    Flickable {
+        id: modsView
+        visible: choosing && win.page === 0
+        anchors { left: parent.left; right: parent.right; top: heading.bottom; bottom: actions.top; topMargin: 28; bottomMargin: 16 }
+        contentHeight: grid.height
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        Column { // по две карточки в ряд, ряд по высоте старшей — раскрытая карточка не оставляет дыр
+            id: grid
+            x: (modsView.width - width) / 2
+            width: Math.min(modsView.width - 80, 620)
+            spacing: 12
+            Repeater {
+                model: Math.ceil(win.modules.length / 2)
+                Row {
+                    id: pair
+                    required property int index
+                    spacing: 12
+                    Repeater {
+                        model: 2
+                        Tile {
+                            required property int index
+                            readonly property int mi: pair.index * 2 + index
+                            readonly property var m: win.modules[mi] || ({})
+                            visible: mi < win.modules.length
+                            width: (grid.width - 12) / 2
+                            title: m.title || ""; hint: m.hint || ""; on: !!m.on; opts: m.opts || null; opt: m.opt || 0
+                            onToggled: win.toggleModule(mi)
+                            onPicked: (o) => win.pickOpt(mi, o)
                         }
                     }
                 }
             }
-            Item { width: 1; height: 8 }
-            Label_ { text: qsTr("Куда поставить"); font.pixelSize: 15; font.weight: Font.DemiBold }
-            Rectangle {
-                width: col.width; height: 42; radius: 12; color: win.card; border.width: 1; border.color: path.activeFocus ? win.accent : win.line
-                TextInput { id: path; anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 14; verticalAlignment: TextInput.AlignVCenter
-                            text: Setup.target; font.family: win.font; font.pixelSize: 13.5; color: win.ink; selectByMouse: true; clip: true
-                            onEditingFinished: Setup.target = text }
-            }
-            Label_ { width: col.width; font.pixelSize: 12.5; color: Setup.freeMb >= 0 && Setup.freeMb < Setup.needMb ? "#ff9fb0" : win.muted
-                     text: qsTr("Нужно %1 МБ, свободно %2 МБ. Пароль не нужен: всё в твоей домашней папке.").arg(Math.round(Setup.needMb)).arg(Setup.freeMb < 0 ? "?" : Math.round(Setup.freeMb)) }
-            Item { width: 1; height: 4 }
-            Row { spacing: 12; visible: !Setup.update
-                  Switch_ { checked: win.menu; onToggled: win.menu = !win.menu }
-                  Label_ { text: qsTr("Значок в меню приложений"); font.pixelSize: 14; anchors.verticalCenter: parent.verticalCenter } }
-            Row { spacing: 12; visible: !Setup.update
-                  Switch_ { checked: win.autostart; onToggled: win.autostart = !win.autostart }
-                  Label_ { text: qsTr("Запускать вместе с системой"); font.pixelSize: 14; anchors.verticalCenter: parent.verticalCenter } }
-            Label_ { visible: Setup.state === 3; width: col.width; text: Setup.stage; color: "#ff9fb0"; font.pixelSize: 13.5 }
         }
     }
 
-    // шаг 2 и 3: ход и итог
+    // шаг «папка»
     Column {
-        visible: Setup.state === 1 || Setup.state === 2 || Setup.state === 4
-        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 48 }
-        spacing: 14
-        Label_ { width: parent.width; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 22; font.weight: Font.Bold
-                 text: Setup.state === 2 ? qsTr("Готово!") : Setup.state === 4 ? qsTr("Отменено") : qsTr("Ставлю ZAVIRIA") }
-        Label_ { width: parent.width; horizontalAlignment: Text.AlignHCenter; color: win.muted; font.pixelSize: 14; text: Setup.stage }
+        id: folderView
+        visible: choosing && win.page === 1
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: heading.bottom; anchors.topMargin: 28
+        width: Math.min(win.width - 80, 620)
+        spacing: 12
         Rectangle {
-            visible: Setup.state === 1
-            width: parent.width; height: 8; radius: 4; color: "#24242c"
-            Rectangle { height: parent.height; radius: 4; width: parent.width * Setup.progress; color: win.accent
-                        Behavior on width { NumberAnimation { duration: 200 } } }
+            width: parent.width; height: 56; radius: 22
+            color: Qt.rgba(1, 1, 1, path.activeFocus ? 0.08 : 0.05)
+            border.width: 1; border.color: path.activeFocus ? win.accent : Qt.rgba(1, 1, 1, 0.08)
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Text { x: 20; anchors.verticalCenter: parent.verticalCenter; text: "⌂"; font.pixelSize: 18; color: win.muted }
+            TextInput {
+                id: path
+                anchors { fill: parent; leftMargin: 48; rightMargin: 20 }
+                verticalAlignment: TextInput.AlignVCenter
+                text: Setup.target; font.family: win.font; font.pixelSize: 14; color: win.ink
+                selectByMouse: true; selectionColor: Qt.alpha(win.accent, 0.6); clip: true
+                onEditingFinished: Setup.target = text
+                Keys.onReturnPressed: win.next()
+            }
         }
-        Label_ { visible: Setup.state === 1; width: parent.width; horizontalAlignment: Text.AlignHCenter; color: win.muted; font.pixelSize: 13
-                 text: Math.round(Setup.progress * 100) + "%" }
+        Label_ {
+            width: parent.width; font.pixelSize: 13; leftPadding: 20
+            color: win.roomOk ? win.muted : win.danger
+            font.features: { "tnum": 1 }
+            text: qsTr("Нужно %1, свободно %2").arg(win.size(Setup.needMb)).arg(Setup.freeMb < 0 ? "?" : win.size(Setup.freeMb))
+                  + (win.roomOk ? "" : qsTr(" — не хватает места"))
+        }
+        Item { width: 1; height: 4 }
+        Row {
+            visible: !Setup.update
+            spacing: 12
+            Tile { width: (folderView.width - 12) / 2; title: qsTr("Значок в меню"); hint: qsTr("ZAVIRIA среди приложений"); on: win.menu; onToggled: win.menu = !win.menu }
+            Tile { width: (folderView.width - 12) / 2; title: qsTr("С системой"); hint: qsTr("Запускать при входе"); on: win.autostart; onToggled: win.autostart = !win.autostart }
+        }
+        Label_ { visible: Setup.state === 3; width: parent.width; horizontalAlignment: Text.AlignHCenter; text: Setup.stage; color: win.danger; font.pixelSize: 14 }
+    }
+
+    // ход установки: крупные цифры
+    Text {
+        visible: Setup.state === 1
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: heading.bottom; anchors.topMargin: 24
+        text: Math.round(Setup.progress * 100) + "%"
+        font.family: win.fontHero; font.pixelSize: 72; font.weight: Font.Black; font.features: { "tnum": 1 }
+        color: win.ink; opacity: 0.9
+    }
+
+    // действия внизу: одна главная кнопка и тихая ссылка
+    Column {
+        id: actions
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 28
+        spacing: 14
+        MainBtn {
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: Setup.state !== 1 && Setup.state !== 4
+            enabled: !(choosing && win.page === 1) || win.roomOk
+            text: Setup.state === 2 ? qsTr("Запустить")
+                : win.page === 0 ? qsTr("Дальше  →")
+                : Setup.state === 3 ? qsTr("Попробовать ещё")
+                : Setup.update ? qsTr("Обновить") : qsTr("Установить")
+            onClicked: Setup.state === 2 ? (Setup.launch(), Setup.quit()) : win.next()
+        }
+        LinkBtn {
+            anchors.horizontalCenter: parent.horizontalCenter
+            warn: Setup.state === 1
+            text: Setup.state === 1 ? qsTr("Отменить")
+                : choosing && win.page === 1 && !Setup.update ? qsTr("Назад")
+                : qsTr("Закрыть")
+            onClicked: Setup.state === 1 ? (win.askCancel = true)
+                     : choosing && win.page === 1 && !Setup.update ? win.back()
+                     : Setup.quit()
+        }
     }
 
     // предупреждение об отмене
     Rectangle {
-        visible: win.askCancel
-        anchors.fill: parent; color: "#aa000000"; z: 10
+        visible: opacity > 0
+        opacity: win.askCancel ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 160 } }
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.6); z: 10
         MouseArea { anchors.fill: parent }
         Rectangle {
-            anchors.centerIn: parent; width: 420; height: 170; radius: 16; color: "#1d1d24"; border.width: 1; border.color: win.line
+            anchors.centerIn: parent; width: Math.min(420, win.width - 48); height: dlg.implicitHeight + 48; radius: 24
+            color: "#16161A"; border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.08)
+            scale: win.askCancel ? 1 : 0.96
+            Behavior on scale { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
             Column {
-                anchors.fill: parent; anchors.margins: 22; spacing: 12
-                Label_ { width: parent.width; text: qsTr("Прервать установку?"); font.pixelSize: 17; font.weight: Font.DemiBold }
-                Label_ { width: parent.width; text: qsTr("Всё, что успело скопироваться, будет удалено."); color: win.muted; font.pixelSize: 13.5 }
+                id: dlg
+                x: 24; y: 24; width: parent.width - 48; spacing: 10
+                Label_ { width: parent.width; text: qsTr("Прервать установку?"); font.family: win.fontHero; font.pixelSize: 20; font.weight: Font.Bold }
+                Label_ { width: parent.width; text: qsTr("Всё, что успело скопироваться, будет удалено."); color: win.muted; font.pixelSize: 14 }
+                Item { width: 1; height: 8 }
                 Row {
-                    anchors.right: parent.right; spacing: 10
-                    Btn { text: qsTr("Продолжить"); primary: true; onClicked: win.askCancel = false }
-                    Btn { text: qsTr("Прервать"); danger: true; onClicked: { win.askCancel = false; Setup.cancel() } }
+                    anchors.right: parent.right; spacing: 20
+                    LinkBtn { anchors.verticalCenter: parent.verticalCenter; warn: true; text: qsTr("Прервать"); onClicked: { win.askCancel = false; Setup.cancel() } }
+                    MainBtn { width: 160; text: qsTr("Продолжить"); onClicked: win.askCancel = false }
                 }
             }
         }
-    }
-
-    // кнопки внизу
-    Row {
-        id: footer
-        anchors { right: parent.right; bottom: parent.bottom; margins: 28 }
-        spacing: 10
-        Btn { visible: Setup.state === 0 || Setup.state === 3 || Setup.state === 4; text: qsTr("Закрыть"); onClicked: Setup.quit() }
-        Btn { visible: Setup.state === 1; text: qsTr("Отменить"); danger: true; onClicked: win.askCancel = true }
-        Btn {
-            visible: Setup.state === 0 || Setup.state === 3
-            primary: true
-            enabled: Setup.freeMb < 0 || Setup.freeMb >= Setup.needMb
-            text: Setup.update ? qsTr("Обновить") : qsTr("Установить")
-            onClicked: {
-                Setup.target = path.text
-                const map = {}
-                for (const m of win.modules) {
-                    map[m.key] = m.on
-                    if (m.on && m.optKey) map[m.optKey] = m.opts[m.opt][1]
-                }
-                Setup.start(map, win.menu, win.autostart)
-            }
-        }
-        Btn { visible: Setup.state === 2; text: qsTr("Закрыть"); onClicked: Setup.quit() }
-        Btn { visible: Setup.state === 2; primary: true; text: qsTr("Запустить"); onClicked: { Setup.launch(); Setup.quit() } }
     }
 }

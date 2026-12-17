@@ -1,4 +1,4 @@
-# Замер для «минимальных требований» на сайте (Windows): память и процессор ZAVIRIA вместе с её помощниками,
+﻿# Замер для «минимальных требований» на сайте (Windows): память и процессор ZAVIRIA вместе с её помощниками,
 # видеопамять, место на диске. Запуск: powershell -ExecutionPolicy Bypass -File tools\measure.ps1 [-Seconds 120]
 # Пока идёт замер — пользуйся программой как обычно (музыка, разговор с Ави), чтобы попали и пики.
 param([int]$Seconds = 120)
@@ -17,7 +17,7 @@ function Tree([int]$id) {
 function Sample {
     $ps = Tree $main.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }
     [pscustomobject]@{ Ws = ($ps | Measure-Object WorkingSet64 -Sum).Sum; Own = (Get-Process -Id $main.Id).WorkingSet64
-                       Cpu = ($ps | Measure-Object TotalProcessorTime -Sum -Property { $_.TotalProcessorTime.TotalMilliseconds }).Sum; Ids = $ps.Id }
+                       Cpu = ($ps | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum; Ids = $ps.Id }
 }
 function Vram($ids) {
     try {
@@ -29,7 +29,7 @@ function Vram($ids) {
 
 Write-Host "Замер $Seconds с, процесс $($main.Id) ($($main.Path))…"
 $prev = Sample; $t0 = Get-Date
-$sumW = 0; $maxW = 0; $sumO = 0; $maxO = 0; $sumC = 0; $maxC = 0; $maxV = 0; $n = 0
+$sumW = 0.0; $maxW = 0.0; $sumO = 0.0; $maxO = 0.0; $sumC = 0.0; $maxC = 0.0; $maxV = 0.0; $n = 0 # дробные: на гигабайтах Int32 переполняется
 for ($i = 0; $i -lt $Seconds; $i++) {
     Start-Sleep -Seconds 1
     if (-not (Get-Process -Id $main.Id -ErrorAction SilentlyContinue)) { Write-Warning 'Программа закрылась — замер прерван'; break }

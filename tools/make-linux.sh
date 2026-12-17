@@ -50,7 +50,23 @@ DESK
 cp "$ROOT/assets/logo.png" "$WORK/zaviria.png"
 
 export QML_SOURCES_PATHS="$SRC/qml"
-export QMAKE="$(command -v qmake6 || command -v qmake)"
+REAL_QMAKE="$(command -v qmake6 || command -v qmake)"
+# Модули Qt — через свою папку ссылок без модуля картинок JPEG XR из KDE: его библиотеки часто нет в системе,
+# и linuxdeploy тогда падает (программе он не нужен). qmake подменяем обёрткой, которая указывает на эту папку
+FARM="$WORK/qt-plugins"
+REAL_PLUG="$("$REAL_QMAKE" -query QT_INSTALL_PLUGINS)"
+for dir in "$REAL_PLUG"/*/; do
+    name="$(basename "$dir")"; mkdir -p "$FARM/$name"
+    for f in "$dir"*; do [ "$(basename "$f")" = kimg_jxr.so ] || ln -s "$f" "$FARM/$name/"; done
+done
+cat > "$WORK/qmake" <<QM
+#!/bin/sh
+if [ "\$1" = "-query" ] && [ "\$2" = "QT_INSTALL_PLUGINS" ]; then echo "$FARM"; exit 0; fi
+if [ "\$1" = "-query" ] && [ -z "\$2" ]; then "$REAL_QMAKE" -query | sed "s|^QT_INSTALL_PLUGINS:.*|QT_INSTALL_PLUGINS:$FARM|"; exit 0; fi
+exec "$REAL_QMAKE" "\$@"
+QM
+chmod +x "$WORK/qmake"
+export QMAKE="$WORK/qmake"
 export EXTRA_PLATFORM_PLUGINS="libqwayland.so;libqxcb.so"
 export EXTRA_QT_MODULES="waylandclient"
 export APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1
@@ -62,6 +78,7 @@ for dir in wayland-shell-integration wayland-decoration-client wayland-graphics-
     [ -d "$QTPLUG/$dir" ] && mkdir -p "$APPDIR/usr/plugins/$dir" && cp -n "$QTPLUG/$dir/"*.so "$APPDIR/usr/plugins/$dir/"
 done
 rm -f "$APPDIR/usr/bin/zaviria.ini"
+rm -f "$APPDIR/usr/plugins/imageformats/kimg_jxr.so" # без своей библиотеки он всё равно не загрузится
 
 echo "== Упаковка"
 mkdir -p "$DIST"
