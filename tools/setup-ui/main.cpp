@@ -440,10 +440,9 @@ namespace {
                     if (!b.empty() && b.back() == '\r') b.pop_back();
                     int item = g_item; // пункт списка узнаём по подписи, назад он не откатывается
                     if (b.find("распознавание") != std::string::npos) item = 0;
-                    else if (b.find("голос") != std::string::npos) item = 1;
-                    else if (b.find("пульт") != std::string::npos) item = 2;
-                    else if (b.find("нейросеть") != std::string::npos) item = 3;
-                    else if (b.find("Копирую") != std::string::npos) item = 4;
+                    else if (b.find("пульт") != std::string::npos) item = 1;
+                    else if (b.find("нейросеть") != std::string::npos) item = 2;
+                    else if (b.find("Копирую") != std::string::npos) item = 3;
                     if (item >= g_item) { g_item = item; g_percent = std::clamp(std::atoi(a.c_str()), 0, 100); }
                     if (!b.empty()) g_stage = b;
                 }
@@ -667,10 +666,10 @@ namespace {
     }
 
     float OverallPercent() {
-        const double weights[] = { 0.2, 0.3, 0.05, kModels[g_model].gb, 0.2 };
+        const double weights[] = { 0.5, 0.05, kModels[g_model].gb, 0.2 };
         double total = 0, passed = 0;
-        for (int i = 0; i < 5; ++i) {
-            if (i == 3 && g_model == 4) continue;
+        for (int i = 0; i < 4; ++i) {
+            if (i == 2 && g_model == 4) continue;
             total += weights[i];
             if (i < g_item) passed += weights[i];
             else if (i == g_item) passed += weights[i] * g_percent / 100.0;
@@ -701,10 +700,10 @@ namespace {
             dl->PopClipRect();
         }
         y += P(34);
-        const char* names[] = { "Распознавание речи", "Голос", "Пульт в Telegram", "Нейросеть", "Установка файлов" };
+        const char* names[] = { "Распознавание речи", "Пульт в Telegram", "Нейросеть", "Установка файлов" };
         const float lw = std::min(P(420), r.x1 - r.x0), lx = (r.x0 + r.x1 - lw) * 0.5f;
-        for (int i = 0; i < 5; ++i) {
-            if (i == 3 && g_model == 4) continue;
+        for (int i = 0; i < 4; ++i) {
+            if (i == 2 && g_model == 4) continue;
             const bool done = i < g_item, current = i == g_item;
             const ImVec2 p0(lx, y), p1(lx + lw, y + P(40));
             if (current) dl->AddRectFilled(p0, p1, C(255, 255, 255, 0.06f), P(20));
@@ -1029,7 +1028,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     for (int i = 1; i < argc; ++i) {
         if (!wcscmp(argv[i], L"--page") && i + 1 < argc) {
             g_page = g_next = std::clamp(_wtoi(argv[++i]), 0, 4);
-            if (g_page == Installing) { g_percent = 66; g_item = 1; g_shownPercent = 8; g_stage = "Скачиваю: голос"; }
+            if (g_page == Installing) { g_percent = 66; g_item = 1; g_shownPercent = 8; g_stage = "Скачиваю: пульт в Telegram"; }
         }
         if (!wcscmp(argv[i], L"--autorun")) autorun = true;
         if (!wcscmp(argv[i], L"--update")) { autorun = true; g_autoUpdate = true; }
