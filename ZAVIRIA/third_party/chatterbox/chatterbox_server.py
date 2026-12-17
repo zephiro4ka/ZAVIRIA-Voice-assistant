@@ -15,6 +15,24 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+# Ключ этого запуска ZAVIRIA (переменная окружения от программы): без него сервер не отвечает —
+# другие программы на компьютере не могут пользоваться голосом/переводом/распознаванием в обход Ави
+import hmac as _hmac
+import os as _zos
+_ZAVIRIA_TOKEN = _zos.environ.get("ZAVIRIA_TOKEN", "")
+
+
+def _authorized(handler) -> bool:
+    if not _ZAVIRIA_TOKEN:
+        return True
+    if _hmac.compare_digest(handler.headers.get("Authorization", ""), "Bearer " + _ZAVIRIA_TOKEN):
+        return True
+    handler.send_response(403)
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+    return False
+
+
 import numpy as np
 import torch
 import torchaudio.functional as AF
@@ -132,6 +150,8 @@ def main() -> None:
             pass
 
         def do_GET(self):
+            if not _authorized(self):
+                return
             if self.path != "/health":
                 return self._reply(404, b"not found", "text/plain")
             if state.get("ready"):
@@ -139,6 +159,8 @@ def main() -> None:
             self._reply(503, b"cpu", "text/plain")  # ждём свободную видеокарту
 
         def do_POST(self):
+            if not _authorized(self):
+                return
             if self.path != "/tts":
                 return self._reply(404, b"not found", "text/plain")
             try:

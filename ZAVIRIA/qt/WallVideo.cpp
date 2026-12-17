@@ -6,6 +6,7 @@
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d10.h>
@@ -14,12 +15,21 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wrl/client.h>
+#else
+#include "Platform.h"
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
+}
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 
+#ifdef _WIN32
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -109,6 +119,8 @@ namespace {
     }
 }
 
+#endif
+
 WallVideo::WallVideo(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
 }
@@ -169,6 +181,7 @@ void WallVideo::Stop() {
     m_fresh = false;
 }
 
+#ifdef _WIN32
 void WallVideo::Run(std::wstring file, int maxW, int maxH) {
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const bool mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
@@ -257,6 +270,103 @@ void WallVideo::Run(std::wstring file, int maxW, int maxH) {
     if (com) CoUninitialize();
     if (!ok && !m_quit) QMetaObject::invokeMethod(this, [this] { SetFailed(true); }, Qt::QueuedConnection);
 }
+
+#else
+// Linux: FFmpeg декодирует на процессоре в несколько потоков, swscale сразу уменьшает кадр до размера окна. Без звука, по кругу.
+void WallVideo::Run(std::wstring file, int maxW, int maxH) {
+    bool ok = false;
+    AVFormatContext* format = nullptr;
+    AVCodecContext* codec = nullptr;
+    SwsContext* scale = nullptr;
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    const std::string path = Os::ToUtf8(file);
+    int stream = -1;
+    if (packet && frame && avformat_open_input(&format, path.c_str(), nullptr, nullptr) == 0 && avformat_find_stream_info(format, nullptr) >= 0) {
+        const AVCodec* decoder = nullptr;
+        stream = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
+        if (stream >= 0 && decoder && (codec = avcodec_alloc_context3(decoder)) &&
+            avcodec_parameters_to_context(codec, format->streams[stream]->codecpar) >= 0) {
+            codec->thread_count = 0; // столько потоков, сколько ядер
+            ok = avcodec_open2(codec, decoder, nullptr) == 0;
+        }
+    }
+    if (ok) {
+        const AVRational base = format->streams[stream]->time_base;
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point start = Clock::now();
+        int64_t firstTs = AV_NOPTS_VALUE;
+        int errors = 0, outW = 0, outH = 0, srcW = 0, srcH = 0, srcFormat = -1;
+        bool any = false;
+        while (!m_quit) {
+            {
+                std::unique_lock lock(m_mutex);
+                if (m_paused) {
+                    const auto pausedAt = Clock::now();
+                    m_wake.wait(lock, [&] { return !m_paused || m_quit; });
+                    start += Clock::now() - pausedAt; // после паузы — с того же места
+                    if (m_quit) break;
+                }
+            }
+            const int read = av_read_frame(format, packet);
+            if (read == AVERROR_EOF) { // по кругу
+                if (!any) { ok = false; break; }
+                av_seek_frame(format, stream, 0, AVSEEK_FLAG_BACKWARD);
+                avcodec_flush_buffers(codec);
+                firstTs = AV_NOPTS_VALUE;
+                continue;
+            }
+            if (read < 0) { if (++errors > 5) { ok = false; break; } continue; }
+            if (packet->stream_index != stream) { av_packet_unref(packet); continue; }
+            const int sent = avcodec_send_packet(codec, packet);
+            av_packet_unref(packet);
+            if (sent < 0 && sent != AVERROR(EAGAIN)) { if (++errors > 5) { ok = false; break; } continue; }
+            while (!m_quit && avcodec_receive_frame(codec, frame) == 0) {
+                errors = 0;
+                any = true;
+                const int64_t ts = frame->best_effort_timestamp == AV_NOPTS_VALUE ? 0 : frame->best_effort_timestamp;
+                if (firstTs == AV_NOPTS_VALUE) { firstTs = ts; start = Clock::now(); }
+                const auto due = start + std::chrono::microseconds(av_rescale_q(ts - firstTs, base, AVRational{ 1, 1000000 }));
+                const auto now = Clock::now();
+                if (due < now - std::chrono::milliseconds(100)) { av_frame_unref(frame); continue; } // отстали — кадр пропускаем
+                if (due > now) {
+                    std::unique_lock lock(m_mutex);
+                    m_wake.wait_until(lock, due, [&] { return m_quit.load(); });
+                    if (m_quit) break;
+                }
+                if (frame->width != srcW || frame->height != srcH || frame->format != srcFormat) {
+                    srcW = frame->width; srcH = frame->height; srcFormat = frame->format;
+                    const double k = std::min({ 1.0, double(maxW) / srcW, double(maxH) / srcH });
+                    outW = std::max(2, int(srcW * k) & ~1);
+                    outH = std::max(2, int(srcH * k) & ~1);
+                    sws_freeContext(scale);
+                    scale = sws_getContext(srcW, srcH, static_cast<AVPixelFormat>(srcFormat), outW, outH, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                }
+                if (scale) {
+                    QImage img(outW, outH, QImage::Format_RGB32); // BGRA в памяти = RGB32
+                    uint8_t* dst[4] = { img.bits(), nullptr, nullptr, nullptr };
+                    const int dstStride[4] = { static_cast<int>(img.bytesPerLine()), 0, 0, 0 };
+                    sws_scale(scale, frame->data, frame->linesize, 0, srcH, dst, dstStride);
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_frame = std::move(img);
+                        m_fresh = true;
+                    }
+                    QMetaObject::invokeMethod(this, &QQuickItem::update, Qt::QueuedConnection);
+                }
+                av_frame_unref(frame);
+            }
+        }
+    }
+    if (!ok) Log::Write("обои: не удалось открыть видео");
+    sws_freeContext(scale);
+    avcodec_free_context(&codec);
+    avformat_close_input(&format);
+    av_frame_free(&frame);
+    av_packet_free(&packet);
+    if (!ok && !m_quit) QMetaObject::invokeMethod(this, [this] { SetFailed(true); }, Qt::QueuedConnection);
+}
+#endif
 
 QSGNode* WallVideo::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     auto* node = static_cast<QSGSimpleTextureNode*>(old);

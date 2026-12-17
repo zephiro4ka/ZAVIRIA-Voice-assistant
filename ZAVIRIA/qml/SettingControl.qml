@@ -47,9 +47,32 @@ Loader {
                 danger: root.d.danger === true
                 primary: root.d.primary === true
                 onClicked: {
+                    if (root.d.confirm) { confirmBox.open(); return } // своё предупреждение плашкой
                     if (root.d.danger && !root.armed) { root.armed = true; disarm.restart(); return }
                     root.armed = false
                     Prefs.act(root.d.act, root.d.arg)
+                }
+            }
+            Popup { // предупреждение перед необратимым: текст целиком, «Отмена» — по умолчанию
+                id: confirmBox
+                parent: Overlay.overlay
+                anchors.centerIn: parent
+                modal: true
+                width: Math.min(460 * Theme.k, parent ? parent.width - 40 : 460)
+                padding: Theme.s4
+                background: PopupBg {}
+                contentItem: Column {
+                    spacing: Theme.s3
+                    Text { width: parent.width; text: root.d.confirmTitle || root.d.t; wrapMode: Text.Wrap
+                           font.family: Theme.font; font.pixelSize: Theme.fBody + 2; font.weight: Font.DemiBold; color: Theme.ink }
+                    Text { width: parent.width; text: root.d.confirm || ""; wrapMode: Text.Wrap; textFormat: Text.StyledText
+                           font.family: Theme.font; font.pixelSize: Theme.fSmall + 1; color: Theme.inkMuted; lineHeight: 1.2 }
+                    Row {
+                        anchors.right: parent.right
+                        spacing: Theme.s2
+                        ZButton { text: qsTr("Отмена"); primary: true; focus: true; onClicked: confirmBox.close() }
+                        ZButton { text: root.d.confirmYes || root.d.b; danger: true; onClicked: { confirmBox.close(); Prefs.act(root.d.act, root.d.arg) } }
+                    }
                 }
             }
             ZButton { visible: !!root.d.b2; text: root.d.b2 || ""; onClicked: Prefs.act(root.d.act2) }

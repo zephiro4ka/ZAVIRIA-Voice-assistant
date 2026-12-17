@@ -7,6 +7,13 @@
 
 #include <cstdlib>
 
+std::wstring Os::FromCp1251(const std::string& text) {
+    if (text.empty()) return {};
+    std::wstring wide(text.size(), L'\0');
+    wide.resize(MultiByteToWideChar(1251, 0, text.data(), static_cast<int>(text.size()), wide.data(), static_cast<int>(wide.size())));
+    return wide;
+}
+
 std::wstring Os::FromUtf8(const std::string& utf8) {
     if (utf8.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
@@ -55,6 +62,16 @@ std::wstring Os::Lower(std::wstring text) { return MapCase(std::move(text), LCMA
 std::wstring Os::Upper(std::wstring text) { return MapCase(std::move(text), LCMAP_UPPERCASE); }
 bool Os::IsLetter(wchar_t ch) { return IsCharAlphaW(ch) != FALSE; }
 bool Os::IsLetterOrDigit(wchar_t ch) { return IsCharAlphaNumericW(ch) != FALSE; }
+std::wstring Os::DecomposeKD(const std::wstring& text) {
+    if (text.empty()) return text;
+    const int n = NormalizeString(NormalizationKD, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+    if (n <= 0) return text;
+    std::wstring d(static_cast<size_t>(n), L'\0');
+    const int m = NormalizeString(NormalizationKD, text.c_str(), static_cast<int>(text.size()), d.data(), n);
+    if (m <= 0) return text;
+    d.resize(static_cast<size_t>(m));
+    return d;
+}
 
 std::wstring Os::IniGet(const std::wstring& file, const std::wstring& section, const std::wstring& key, const std::wstring& fallback) {
     std::wstring buffer(4096, L'\0'); // свой промт бывает длинным

@@ -1,7 +1,9 @@
 #include "LocalAi.h"
+#include "ModelStore.h"
 #include "EcoMode.h"
 
 #include "Lang.h"
+#include "Avi.h"
 #include "Security.h"
 #include "Platform.h"
 #include "Http.h"
@@ -13,18 +15,31 @@
 #include "TextUtils.h"
 #include "Voice.h"
 
+#ifdef _WIN32
 #include <shlobj.h>
 #include <shobjidl.h>
+#endif
 
+#ifdef _WIN32
 #include "Com.h"
+#endif
 #include "../third_party/nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 
 namespace {
@@ -155,6 +170,17 @@ namespace {
 
     // llama-server.exe: рядом с exe (копируется при сборке) или в third_party проекта
     std::wstring FindServer() {
+#ifndef _WIN32 // Linux: llama-server из пакета (llama.cpp / llama.cpp-vulkan) — в PATH; свой — в runtime/llama.cpp
+        if (const std::wstring path = Text::RuntimeDirectory() + L"/llama.cpp/llama-server"; FileExists(path)) return path;
+        const std::wstring envPath = Os::Env(L"PATH");
+        for (size_t from = 0; from <= envPath.size();) {
+            const size_t colon = std::min(envPath.find(L':', from), envPath.size());
+            const std::wstring dir = envPath.substr(from, colon - from);
+            if (!dir.empty() && FileExists(dir + L"/llama-server")) return dir + L"/llama-server";
+            from = colon + 1;
+        }
+        return {};
+#endif
         if (const std::wstring path = Text::RuntimeDirectory() + L"\\llama.cpp\\llama-server.exe"; FileExists(path)) return path;
         std::wstring dir = Text::ExecutableDirectory();
         for (int level = 0; level < 5; ++level) {
@@ -170,15 +196,14 @@ namespace {
     }
 
     void CollectGguf(const std::wstring& dir, std::vector<std::string>& out, int depth = 0) {
+        namespace fs = std::filesystem;
         if (depth > 4) return;
-        WIN32_FIND_DATAW data;
-        const HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &data);
-        if (find == INVALID_HANDLE_VALUE) return;
-        do {
-            const std::wstring name = data.cFileName;
-            if (name == L"." || name == L"..") continue;
-            const std::wstring path = dir + L"\\" + name;
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        std::error_code error;
+        for (fs::directory_iterator it(Os::FsPath(dir), fs::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error)) {
+            const std::wstring name = Os::FromFsPath(it->path().filename());
+            const std::wstring path = dir + Os::kSepStr + name;
+            std::error_code typeError;
+            if (it->is_directory(typeError)) {
                 CollectGguf(path, out, depth + 1);
                 continue;
             }
@@ -186,21 +211,24 @@ namespace {
             const bool gguf = lower.size() > 5 && lower.compare(lower.size() - 5, 5, L".gguf") == 0;
             const bool projector = lower.rfind(L"mmproj", 0) == 0; // «глаза» модели для картинок — не сама модель
             if (gguf && !projector) out.push_back(Text::ToUtf8(path));
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
+        }
     }
 
     // Модели из LM Studio (~/.lmstudio/models) и из папки models проекта
     std::vector<std::string> DiscoverModels() {
         std::vector<std::string> models;
+#ifdef _WIN32
         PWSTR profile = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &profile))) {
             CollectGguf(std::wstring(profile) + L"\\.lmstudio\\models", models);
             CoTaskMemFree(profile);
         }
+#else
+        if (const std::wstring home = Os::Env(L"HOME"); !home.empty()) CollectGguf(home + L"/.lmstudio/models", models);
+#endif
         std::wstring dir = Text::ExecutableDirectory();
         for (int level = 0; level < 4; ++level) {
-            CollectGguf(dir + L"\\models", models, 3);
+            CollectGguf(dir + Os::kSepStr + L"models", models, 3);
             const size_t slash = dir.find_last_of(L"\\/");
             if (slash == std::wstring::npos) break;
             dir.resize(slash);
@@ -223,21 +251,25 @@ namespace {
         return slash == std::string::npos ? path : path.substr(slash + 1);
     }
 
-    // «Глаза» модели: mmproj-*.gguf в той же папке
+    // «Глаза» модели: mmproj-*.gguf в той же папке (первый по алфавиту, как у FindFirstFile)
     std::wstring FindProjector(const std::string& model) {
+        namespace fs = std::filesystem;
         const std::wstring wide = Text::ToWide(model);
         const std::wstring dir = wide.substr(0, wide.find_last_of(L"\\/"));
-        WIN32_FIND_DATAW data;
-        const HANDLE find = FindFirstFileW((dir + L"\\mmproj*.gguf").c_str(), &data);
-        if (find == INVALID_HANDLE_VALUE) return {};
-        FindClose(find);
-        return dir + L"\\" + data.cFileName;
+        std::wstring best;
+        std::error_code error;
+        for (fs::directory_iterator it(Os::FsPath(dir), error), end; !error && it != end; it.increment(error)) {
+            const std::wstring name = Os::FromFsPath(it->path().filename());
+            const std::wstring lower = Text::LowerRu(name);
+            if (lower.rfind(L"mmproj", 0) == 0 && lower.size() > 5 && lower.compare(lower.size() - 5, 5, L".gguf") == 0 && (best.empty() || name < best)) best = name;
+        }
+        return best.empty() ? std::wstring() : dir + Os::kSepStr + best;
     }
 
     uint64_t FileSize(const std::string& path) {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(Text::ToWide(path).c_str(), GetFileExInfoStandard, &data)) return 0;
-        return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        std::error_code error;
+        const uint64_t size = std::filesystem::file_size(Os::FsPath(Text::ToWide(path)), error);
+        return error ? 0 : size;
     }
 
     // 9B на CPU еле ползёт, так что в игре берём модель полегче (обычно 4B)
@@ -264,6 +296,9 @@ namespace {
         const std::string extra = Text::Trim(Config::Value("ai", "engine_args", ""));
         const std::wstring arguments = L"-m \"" + Text::ToWide(model) + L"\"" +
             (projector.empty() ? L"" : L" --mmproj \"" + projector + L"\"") + // картинки: снимок экрана с задачей
+#ifndef _WIN32
+            (projector.empty() ? L"" : L" --no-mmproj-offload") + // «глаза» — в оперативке: видеопамять нужна голосу и распознаванию (иначе голос уходит на процессор и ест ~2,5 ГБ)
+#endif
             L" --host 127.0.0.1 --port " + std::to_wstring(kPort) +
             L" -c " + std::to_wstring(std::clamp(AiInt("context", kContextSize), 512, 262144)) +
             L" -np " + std::to_wstring(std::clamp(AiInt("parallel", "2"), 1, 8)) + // два запроса сразу: Аня отвечает голосом, пока решает задачу для телеграма
@@ -285,7 +320,11 @@ namespace {
             return false;
         }
         g_process = Sidecar::Launch(server, arguments, L"llama-server.log");
+#ifdef _WIN32
         if (g_process && cpu) SetPriorityClass(g_process, BELOW_NORMAL_PRIORITY_CLASS);
+#else
+        if (g_process && cpu) setpriority(PRIO_PROCESS, static_cast<id_t>(reinterpret_cast<intptr_t>(g_process)), 10); // игре — ядра
+#endif
         if (cpu) Log::Write("нейросеть: идёт игра, запускаю на процессоре");
         return g_process != nullptr;
     }
@@ -305,10 +344,34 @@ namespace {
             g_models = models;
             g_activeModel = model;
         }
-        const std::wstring server = FindServer();
+        std::wstring server = FindServer();
+#ifndef _WIN32 // нет движка — качаем свой (37 МБ) сразу, здесь же
+        if (server.empty()) {
+            Chat::Add(Role::System, "Качаю движок нейросети (37 МБ)…");
+            if (ModelStore::InstallEngine(Text::RuntimeDirectory() + L"/llama.cpp")) server = FindServer();
+        }
+#endif
+        if (model.empty() && !server.empty()) { // нет модели — качаем подходящую видеокарте; по готовности она запустится сама
+            const ModelStore::Progress now = ModelStore::Now();
+            const int index = ModelStore::Recommended();
+            if (!now.running) {
+                const auto& m = ModelStore::Get(index);
+                char size[32];
+                std::snprintf(size, sizeof(size), "%.1f", ModelStore::SizeOf(index) / 1073741824.0);
+                if (char* dot = std::strchr(size, '.')) *dot = ','; // 2,7 ГБ
+                Chat::Add(Role::System, std::string("Качаю нейросеть ") + m.tech + " (" + size + " ГБ) — заработаю, как докачается. Другую можно выбрать в настройках.");
+                ModelStore::Download(index, true);
+            }
+            g_app.aiChecked = true;
+            return;
+        }
         if (model.empty() || server.empty()) {
             if (model.empty()) Chat::Add(Role::System, "Не нашла модель нейросети (.gguf) — ни в LM Studio, ни в папке models.");
+#ifdef _WIN32
             if (server.empty()) Chat::Add(Role::System, "Не нашла движок нейросети (third_party/llama.cpp/llama-server.exe).");
+#else
+            if (server.empty()) Chat::Add(Role::System, "Не получилось скачать движок нейросети — проверь интернет и перезапусти меня.");
+#endif
             g_app.aiChecked = true;
             return;
         }
@@ -415,11 +478,12 @@ namespace {
     std::string CurrentMoment() {
         static const char* kDays[] = { "воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота" };
         static const char* kMonths[] = { "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря" };
-        SYSTEMTIME t{};
-        GetLocalTime(&t);
+        const std::time_t now = std::time(nullptr);
+        std::tm t{};
+        localtime_s(&t, &now);
         char clock[16];
-        snprintf(clock, sizeof(clock), "%02u:%02u", t.wHour, t.wMinute);
-        return std::string("Сейчас ") + kDays[t.wDayOfWeek] + ", " + std::to_string(t.wDay) + " " + kMonths[t.wMonth - 1] + " " + std::to_string(t.wYear) + " года, время " + clock + ".";
+        snprintf(clock, sizeof(clock), "%02d:%02d", t.tm_hour, t.tm_min);
+        return std::string("Сейчас ") + kDays[t.tm_wday] + ", " + std::to_string(t.tm_mday) + " " + kMonths[t.tm_mon] + " " + std::to_string(t.tm_year + 1900) + " года, время " + clock + ".";
     }
 
     std::string SystemPrompt(const std::string& userName) {
@@ -434,7 +498,7 @@ namespace {
                Config::UserForm("Пользователь — девушка: обращайся к ней в женском роде (ты сделала, ты готова). ",
                                 "Пользователь — парень: обращайся к нему в мужском роде (ты сделал, ты готов), не в женском. ",
                                 "Пол пользователя не указан: не используй слова с родом о нём (вместо «ты сделала/сделал» — «получилось», «готово»). ") +
-               Persona(Config::Get()) + " " +
+               Persona(Config::Get()) + " " + Avi::PromptAddon() +
                // [ai] swear: 1 — можно мат (по-дружески, к месту, не оскорбляя), 0 — без мата (по умолчанию)
                (Config::Value("ai", "swear", "0") == "1"
                     ? std::string("Можно материться: живо, к месту и по-дружески, как с близким другом, но не оскорбляй пользователя и не матерись в каждой фразе. ")
@@ -591,6 +655,7 @@ namespace {
         return body + "]}";
     }
 
+#ifdef _WIN32
     // Игра или видео на весь экран: окно закрывает монитор целиком
     bool FullscreenAppInFront() {
         const HWND window = GetForegroundWindow();
@@ -607,6 +672,8 @@ namespace {
         return rect.left <= info.rcMonitor.left && rect.top <= info.rcMonitor.top && rect.right >= info.rcMonitor.right && rect.bottom >= info.rcMonitor.bottom;
     }
 
+#endif
+
     // 0 выгружать, 1 на CPU, 2 не трогать
     int GameMode() {
         const std::string mode = Config::Value("ai", "game_mode", "");
@@ -614,6 +681,7 @@ namespace {
         return Config::Value("ai", "game_unload", "1") == "1" ? 1 : 2; // со старых версий
     }
 
+#ifdef _WIN32
     bool CoversMonitor(HWND window) {
         MONITORINFO info{ sizeof(info) };
         RECT rect{};
@@ -633,6 +701,10 @@ namespace {
         g_gameWindow = nullptr;
         return false;
     }
+#else
+    // TODO(Linux): игра на весь экран — через KWin (активное окно и его fullscreen); пока не видим игр
+    bool GameRunning() { return false; }
+#endif
 
     bool WantCpu() { return GameMode() == 1 && GameRunning(); }
 
@@ -643,7 +715,7 @@ namespace {
             const bool game = GameRunning(); // до проверок ниже, иначе пропустим свёрнутую игру
             if (g_unloaded.load() || !g_app.aiReady || g_app.thinking || g_busy.load() > 0) continue;
             // в режиме экономии нейросеть не держим в памяти: минута тишины — и выгружаем
-            const int minutes = EcoMode::Active() ? 1 : std::atoi(Config::Value("ai", "idle_minutes", "10").c_str());
+            const int minutes = EcoMode::Active() ? 1 : std::atoi(Config::Value("ai", "idle_minutes", "5").c_str());
             const Clock idle = NowMs() - g_lastUse.load();
             const bool idleLong = minutes > 0 && idle >= static_cast<Clock>(minutes) * 60000;
             const int mode = GameMode();
@@ -842,6 +914,7 @@ bool Ai::LooksLikeTask(const std::string& prompt) { return IsTask(prompt); }
 
 std::string Ai::Quiet(const std::string& prompt, const std::string& imageBase64, bool deepRequested) {
     if (!Enabled()) return {};
+    Avi::Observe(prompt);
     const bool deep = deepRequested && ThinkMode() != 2;
     BusyScope busy;
     EnsureAwake(!imageBase64.empty());
@@ -1030,6 +1103,47 @@ namespace {
 
     struct CopyProgress { uint64_t done = 0, total = 1; };
 
+#ifndef _WIN32
+    // окно выбора файла KDE (kdialog), запасное — zenity; пусто — отменили или нет ни того, ни другого
+    std::wstring PickGguf() {
+        const std::string title = Lang::IsEnglish() ? "Your own model for ZAVIRIA" : "Своя модель для ZAVIRIA";
+        const std::string home = Text::ToUtf8(Os::Env(L"HOME"));
+        const std::string commands[] = {
+            "kdialog --title '" + title + "' --getopenfilename '" + home + "' '*.gguf' 2>/dev/null",
+            "zenity --file-selection --title='" + title + "' --file-filter='*.gguf' 2>/dev/null" };
+        for (const std::string& command : commands) {
+            FILE* pipe = popen(command.c_str(), "r");
+            if (!pipe) continue;
+            std::string out;
+            char buffer[512];
+            while (fgets(buffer, sizeof(buffer), pipe)) out += buffer;
+            const int code = pclose(pipe);
+            if (code == 127 << 8) continue; // программы нет — пробуем следующую
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+            return Text::ToWide(out);
+        }
+        return {};
+    }
+
+    // копия с прогрессом; false — ошибка или выход из программы
+    bool CopyWithProgress(const std::wstring& from, const std::wstring& to, CopyProgress& progress) {
+        std::ifstream in(Os::FsPath(from), std::ios::binary);
+        std::ofstream out(Os::FsPath(to), std::ios::binary | std::ios::trunc);
+        if (!in || !out) return false;
+        std::vector<char> buffer(4 << 20);
+        uint64_t copied = 0;
+        while (in) {
+            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            if (!out.write(buffer.data(), got)) return false;
+            copied += static_cast<uint64_t>(got);
+            g_importProgress = static_cast<float>(static_cast<double>(progress.done + copied) / static_cast<double>(progress.total));
+            if (!g_app.running) return false;
+        }
+        return in.eof() && static_cast<bool>(out.flush());
+    }
+#else
     DWORD CALLBACK OnCopy(LARGE_INTEGER, LARGE_INTEGER copied, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID data) {
         const auto* p = static_cast<const CopyProgress*>(data);
         g_importProgress = static_cast<float>(static_cast<double>(p->done + static_cast<uint64_t>(copied.QuadPart)) / static_cast<double>(p->total));
@@ -1058,6 +1172,8 @@ namespace {
         return chosen;
     }
 
+#endif
+
     void ImportBlocking() {
         const std::wstring source = PickGguf();
         if (source.empty()) return;
@@ -1069,21 +1185,22 @@ namespace {
         const std::string sourceUtf8 = Text::ToUtf8(source);
         const std::wstring projector = FindProjector(sourceUtf8);
         const std::wstring stem = name.size() > 5 ? name.substr(0, name.size() - 5) : name;
-        const std::wstring folder = Text::ExecutableDirectory() + L"\\models\\custom\\" + stem;
-        const std::wstring target = folder + L"\\" + name;
+        const std::wstring folder = Text::ExecutableDirectory() + Os::kSepStr + L"models" + Os::kSepStr + L"custom" + Os::kSepStr + stem;
+        const std::wstring target = folder + Os::kSepStr + name;
         if (Text::LowerRu(source) == Text::LowerRu(target)) { SetImportStatus("эта модель уже в списке", true); return; }
 
         CopyProgress progress;
         progress.total = FileSize(sourceUtf8) + (projector.empty() ? 0 : FileSize(Text::ToUtf8(projector)));
         if (progress.total == 0) progress.total = 1;
-        SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
-        ULARGE_INTEGER free{};
-        if (GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) && free.QuadPart < progress.total + 200ULL * 1024 * 1024) {
+        std::error_code fsError;
+        std::filesystem::create_directories(Os::FsPath(folder), fsError);
+        if (const auto space = std::filesystem::space(Os::FsPath(folder), fsError); !fsError && space.available < progress.total + 200ULL * 1024 * 1024) {
             SetImportStatus("не хватает места на диске", false);
             return;
         }
         SetImportStatus("копирую…", true);
         Log::Write("своя модель: копирую " + Text::ToUtf8(name));
+#ifdef _WIN32
         BOOL cancel = FALSE;
         bool ok = CopyFileExW(source.c_str(), target.c_str(), OnCopy, &progress, &cancel, 0) != FALSE;
         if (ok && !projector.empty()) {
@@ -1091,9 +1208,19 @@ namespace {
             const std::wstring eyes = folder + projector.substr(projector.find_last_of(L"\\/"));
             ok = CopyFileExW(projector.c_str(), eyes.c_str(), OnCopy, &progress, &cancel, 0) != FALSE;
         }
+        const unsigned long copyError = ok ? 0 : GetLastError();
+#else
+        bool ok = CopyWithProgress(source, target, progress);
+        if (ok && !projector.empty()) {
+            progress.done = FileSize(sourceUtf8);
+            const std::wstring eyes = folder + projector.substr(projector.find_last_of(L"\\/"));
+            ok = CopyWithProgress(projector, eyes, progress);
+        }
+        const unsigned long copyError = ok ? 0 : static_cast<unsigned long>(errno);
+#endif
         if (!ok) {
-            Log::Write("своя модель: не скопировалась, ошибка " + std::to_string(GetLastError()));
-            DeleteFileW(target.c_str());
+            Log::Write("своя модель: не скопировалась, ошибка " + std::to_string(copyError));
+            std::filesystem::remove(Os::FsPath(target), fsError);
             SetImportStatus("не получилось скопировать", false);
             return;
         }

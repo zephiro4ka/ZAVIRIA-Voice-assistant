@@ -1,4 +1,5 @@
 #include "BodySounds.h"
+#include "Platform.h"
 
 #include "Settings.h"
 #include "TextUtils.h"

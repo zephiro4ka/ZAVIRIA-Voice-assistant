@@ -181,7 +181,7 @@ static void ForgetValue(const char* section, const char* key);
 static bool IsSecret(const char* section, const char* key) {
     const std::string s(section), k(key);
     return (s == "telegram" && (k == "token" || k == "totp_secret")) || (s == "phone" && (k == "key" || k == "guard" || k == "backup")) ||
-           (s == "ai" && k == "cloud_key");
+           (s == "ai" && k == "cloud_key") || (s == "avi" && k == "memory");
 }
 
 void Config::SetValue(const char* section, const char* key, const std::string& value) {

@@ -1,11 +1,18 @@
 #include "PieMenu.h"
+#include "KeyBinds.h"
 
 #include "Launcher.h"
+#include "MediaNow.h"
+#include "Pc.h"
+#include "SysCtl.h"
+#include "../platform/Desktop.h"
 #include "Lang.h"
 #include "Log.h"
 #include "Settings.h"
 #include "TextUtils.h"
+#include "../platform/Os.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -14,6 +21,11 @@
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#else // Linux: GDI+ поверх QPainter, окно — layer-shell, открывается сочетанием KDE (см. qt/linux)
+#include "../platform/Os.h"
+#include "../qt/linux/GdiPlus.h"
+#include "../qt/linux/WinShim.h"
+#endif
 
 #include "../third_party/nlohmann/json.hpp"
 
@@ -27,7 +39,9 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #pragma comment(lib, "Shcore.lib")
+#endif
 
 using namespace Gdiplus;
 using PieMenu::Node;
@@ -36,9 +50,10 @@ namespace {
     constexpr ULONG_PTR kMarker = 0x5A415649;  // «ZAVI»: свои нажатия хук пропускает
     constexpr UINT kHoldMs = 280;               // столько держать среднюю кнопку
     constexpr UINT kOpenMsg = WM_APP + 1, kClickMsg = WM_APP + 2, kReleaseMsg = WM_APP + 3, kPickMsg = WM_APP + 4,
-                   kCloseMsg = WM_APP + 5, kPreviewMsg = WM_APP + 6, kBackMsg = WM_APP + 7, kDownMsg = WM_APP + 8;
+                   kCloseMsg = WM_APP + 5, kPreviewMsg = WM_APP + 6, kBackMsg = WM_APP + 7, kDownMsg = WM_APP + 8, kWheelMsg = WM_APP + 9;
     constexpr float kPi = 3.14159265f;
-    constexpr int kCenter = -2;                  // «наведено на середину»
+    constexpr int kCenter = -2;                  // «наведено на середину»: колесо — громкость, щелчок — пауза/играть
+    constexpr int kPrev = -3, kNext = -4, kUp = -5; // тонкое кольцо у середины: прошлый трек, следующий, наверх из папки
 
     // ---------------------------------------------------------------- дерево пунктов (pie.json)
     std::mutex g_treeMutex;
@@ -69,7 +84,7 @@ namespace {
     void LoadLocked() {
         g_loaded = true;
         g_root = Node{ "folder", "root" };
-        std::ifstream in(TreeFile(), std::ios::binary);
+        std::ifstream in(Os::FsPath(TreeFile()), std::ios::binary);
         if (in) {
             try { g_root = FromJson(nlohmann::json::parse(in)); g_root.kind = "folder"; g_haveFile = true; return; }
             catch (...) { Log::Write("круговое меню: pie.json не читается — начинаю заново"); }
@@ -114,6 +129,7 @@ namespace {
     struct Icon { std::vector<uint32_t> px; std::unique_ptr<Bitmap> bmp; };
     using IconCache = std::map<std::string, std::unique_ptr<Icon>>;
 
+#ifdef _WIN32
     std::unique_ptr<Icon> LoadIcon(const Node& n, int size) {
         const std::wstring target = n.kind == "app" ? Launcher::TargetOf(n.name) : n.kind == "path" ? Text::ToWide(n.target) : L"";
         if (target.empty()) return nullptr;
@@ -140,6 +156,17 @@ namespace {
         icon->bmp = std::make_unique<Bitmap>(w, h, w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(icon->px.data()));
         return icon;
     }
+#else
+    std::unique_ptr<Icon> LoadIcon(const Node& n, int size) { // программа — значок из .desktop, файл — по типу из темы значков
+        const std::wstring target = n.kind == "app" ? Launcher::TargetOf(n.name) : n.kind == "path" ? Text::ToWide(n.target) : L"";
+        auto icon = std::make_unique<Icon>();
+        int w = 0, h = 0;
+        if (target.empty() || !ShimIcon(target, size, icon->px, w, h) || w <= 0 || h <= 0) return nullptr;
+        icon->bmp = std::make_unique<Bitmap>(w, h, w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(icon->px.data()));
+        return icon;
+    }
+#endif
+
     Icon* IconFor(IconCache& cache, const Node& n, int size) {
         const std::string key = n.kind + "|" + n.name + "|" + n.target;
         auto it = cache.find(key);
@@ -161,8 +188,9 @@ namespace {
     float EaseBack(float t) { t = Clamp01(t); const float c = 0.7f; /* лёгкий, едва заметный перелёт */ return 1.0f + (c + 1.0f) * std::pow(t - 1.0f, 3.0f) + c * std::pow(t - 1.0f, 2.0f); }
 
     float Bubble(float s) { return 25.0f * s; }   // радиус кружка
-    float Hub(float s) { return 17.0f * s; }      // середина: закрыть / назад
-    float RingFor(size_t n, float s) { return (std::max)(78.0f * s, n * Bubble(s) * 2.35f / (2.0f * kPi)); } // больше пунктов — шире круг
+    float Hub(float s) { return 24.0f * s; }      // середина: громкость и пауза
+    float Inner(float s) { return 17.0f * s; }    // ширина кольца «назад / далее» вокруг середины
+    float RingFor(size_t n, float s) { return (std::max)(92.0f * s, n * Bubble(s) * 2.35f / (2.0f * kPi)); } // больше пунктов — шире круг
     float Extent(size_t n, float s) { return RingFor(n, s) + Bubble(s) * 1.25f + 36.0f * s; } // половина стороны окна
 
     PointF ItemPos(int i, size_t n, REAL cx, REAL cy, float radius, float spin = 0.0f) {
@@ -229,6 +257,69 @@ namespace {
             const REAL d = u * 0.55f;
             g.DrawLine(&pen, p.X - d, p.Y - d, p.X + d, p.Y + d);
             g.DrawLine(&pen, p.X + d, p.Y - d, p.X - d, p.Y + d);
+        } else if (kind == "play") {
+            const PointF tri[] = { { p.X - u * 0.45f, p.Y - u * 0.7f }, { p.X + u * 0.75f, p.Y }, { p.X - u * 0.45f, p.Y + u * 0.7f } };
+            SolidBrush b(c);
+            g.FillPolygon(&b, tri, 3);
+        } else if (kind == "pause") {
+            SolidBrush b(c);
+            g.FillRectangle(&b, p.X - u * 0.55f, p.Y - u * 0.65f, u * 0.38f, u * 1.3f);
+            g.FillRectangle(&b, p.X + u * 0.17f, p.Y - u * 0.65f, u * 0.38f, u * 1.3f);
+        } else if (kind == "next" || kind == "prev") {
+            const REAL k = kind == "next" ? 1.0f : -1.0f;
+            const PointF tri[] = { { p.X - k * u * 0.6f, p.Y - u * 0.55f }, { p.X + k * u * 0.25f, p.Y }, { p.X - k * u * 0.6f, p.Y + u * 0.55f } };
+            SolidBrush b(c);
+            g.FillPolygon(&b, tri, 3);
+            g.FillRectangle(&b, k > 0 ? p.X + u * 0.3f : p.X - u * 0.48f, p.Y - u * 0.55f, u * 0.18f, u * 1.1f);
+        } else if (kind == "sys:brightness") { // солнце
+            g.DrawEllipse(&pen, p.X - u * 0.42f, p.Y - u * 0.42f, u * 0.84f, u * 0.84f);
+            for (int k = 0; k < 8; ++k) {
+                const REAL a = k * kPi / 4, c0 = std::cos(a), s0 = std::sin(a);
+                g.DrawLine(&pen, p.X + c0 * u * 0.68f, p.Y + s0 * u * 0.68f, p.X + c0 * u, p.Y + s0 * u);
+            }
+        } else if (kind == "sys:mic") {
+            g.DrawLine(&pen, p.X, p.Y - u * 0.75f, p.X, p.Y + u * 0.05f);
+            RPen fat(c, u * 0.5f);
+            g.DrawLine(&fat, p.X, p.Y - u * 0.55f, p.X, p.Y - u * 0.1f);
+            g.DrawArc(&pen, p.X - u * 0.55f, p.Y - u * 0.7f, u * 1.1f, u * 1.1f, 20.0f, 140.0f);
+            g.DrawLine(&pen, p.X, p.Y + u * 0.42f, p.X, p.Y + u * 0.75f);
+            g.DrawLine(&pen, p.X - u * 0.35f, p.Y + u * 0.75f, p.X + u * 0.35f, p.Y + u * 0.75f);
+        } else if (kind == "sys:wifi") {
+            for (int k = 1; k <= 3; ++k) {
+                const REAL rr = u * 0.36f * k;
+                g.DrawArc(&pen, p.X - rr, p.Y + u * 0.55f - rr, rr * 2, rr * 2, 225.0f, 90.0f);
+            }
+            SolidBrush dot(c);
+            g.FillEllipse(&dot, p.X - u * 0.11f, p.Y + u * 0.44f, u * 0.22f, u * 0.22f);
+        } else if (kind == "sys:bluetooth") {
+            const PointF pts[] = { { p.X - u * 0.45f, p.Y - u * 0.4f }, { p.X + u * 0.45f, p.Y + u * 0.4f }, { p.X, p.Y + u * 0.85f }, { p.X, p.Y - u * 0.85f },
+                                   { p.X + u * 0.45f, p.Y - u * 0.4f }, { p.X - u * 0.45f, p.Y + u * 0.4f } };
+            g.DrawLines(&pen, pts, 6);
+        } else if (kind == "sys:nightlight") { // месяц
+            GraphicsPath m;
+            m.AddArc(p.X - u * 0.7f, p.Y - u * 0.7f, u * 1.4f, u * 1.4f, 60.0f, 260.0f);
+            m.AddArc(p.X - u * 0.25f, p.Y - u * 0.85f, u * 1.1f, u * 1.1f, 245.0f, -230.0f);
+            m.CloseFigure();
+            g.DrawPath(&pen, &m);
+        } else if (kind == "sys:dnd") { // колокольчик
+            GraphicsPath b;
+            b.AddArc(p.X - u * 0.5f, p.Y - u * 0.7f, u, u, 180.0f, 180.0f);
+            b.AddLine(p.X + u * 0.5f, p.Y - u * 0.2f, p.X + u * 0.62f, p.Y + u * 0.45f);
+            b.AddLine(p.X + u * 0.62f, p.Y + u * 0.45f, p.X - u * 0.62f, p.Y + u * 0.45f);
+            b.CloseFigure();
+            g.DrawPath(&pen, &b);
+            g.DrawLine(&pen, p.X - u * 0.15f, p.Y + u * 0.7f, p.X + u * 0.15f, p.Y + u * 0.7f);
+        } else if (kind == "cmd") { // своя настройка: шестерёнка
+            g.DrawEllipse(&pen, p.X - u * 0.32f, p.Y - u * 0.32f, u * 0.64f, u * 0.64f);
+            for (int k = 0; k < 6; ++k) {
+                const REAL a = k * kPi / 3, c0 = std::cos(a), s0 = std::sin(a);
+                g.DrawLine(&pen, p.X + c0 * u * 0.55f, p.Y + s0 * u * 0.55f, p.X + c0 * u * 0.85f, p.Y + s0 * u * 0.85f);
+            }
+            g.DrawEllipse(&pen, p.X - u * 0.62f, p.Y - u * 0.62f, u * 1.24f, u * 1.24f);
+        } else if (kind == "up") {
+            const REAL d = u * 0.5f;
+            g.DrawLine(&pen, p.X - d, p.Y + d * 0.4f, p.X, p.Y - d * 0.4f);
+            g.DrawLine(&pen, p.X, p.Y - d * 0.4f, p.X + d, p.Y + d * 0.4f);
         } else if (kind == "back") {
             const REAL d = u * 0.6f;
             g.DrawLine(&pen, p.X - d, p.Y, p.X + d, p.Y);
@@ -237,10 +328,18 @@ namespace {
         }
     }
 
+    struct SysState { SysCtl::Info info; bool read = false; }; // системный пункт: что узнали у системы
+
     struct Frame {
         const std::vector<Node>* items = nullptr;
         const std::vector<float>* hoverT = nullptr;
         float centerT = 0;       // середина под мышкой
+        float prevT = 0, nextT = 0, upT = 0; // кнопки кольца под мышкой
+        int volume = -1;         // громкость 0…100 (-1 — не знаем)
+        float volFlash = 0;      // только что крутили колесо — в середине проценты вместо значка
+        bool playing = false, hasTrack = false;
+        std::wstring track;      // «Исполнитель — Название» для подписи над кругом
+        const std::vector<SysState>* sys = nullptr; // состояние системных пунктов (по номеру пункта)
         int lit = -1, picked = -1;
         float openT = 1, closeT = 0;
         bool nested = false;     // внутри папки — в середине «назад»
@@ -286,9 +385,28 @@ namespace {
                 const REAL sr = r + s * (k == 1 ? 1.5f : 5.0f);
                 g.FillEllipse(&sh, p.X - sr, p.Y - sr + s * 3.0f, sr * 2, sr * 2);
             }
-            SolidBrush fill(Fade(Lerp(kLight, kDark, h), alpha));
-            g.FillEllipse(&fill, p.X - r, p.Y - r, r * 2, r * 2);
             const Node& node = items[i];
+            const SysCtl::Info* st = node.kind == "sys" && f.sys && i < static_cast<int>(f.sys->size()) && (*f.sys)[i].read ? &(*f.sys)[i].info : nullptr;
+            const float off = st && (!st->available || (!st->on && st->canToggle)) ? 0.45f : 1.0f; // нет на компьютере или выключено — бледнее
+            SolidBrush fill(Fade(Lerp(kLight, kDark, h), alpha * (0.55f + 0.45f * off)));
+            g.FillEllipse(&fill, p.X - r, p.Y - r, r * 2, r * 2);
+            if (st && st->available && st->hasLevel && st->level >= 0) { // уровень — дугой по краю кружка
+                const REAL lr = r + s * 3.5f;
+                RPen trackPen(Color(static_cast<BYTE>(60 * alpha), 255, 255, 255), s * 2.4f);
+                g.DrawEllipse(&trackPen, p.X - lr, p.Y - lr, lr * 2, lr * 2);
+                if (st->level > 0) {
+                    RPen lvl(Color(static_cast<BYTE>(255 * alpha), 138, 108, 255), s * 2.4f);
+                    g.DrawArc(&lvl, p.X - lr, p.Y - lr, lr * 2, lr * 2, -90.0f, 3.6f * st->level);
+                }
+            }
+            if (node.kind == "sys" || node.kind == "cmd") {
+                Glyph(g, node.kind == "sys" ? "sys:" + node.target : "cmd", p, r, Fade(Lerp(kInkDark, kInkLight, h), alpha * off));
+                if (node.kind == "sys" && st && st->available && !st->on && st->canToggle) { // выключено — косая черта
+                    RPen slash(Fade(Lerp(kInkDark, kInkLight, h), alpha * 0.8f), r * 0.08f);
+                    g.DrawLine(&slash, p.X - r * 0.42f, p.Y + r * 0.42f, p.X + r * 0.42f, p.Y - r * 0.42f);
+                }
+                continue;
+            }
             Icon* icon = node.kind == "app" || node.kind == "path" ? IconFor(icons, node, static_cast<int>(64 * s)) : nullptr;
             if (icon && icon->bmp) {
                 const REAL is = r * 1.15f;
@@ -302,17 +420,55 @@ namespace {
             } else Glyph(g, node.kind, p, r, Fade(Lerp(kInkDark, kInkLight, h), alpha));
         }
 
-        // середина: маленький полупрозрачный кружок с «×» (или «←» в папке)
-        const REAL hub = Hub(s) * (0.4f + 0.6f * EaseBack(f.openT * 1.4f)) * (1.0f + 0.08f * f.centerT) * (1.0f - 0.6f * EaseOut(f.closeT));
-        SolidBrush hubFill(Fade(Lerp(Color(130, 250, 249, 252), kDark, f.centerT), shown));
+        // кольцо у середины: слева «прошлый трек», справа «следующий», сверху (в папке) — «наверх»
+        const float grow = (0.4f + 0.6f * EaseBack(f.openT * 1.4f)) * (1.0f - 0.6f * EaseOut(f.closeT));
+        {
+            const REAL ro = (Hub(s) + Inner(s)) * grow, rm = (Hub(s) + Inner(s) * 0.5f) * grow;
+            SolidBrush ringFill(Fade(Color(150, 250, 249, 252), shown));
+            g.FillEllipse(&ringFill, cx - ro, cy - ro, ro * 2, ro * 2);
+            const auto button = [&](const char* glyph, PointF at, float t, float dim) {
+                if (t > 0.01f) { SolidBrush hl(Fade(kDark, shown * t)); const REAL hr = Inner(s) * 0.62f * grow; g.FillEllipse(&hl, at.X - hr, at.Y - hr, hr * 2, hr * 2); }
+                Glyph(g, glyph, at, Inner(s) * 0.95f * grow, Fade(Lerp(kInkDark, kInkLight, t), shown * dim));
+            };
+            const float media = f.hasTrack ? 0.9f : 0.35f;
+            button("prev", PointF(cx - rm, cy), f.prevT, media);
+            button("next", PointF(cx + rm, cy), f.nextT, media);
+            if (f.nested) button("up", PointF(cx, cy - rm), f.upT, 0.9f);
+        }
+        // середина: громкость дугой по краю, внутри — пауза/играть (пока крутят колесо — проценты)
+        const REAL hub = Hub(s) * grow * (1.0f + 0.06f * f.centerT);
+        SolidBrush hubFill(Fade(Lerp(Color(235, 250, 249, 252), kDark, f.centerT), shown));
         g.FillEllipse(&hubFill, cx - hub, cy - hub, hub * 2, hub * 2);
-        Glyph(g, f.nested ? "back" : "close", PointF(cx, cy), hub * 1.45f, Fade(Lerp(kInkDark, kInkLight, f.centerT), shown * 0.9f));
+        if (f.volume >= 0) {
+            const REAL vr = hub - s * 3.0f;
+            RPen track(Fade(Lerp(Color(40, 24, 22, 30), Color(60, 250, 250, 252), f.centerT), shown), s * 2.6f);
+            g.DrawEllipse(&track, cx - vr, cy - vr, vr * 2, vr * 2);
+            if (f.volume > 0) {
+                RPen level(Fade(Color(255, 138, 108, 255), shown), s * 2.6f);
+                g.DrawArc(&level, cx - vr, cy - vr, vr * 2, vr * 2, -90.0f, 360.0f * f.volume / 100.0f);
+            }
+        }
+        const Color ink = Fade(Lerp(kInkDark, kInkLight, f.centerT), shown * 0.9f);
+        if (f.volFlash > 0.01f && f.volume >= 0)
+            Label(g, std::to_wstring(f.volume), s * 13.0f, RectF(cx - hub, cy - hub, hub * 2, hub * 2), Fade(ink, f.volFlash), false);
+        if (f.volFlash < 0.99f) Glyph(g, f.playing ? "pause" : "play", PointF(cx, cy), hub * 1.1f, Fade(ink, 1.0f - f.volFlash));
 
         // подпись выбранного — над кругом, без плашки
-        if (f.label && f.lit >= 0 && f.lit < static_cast<int>(n)) {
+        if (f.label && (f.lit == kCenter || f.lit == kPrev || f.lit == kNext) && !f.track.empty()) {
+            const REAL top = cy - ring - Bubble(s) - s * 24.0f;
+            Label(g, f.track, s * 13.0f, RectF(cx - ring - Bubble(s), top - s * 12.0f, (ring + Bubble(s)) * 2, s * 24.0f), Fade(kInkLight, shown * (std::max)(f.centerT, (std::max)(f.prevT, f.nextT))), true);
+        } else if (f.label && f.lit >= 0 && f.lit < static_cast<int>(n)) {
             const float la = shown * (f.hoverT ? (*f.hoverT)[f.lit] : 1.0f);
             const REAL top = cy - ring - Bubble(s) - s * 24.0f;
-            Label(g, Text::ToWide(items[f.lit].name), s * 13.0f, RectF(cx - ring - Bubble(s), top - s * 12.0f, (ring + Bubble(s)) * 2, s * 24.0f), Fade(kInkLight, la), true);
+            std::wstring caption = Text::ToWide(items[f.lit].name);
+            if (items[f.lit].kind == "sys" && f.sys && f.lit < static_cast<int>(f.sys->size()) && (*f.sys)[f.lit].read) {
+                const SysCtl::Info& st = (*f.sys)[f.lit].info;
+                if (!st.available) caption += L" · " + Text::ToWide(Lang::Tr("нет на этом компьютере"));
+                else if (st.hasLevel && st.level >= 0) caption += L" · " + std::to_wstring(st.level) + L"%" + (st.on ? L"" : L" · " + Text::ToWide(Lang::Tr("выкл")));
+                else if (st.canToggle) caption += L" · " + Text::ToWide(Lang::Tr(st.on ? "вкл" : "выкл"));
+                else caption += L" · " + Text::ToWide(Lang::Tr("откроет настройки"));
+            }
+            Label(g, caption, s * 13.0f, RectF(cx - ring - Bubble(s), top - s * 12.0f, (ring + Bubble(s)) * 2, s * 24.0f), Fade(kInkLight, la), true);
         } else if (f.label && n == 0) {
             Label(g, Text::ToWide(Lang::Tr("Добавь программы в настройках")), s * 14.0f, RectF(cx - s * 160, cy - Hub(s) - s * 40, s * 320, s * 24), Fade(kInkLight, shown), true);
         }
@@ -322,7 +478,9 @@ namespace {
     enum class St { Idle, Pending, Open, Closing };
     std::atomic<St> g_state{ St::Idle }; // хуки мыши — в своём потоке, рисование — в своём: кадр меню не задерживает курсор
     HWND g_hwnd = nullptr;
+#ifdef _WIN32
     HHOOK g_mouseHook = nullptr, g_keyHook = nullptr;
+#endif
     POINT g_down{};
     bool g_eatLeftUp = false, g_eatRightUp = false, g_eatMiddleUp = false;
     std::atomic<bool> g_enabled{ true }, g_fullscreen{ false };
@@ -345,6 +503,7 @@ namespace {
     std::string g_captured;
     bool g_capturedReady = false;
 
+#ifdef _WIN32
     int Mods() {
         int m = 0;
         if (GetAsyncKeyState(VK_CONTROL) & 0x8000) m |= 1;
@@ -366,6 +525,8 @@ namespace {
         if (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP) return HIWORD(m->mouseData) == XBUTTON1 ? 4 : 5;
         return 0;
     }
+#endif
+
     void ParseTrigger(const std::string& list) {
         int n = 0;
         size_t from = 0;
@@ -391,14 +552,52 @@ namespace {
     std::vector<int> g_path;        // в какой папке сейчас
     std::vector<Node> g_items;      // пункты этой папки
     std::vector<float> g_hoverT;
-    float g_centerT = 0;
+    float g_centerT = 0, g_prevT = 0, g_nextT = 0, g_upT = 0;
     int g_hover = -1, g_picked = -1;
+    // громкость: читаем при открытии, колесо меняет сразу на экране, а в систему уходит в фоне (последнее значение)
+    std::atomic<int> g_volume{ -1 }, g_volWant{ -1 };
+    std::atomic<bool> g_volBusy{ false };
+    double g_volAt = -10;                 // когда крутили колесо — показать проценты
+    MediaNow::Track g_media;              // что играет (обновляется раз в ~0,3 с, пока меню открыто)
+    // системные пункты уровня: состояние читается в фоне (система может отвечать десятки миллисекунд)
+    std::mutex g_sysMutex;
+    std::vector<SysState> g_sys;
+    std::atomic<unsigned> g_sysGen{ 0 };  // меняется при смене уровня — опоздавшие ответы старого уровня не пишем
+    std::map<int, int> g_sysWant;         // колесо над регулятором: номер пункта → желаемый уровень (в систему — в фоне)
+    std::atomic<bool> g_sysBusy{ false };
+
+    void ReadSys(int index, SysCtl::Kind kind, unsigned gen) {
+        std::thread([index, kind, gen] {
+            const SysCtl::Info info = SysCtl::Read(kind);
+            std::lock_guard lock(g_sysMutex);
+            if (gen != g_sysGen || index >= static_cast<int>(g_sys.size())) return;
+            if (g_sysWant.count(index)) return; // пока крутят колесо — не сбивать уровень на экране
+            g_sys[index].info = info;
+            g_sys[index].read = true;
+        }).detach();
+    }
+    void ReadAllSys(const std::vector<Node>& items) {
+        const unsigned gen = ++g_sysGen;
+        {
+            std::lock_guard lock(g_sysMutex);
+            g_sys.assign(items.size(), SysState{});
+            g_sysWant.clear();
+        }
+        for (int i = 0; i < static_cast<int>(items.size()); ++i)
+            if (items[i].kind == "sys") ReadSys(i, SysCtl::FromName(items[i].target), gen);
+    }
+    double g_mediaAt = -10;
     POINT g_center{};
     int g_winX = 0, g_winY = 0, g_w = 0, g_h = 0;
     float g_s = 1.0f;
     double g_openAt = 0, g_closeAt = 0, g_lastFrame = 0;
+#ifdef _WIN32
     HDC g_dc = nullptr;
     HBITMAP g_bitmap = nullptr;
+#else
+    std::vector<uint32_t> g_buffer;
+    double g_waitAt = 0;            // ждём, где мышь (Wayland скажет, когда окно встанет под неё)
+#endif
     void* g_bits = nullptr;
     std::string g_dumpFile;         // DevProbe: сохранить кадр
     int g_dumpHover = -1;
@@ -411,6 +610,7 @@ namespace {
         return static_cast<double>(c.QuadPart) / f.QuadPart;
     }
 
+#ifdef _WIN32
     void Resize(int w, int h) {
         if (w == g_w && h == g_h && g_bits) return;
         if (g_bitmap) DeleteObject(g_bitmap);
@@ -422,10 +622,25 @@ namespace {
         g_w = w;
         g_h = h;
     }
+#else
+    void Resize(int w, int h) {
+        if (w == g_w && h == g_h && g_bits) return;
+        g_buffer.assign(static_cast<size_t>(w) * h, 0);
+        g_bits = g_buffer.data();
+        g_w = w;
+        g_h = h;
+    }
+#endif
 
     int HoverAt(POINT cursor) {
         const float dx = static_cast<float>(cursor.x - g_center.x), dy = static_cast<float>(cursor.y - g_center.y);
-        if (std::sqrt(dx * dx + dy * dy) < Hub(g_s) * 1.25f) return kCenter;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        if (dist < Hub(g_s) * 1.05f) return kCenter;
+        if (dist < (Hub(g_s) + Inner(g_s)) * 1.12f) { // кольцо: по направлению
+            if (std::fabs(dx) >= std::fabs(dy)) return dx < 0 ? kPrev : kNext;
+            if (dy < 0 && !g_path.empty()) return kUp;
+            return kCenter;
+        }
         if (g_items.empty()) return -1;
         const float step = 2.0f * kPi / g_items.size();
         float a = std::atan2(dy, dx) + kPi / 2 + step / 2; // по направлению: от верха по часовой
@@ -443,6 +658,7 @@ namespace {
                 uint8_t* o = &out[(static_cast<size_t>(g_h - 1 - y) * g_w + x) * 3];
                 for (int c = 0; c < 3; ++c) o[c] = static_cast<uint8_t>((std::min)(255, static_cast<int>((p >> (8 * c)) & 255) + bg[c] * (255 - a) / 255));
             }
+#ifdef _WIN32
         BITMAPFILEHEADER fh{ 0x4D42 };
         BITMAPINFOHEADER ih{ sizeof(ih), g_w, g_h, 1, 24, BI_RGB };
         const int stride = (g_w * 3 + 3) & ~3;
@@ -455,6 +671,10 @@ namespace {
             for (int y = 0; y < g_h; ++y) { fwrite(&out[static_cast<size_t>(y) * g_w * 3], 1, g_w * 3, f); fwrite(pad, 1, stride - g_w * 3, f); }
             fclose(f);
         }
+#else
+        QImage(out.data(), g_w, g_h, g_w * 3, QImage::Format_BGR888).mirrored().save(QString::fromStdString(g_dumpFile));
+#endif
+
         g_dumpFile.clear();
         g_dumpHover = -1;
     }
@@ -467,8 +687,13 @@ namespace {
         const bool closing = g_state == St::Closing;
         POINT cursor{};
         GetCursorPos(&cursor);
-        if (!closing) g_hover = !g_dumpFile.empty() && g_dumpHover >= 0 ? g_dumpHover : HoverAt(cursor);
-        if (!closing && g_dumpFile.empty()) {
+#ifdef _WIN32
+        constexpr bool known = true;
+#else
+        const bool known = cursor.x > -50000; // мышь ещё не двигалась над меню — где она, Wayland не говорит
+#endif
+        if (!closing) g_hover = !g_dumpFile.empty() && g_dumpHover >= 0 ? g_dumpHover : known ? HoverAt(cursor) : -1;
+        if (!closing && g_dumpFile.empty() && known) {
             static double s_outSince = 0;
             const float dx = static_cast<float>(cursor.x - g_center.x), dy = static_cast<float>(cursor.y - g_center.y);
             const bool out = std::sqrt(dx * dx + dy * dy) > RingFor(g_items.size(), g_s) + Bubble(g_s) * 1.9f;
@@ -479,6 +704,10 @@ namespace {
         const float k = 1.0f - std::exp(-dt * 11.0f); // подсветка перетекает мягче
         for (size_t i = 0; i < g_hoverT.size(); ++i) g_hoverT[i] += ((static_cast<int>(i) == (closing ? g_picked : g_hover) ? 1.0f : 0.0f) - g_hoverT[i]) * k;
         g_centerT += ((!closing && g_hover == kCenter ? 1.0f : 0.0f) - g_centerT) * k;
+        g_prevT += ((!closing && g_hover == kPrev ? 1.0f : 0.0f) - g_prevT) * k;
+        g_nextT += ((!closing && g_hover == kNext ? 1.0f : 0.0f) - g_nextT) * k;
+        g_upT += ((!closing && g_hover == kUp ? 1.0f : 0.0f) - g_upT) * k;
+        if (now - g_mediaAt > 0.3) { g_mediaAt = now; g_media = MediaNow::Snapshot(); }
 
         Bitmap canvas(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(g_bits));
         Graphics g(&canvas);
@@ -495,13 +724,27 @@ namespace {
         f.openT = static_cast<float>((now - g_openAt) / 0.55);
         f.closeT = closing ? static_cast<float>((now - g_closeAt) / 0.32) : 0.0f;
         f.nested = !g_path.empty();
-        DrawLevel(g, g_w * 0.5f, g_h * 0.5f, g_s, g_icons, f);
+        f.prevT = g_prevT; f.nextT = g_nextT; f.upT = g_upT;
+        std::vector<SysState> sysNow;
+        { std::lock_guard lock(g_sysMutex); sysNow = g_sys; }
+        f.sys = &sysNow;
+        f.volume = g_volume;
+        f.volFlash = Clamp01(static_cast<float>(1.0 - (now - g_volAt - 0.9) / 0.3));
+        f.hasTrack = g_media.present;
+        f.playing = g_media.present && g_media.playing;
+        if (g_media.present && !g_media.title.empty())
+            f.track = Text::ToWide(g_media.artist.empty() ? g_media.title : g_media.artist + " — " + g_media.title);
+        DrawLevel(g, static_cast<REAL>(g_center.x - g_winX), static_cast<REAL>(g_center.y - g_winY), g_s, g_icons, f);
         g.Flush();
         if (!g_dumpFile.empty() && now - g_openAt > 0.8) SaveDump();
+#ifdef _WIN32
         POINT source{ 0, 0 }, target{ g_winX, g_winY };
         SIZE size{ g_w, g_h };
         BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
         UpdateLayeredWindow(g_hwnd, nullptr, &target, &size, g_dc, &source, 0, &blend, ULW_ALPHA);
+#else // окно — во весь экран (щелчок мимо круга закрывает меню), круг — внутри
+        ShimPresent(g_hwnd, g_bits, g_w, g_h, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), g_winX, g_winY);
+#endif
     }
 
     // Показать папку по пути g_path: пункты заново вылетают из середины
@@ -510,6 +753,7 @@ namespace {
         if (!level) { g_path.clear(); level = &g_tree; }
         g_items = level->items;
         g_hoverT.assign(g_items.size(), 0.0f);
+        ReadAllSys(g_items);
         g_hover = g_picked = -1;
         const int half = static_cast<int>(Extent(g_items.size(), g_s));
         Resize(half * 2, half * 2);
@@ -519,10 +763,15 @@ namespace {
     }
 
     void OpenAt(POINT pt) {
+#ifdef _WIN32
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         UINT dx = 96, dy = 96;
         GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy);
         g_s = dx / 96.0f;
+#else
+        void* mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        g_s = ShimScale();
+#endif
         g_tree = RootCopy();
         g_path.clear();
         MONITORINFO mi{ sizeof(mi) };
@@ -530,14 +779,21 @@ namespace {
         const int half = static_cast<int>(Extent(g_tree.items.size(), g_s)) - static_cast<int>(30 * g_s);
         g_center.x = std::clamp(pt.x, mi.rcWork.left + half, mi.rcWork.right - half); // круг целиком на экране
         g_center.y = std::clamp(pt.y, mi.rcWork.top + half, mi.rcWork.bottom - half);
+#ifdef _WIN32
         if (g_center.x != pt.x || g_center.y != pt.y) SetCursorPos(g_center.x, g_center.y);
-        g_centerT = 0;
+#endif
+        g_centerT = g_prevT = g_nextT = g_upT = 0;
+        g_mediaAt = -10;
+        g_volAt = -10;
+        std::thread([] { if (g_volWant < 0) g_volume = Pc::Volume().value_or(-1); }).detach(); // системный вызов — не в потоке рисования
         g_state = St::Open;
         g_lastFrame = Now();
         ShowLevel();
         Render();
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+#ifdef _WIN32
         SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+#endif
     }
 
     void Launch(const Node& n) {
@@ -548,6 +804,18 @@ namespace {
                 if (url.find("://") == std::string::npos) url = "https://" + url;
                 ShellExecuteW(nullptr, L"open", Text::ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (n.kind == "path") ShellExecuteW(nullptr, L"open", Text::ToWide(n.target).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else if (n.kind == "cmd") { // своя настройка: команда или ссылка на страницу настроек (ms-settings:…, systemsettings …)
+                const std::string cmd = Text::Trim(n.target);
+                if (cmd.empty()) return;
+#ifdef _WIN32
+                if (cmd.find(':') != std::string::npos && cmd.find(' ') == std::string::npos) // ms-settings:display, https://… — открыть ссылкой
+                    ShellExecuteW(nullptr, L"open", Text::ToWide(cmd).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                else
+                    ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c " + Text::ToWide(cmd)).c_str(), nullptr, SW_HIDE);
+#else
+                Desktop::Run({ "sh", "-c", cmd });
+#endif
+            }
         }).detach();
         Log::Write("круговое меню: " + n.name);
     }
@@ -566,9 +834,76 @@ namespace {
         ShowLevel();
     }
 
+    // Колесо над серединой (и вообще над меню) — громкость; шаг 2 % на щелчок колеса, в систему — в фоне
+    void Wheel(int delta) {
+        if (g_state != St::Open || delta == 0) return;
+        const int notches = delta / 120 != 0 ? delta / 120 : (delta > 0 ? 1 : -1);
+        if (g_hover >= 0 && g_hover < static_cast<int>(g_items.size()) && g_items[g_hover].kind == "sys") { // над регулятором — его уровень
+            const int index = g_hover;
+            const SysCtl::Kind kind = SysCtl::FromName(g_items[index].target);
+            {
+                std::lock_guard lock(g_sysMutex);
+                if (index >= static_cast<int>(g_sys.size()) || !g_sys[index].read || !g_sys[index].info.hasLevel) return;
+                SysCtl::Info& info = g_sys[index].info;
+                info.level = std::clamp(info.level + notches * (kind == SysCtl::Kind::Brightness ? 5 : 2), 0, 100);
+                g_sysWant[index] = info.level;
+            }
+            if (g_sysBusy.exchange(true)) return;
+            const unsigned gen = g_sysGen;
+            std::thread([index, kind, gen] {
+                for (;;) {
+                    int want;
+                    {
+                        std::lock_guard lock(g_sysMutex);
+                        const auto it = g_sysWant.find(index);
+                        if (it == g_sysWant.end() || gen != g_sysGen) break;
+                        want = it->second;
+                    }
+                    SysCtl::SetLevel(kind, want);
+                    std::lock_guard lock(g_sysMutex);
+                    const auto it = g_sysWant.find(index);
+                    if (it != g_sysWant.end() && it->second == want) { g_sysWant.erase(it); break; }
+                }
+                g_sysBusy = false;
+            }).detach();
+            return;
+        }
+        int now = g_volWant >= 0 ? g_volWant.load() : g_volume.load();
+        if (now < 0) return; // громкость ещё не прочитали
+        now = std::clamp(now + notches * 2, 0, 100);
+        g_volume = now;
+        g_volWant = now;
+        g_volAt = Now();
+        if (g_volBusy.exchange(true)) return;
+        std::thread([] {
+            for (int applied = -1;;) {
+                const int want = g_volWant;
+                if (want == applied) break;
+                if (want > 0) Pc::SetMute(false);
+                Pc::SetVolume(want);
+                applied = want;
+            }
+            g_volWant = -1;
+            g_volBusy = false;
+        }).detach();
+    }
+
     void Activate(int i) {
-        if (i == kCenter) { Back(); return; }
+        if (i == kCenter) { MediaNow::Control(MediaNow::Action::PlayPause); g_mediaAt = -10; return; }
+        if (i == kPrev) { MediaNow::Control(MediaNow::Action::Previous); g_mediaAt = -10; return; }
+        if (i == kNext) { MediaNow::Control(MediaNow::Action::Next); g_mediaAt = -10; return; }
+        if (i == kUp) { Back(); return; }
         if (i < 0 || i >= static_cast<int>(g_items.size())) return;
+        if (g_items[i].kind == "sys") { // переключатель: меню остаётся открытым, состояние перечитываем
+            const SysCtl::Kind kind = SysCtl::FromName(g_items[i].target);
+            const unsigned gen = g_sysGen;
+            std::thread([i, kind, gen] {
+                SysCtl::Toggle(kind);
+                Sleep(250); // система применяет не мгновенно
+                ReadSys(i, kind, gen);
+            }).detach();
+            return;
+        }
         if (g_items[i].kind == "folder") { // папка — следующий круг на том же месте
             g_path.push_back(i);
             g_fromDrag = false;
@@ -576,6 +911,7 @@ namespace {
         } else Close(i);
     }
 
+#ifdef _WIN32
     // Хуки мыши и клавиатуры — в своём потоке, который только ждёт сообщений: Windows ждёт ответа хука на каждое
     // движение мыши, и если бы он стоял в потоке рисования, курсор подтормаживал бы на каждом кадре меню
     LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp);
@@ -590,6 +926,7 @@ namespace {
         if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
         if (g_keyHook) UnhookWindowsHookEx(g_keyHook);
     }
+#endif
 
     // Заранее: дерево и значки всех пунктов (на всех уровнях) — чтобы меню открывалось сразу, без загрузки
     void PrewarmNode(const Node& n, int size) {
@@ -601,19 +938,26 @@ namespace {
     void Prewarm() {
         POINT p{};
         GetCursorPos(&p);
+#ifdef _WIN32
         UINT dx = 96, dy = 96;
         GetDpiForMonitor(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy);
         PrewarmNode(RootCopy(), static_cast<int>(64 * dx / 96.0f));
+#else
+        PrewarmNode(RootCopy(), static_cast<int>(64 * ShimScale()));
+#endif
     }
 
     void Refresh() {
         g_enabled = Config::Value("pie", "enabled", "1") == "1" && Config::Value("overlay", "all", "1") == "1";
         ParseTrigger(Config::Value("pie", "trigger", "0|m|3"));
         g_tapOpen = Config::Value("pie", "tap_open", "0") == "1";
+#ifdef _WIN32
         QUERY_USER_NOTIFICATION_STATE q{};
         g_fullscreen = SUCCEEDED(SHQueryUserNotificationState(&q)) && (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE);
+#endif
     }
 
+#ifdef _WIN32
     LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
         if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
         const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
@@ -673,7 +1017,8 @@ namespace {
                 else PostMessageW(g_hwnd, kCloseMsg, 0, 0);
                 return 1;
             }
-            if (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL) return 1;
+            if (wp == WM_MOUSEWHEEL) { PostMessageW(g_hwnd, kWheelMsg, static_cast<WPARAM>(static_cast<short>(HIWORD(m->mouseData))), 0); return 1; }
+            if (wp == WM_MOUSEHWHEEL) return 1;
             break;
         case St::Closing:
             break;
@@ -773,6 +1118,9 @@ namespace {
         case kBackMsg:
             if (g_state == St::Open) Back();
             return 0;
+        case kWheelMsg:
+            Wheel(static_cast<short>(wp));
+            return 0;
         case kCloseMsg:
             Close(-1);
             return 0;
@@ -822,9 +1170,130 @@ namespace {
             }
         }
     }
+#else
+    // Linux: меню открывает сочетание KDE (Meta+Пробел). Окно встаёт во весь экран, Wayland сообщает, где мышь, — там и круг.
+    // Выбор — щелчком; правая кнопка или Backspace — на круг выше; Esc, щелчок мимо или повторное сочетание — закрыть.
+    void Wait() { // окно уже на экране (прозрачное), ждём первое событие мыши
+        g_tree = RootCopy();
+        g_path.clear();
+        g_state = St::Pending;
+        g_waitAt = Now();
+        const uint32_t clear = 0;
+        ShimSetKeyboard(g_hwnd, true);
+        ShimPresent(g_hwnd, &clear, 1, 1, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), 0, 0);
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    void Pressed() { if (g_hwnd) PostMessageW(g_hwnd, kOpenMsg, 0, 0); } // из главного потока (KGlobalAccel)
+
+    // в Linux меню открывает клавиатура (мышь Wayland чужим программам не отдаёт): первое сочетание из [pie] trigger, если оно клавишное
+    std::string LinuxTrigger() {
+        const std::string all = Config::Value("pie", "trigger", "0|m|3");
+        const std::string first = all.substr(0, all.find(';'));
+        return first.find("|k|") != std::string::npos ? first : "8|k|32"; // Win + Пробел
+    }
+
+    LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+        case kOpenMsg:
+            if (g_state == St::Open) { Close(-1); return 0; } // повторное сочетание — закрыть
+            if (g_state != St::Idle || !g_enabled) return 0;
+            g_fromDrag = false;
+            Wait();
+            return 0;
+        case kPreviewMsg:
+            if (lp) { std::unique_ptr<std::string> file(reinterpret_cast<std::string*>(lp)); g_dumpFile = *file; g_dumpHover = static_cast<int>(wp) - 1; }
+            if (g_state == St::Idle) { g_fromDrag = false; Wait(); }
+            return 0;
+        case WM_MOUSEMOVE:
+            // окно меню — во весь экран с угла (0,0): координаты в сообщении и есть место мыши на экране
+            if (g_state == St::Pending) OpenAt({ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) });
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_state != St::Open) return 0;
+            if (g_hover == -1) { POINT p{}; GetCursorPos(&p); g_hover = HoverAt(p); }
+            Activate(g_hover);
+            return 0;
+        case WM_RBUTTONUP:
+            if (g_state == St::Open) Back();
+            return 0;
+        case WM_MOUSEWHEEL:
+            Wheel(static_cast<short>(HIWORD(wp)));
+            return 0;
+        case WM_KEYDOWN:
+            if (g_state == St::Pending) { g_state = St::Idle; ShimSetKeyboard(g_hwnd, false); ShowWindow(g_hwnd, SW_HIDE); }
+            else if (g_state == St::Open) {
+                if (wp == VK_ESCAPE) Close(-1);
+                else if (wp == VK_BACK) Back();
+                else if (wp == VK_RETURN && g_hover != -1) Activate(g_hover);
+            }
+            return 0;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void Loop() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"ZaviriaPieMenu";
+        RegisterClassW(&wc);
+        g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"ZAVIRIA: круговое меню",
+                                 WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+        ShimGlobalShortcut("pie-menu", Text::ToWide(Lang::Tr("Круговое меню")), LinuxTrigger(), Pressed);
+        Refresh();
+        Prewarm();
+        g_treeDirty = false;
+        double refreshAt = Now() + 2;
+        MSG msg{};
+        for (;;) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            const double now = Now();
+            // KWin сообщает, где мышь, когда окно меню появится на экране — это бывает и через полсекунды; ждём до 1,2 с, потом — посередине
+            if (g_state == St::Pending && now - g_waitAt > 1.2) {
+                MONITORINFO mi{};
+                GetMonitorInfoW(nullptr, &mi);
+                OpenAt({ (mi.rcWork.left + mi.rcWork.right) / 2, (mi.rcWork.top + mi.rcWork.bottom) / 2 });
+            }
+            if (g_state == St::Closing && now - g_closeAt > 0.36) {
+                ShimSetKeyboard(g_hwnd, false);
+                ShowWindow(g_hwnd, SW_HIDE);
+                g_state = St::Idle;
+            }
+            if (g_state == St::Open || g_state == St::Closing) { Render(); DwmFlush(); continue; }
+            if (now > refreshAt) { // раз в 2 с: включено ли меню, не поменялись ли пункты
+                refreshAt = now + 2;
+                Refresh();
+                if (g_state == St::Idle && g_treeDirty.exchange(false)) Prewarm();
+            }
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, g_state == St::Pending ? 20 : 500, QS_ALLINPUT);
+        }
+    }
+#endif
 }
 
-void PieMenu::Start() { std::thread(Loop).detach(); }
+void PieMenu::Start() {
+    std::thread(Loop).detach();
+    // Один раз: папка «Система» с регуляторами, которые есть на этом компьютере (что нет — не добавляем)
+    if (Config::Value("pie", "sys_added", "0") != "1") std::thread([] {
+        Sleep(6000); // после запуска: системе и списку программ — время подняться
+        Node folder{ "folder", Lang::Tr("Система") };
+        for (const char* name : { "brightness", "mic", "wifi", "bluetooth", "nightlight", "dnd" })
+            if (SysCtl::Read(SysCtl::FromName(name)).available) folder.items.push_back(Node{ "sys", "", name });
+        Config::SetValue("pie", "sys_added", "1");
+        if (folder.items.empty()) return;
+        Node root = RootCopy();
+        const bool has = std::any_of(root.items.begin(), root.items.end(), [](const Node& n) {
+            return n.kind == "sys" || (n.kind == "folder" && std::any_of(n.items.begin(), n.items.end(), [](const Node& c) { return c.kind == "sys"; }));
+        });
+        if (has) return;
+        root.items.push_back(std::move(folder));
+        PieMenu::SetRoot(root);
+        Log::Write("круговое меню: добавила папку «Система»");
+    }).detach();
+}
 
 Node PieMenu::Root() { return RootCopy(); }
 
@@ -834,7 +1303,7 @@ void PieMenu::SetRoot(const Node& root) {
     g_root.kind = "folder";
     g_loaded = g_haveFile = true;
     g_treeDirty = true;
-    std::ofstream out(TreeFile(), std::ios::binary | std::ios::trunc);
+    std::ofstream out(Os::FsPath(TreeFile()), std::ios::binary | std::ios::trunc);
     out << ToJson(g_root).dump(1);
 }
 
@@ -872,6 +1341,23 @@ std::vector<unsigned char> PieMenu::RenderPicture(const std::vector<int>& path, 
 
 std::vector<unsigned char> PieMenu::IconPicture(const Node& n, int size, int& width, int& height) {
     width = height = 0;
+    if (n.kind == "sys" || n.kind == "cmd") { // системный пункт и своя команда — тот же значок, что в самом меню
+        size = std::clamp(size, 16, 256);
+        std::vector<unsigned char> px(static_cast<size_t>(size) * size * 4, 0);
+        {
+            Bitmap canvas(size, size, size * 4, PixelFormat32bppPARGB, px.data());
+            Graphics g(&canvas);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            Glyph(g, n.kind == "sys" ? "sys:" + n.target : "cmd", PointF(size * 0.5f, size * 0.5f), size * 0.5f, Color(255, 138, 108, 255));
+            g.Flush();
+        }
+        for (size_t i = 0; i < px.size(); i += 4) {
+            const unsigned al = px[i + 3];
+            if (al && al < 255) for (int c = 0; c < 3; ++c) px[i + c] = static_cast<unsigned char>((std::min)(255u, px[i + c] * 255u / al));
+        }
+        width = height = size;
+        return px;
+    }
     const auto icon = LoadIcon(n, size);
     if (!icon || icon->px.empty()) return {};
     width = static_cast<int>(icon->bmp->GetWidth());
@@ -885,6 +1371,14 @@ std::vector<unsigned char> PieMenu::IconPicture(const Node& n, int size, int& wi
     return px;
 }
 
+#ifndef _WIN32
+// Linux: сочетание из настроек программы — она сама ставит его в KDE. Мышиные сочетания Windows здесь не работают — показываем Win + Пробел
+std::string PieMenu::TriggerName(const std::string& t) {
+    const std::string first = t.substr(0, t.find(';'));
+    const std::string name = ShimHotkeyName(first.find("|k|") != std::string::npos ? first : "8|k|32");
+    return name.empty() ? Lang::Tr("не назначено") : name;
+}
+#else
 std::string PieMenu::TriggerName(const std::string& t) {
     int mods = 0, code = 3;
     char kind = 'm';
@@ -907,13 +1401,29 @@ std::string PieMenu::TriggerName(const std::string& t) {
     }
     return out;
 }
+#endif
 
 std::atomic<int> g_captureOwner{ 0 };
 void PieMenu::StartCapture(int owner) {
+#ifndef _WIN32 // следующее нажатие в окне программы; сочетание она потом сама передаст KDE (ReloadTrigger / ScreenTranslate::Reload)
+    {
+        std::lock_guard lock(g_captureMutex);
+        g_capturedReady = false;
+        g_captureOwner = owner;
+        g_capture = true;
+    }
+    ShimCaptureHotkey([](const std::string& trigger) {
+        std::lock_guard lock(g_captureMutex);
+        g_captured = trigger; // пусто — отменили (Esc)
+        g_capturedReady = true;
+        g_capture = false;
+    });
+#else
     std::lock_guard lock(g_captureMutex);
     g_capturedReady = false;
     g_captureOwner = owner;
     g_capture = true;
+#endif
 }
 bool PieMenu::Capturing(int owner) { return g_capture.load() && g_captureOwner == owner; }
 bool PieMenu::TakeCaptured(std::string& trigger, int owner) {
@@ -923,4 +1433,15 @@ bool PieMenu::TakeCaptured(std::string& trigger, int owner) {
     trigger = g_captured;
     return true;
 }
-void PieMenu::ReloadTrigger() { ParseTrigger(Config::Value("pie", "trigger", "0|m|3")); g_tapOpen = Config::Value("pie", "tap_open", "0") == "1"; }
+void PieMenu::ReloadTrigger() {
+    ParseTrigger(Config::Value("pie", "trigger", "0|m|3"));
+    g_tapOpen = Config::Value("pie", "tap_open", "0") == "1";
+#ifndef _WIN32
+    if (g_hwnd) ShimGlobalShortcut("pie-menu", Text::ToWide(Lang::Tr("Круговое меню")), LinuxTrigger(), Pressed);
+    { // колёсико мыши (как в Windows): KeyBinds читает мышь из /dev/input — зажал на 0,3 с, и меню открылось
+        const std::string all = Config::Value("pie", "trigger", "0|m|3");
+        const bool middle = all.substr(0, all.find(';')) == "0|m|3" || all.find(";0|m|3") != std::string::npos;
+        KeyBinds::OnMiddleHold(middle && g_hwnd ? Pressed : nullptr);
+    }
+#endif
+}

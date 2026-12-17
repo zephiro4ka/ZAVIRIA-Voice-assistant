@@ -1,4 +1,5 @@
 #include "Brain.h"
+#include "Avi.h"
 #include "Lang.h"
 #include "Ears.h"
 
@@ -100,6 +101,7 @@ namespace {
         Lang::SetReplyEnglish(Lang::IsEnglishText(cmd)); // отвечаем на языке вопроса
         Chat::Add(Role::User, cmd);
         Caption::Set("«" + cmd + "»");
+        Avi::Observe(cmd); // до навыков и болтовни: извинения, жалобы, подарки и тревожные слова слышны при любом ответе
 
         if (IsStopCommand(cmd)) {
             Voice::Stop();
@@ -116,6 +118,11 @@ namespace {
             Reply(*reply, reply->substr(0, reply->find('\n')));
             return;
         }
+        if (const auto reply = Avi::Command(cmd)) { // физические действия: только по разрешению
+            Log::Write("команда «" + cmd + "» → действие Ави");
+            Reply(*reply);
+            return;
+        }
         if (const auto reply = Skills::Handle(cmd)) {
             Log::Write("команда «" + cmd + "» → навык: " + (reply->empty() ? std::string("(молча)") : *reply));
             if (!reply->empty()) Reply(*reply);
@@ -130,7 +137,7 @@ namespace {
         }
         // заготовленные ответы милые — у строгой Ани и у своего характера болтовню ведёт нейросеть
         const Personality personality = Config::Get().personality;
-        const bool chatterFits = personality == Personality::Balanced || personality == Personality::Sweet || !g_app.aiReady;
+        const bool chatterFits = (personality == Personality::Balanced || personality == Personality::Sweet || !g_app.aiReady) && !Avi::IsSulking() && !Avi::InCrisis(); // обиженная Ави не отвечает милыми заготовками
         if (const auto reply = chatterFits && !Lang::ReplyEnglish() ? Chatter::Reply(cmd) : std::nullopt) {
             Log::Write("команда «" + cmd + "» → болтовня");
             Conversation::Push("user", cmd);

@@ -3,9 +3,17 @@
 
 #include "UiHooks.h"
 #include "Scen.h"
+#ifdef _WIN32
 #include "Graphics.h"
+#else
+namespace Graphics { void* CreateTexture(const unsigned char* bgra, int width, int height); } // Graphics.h тянет DirectX
+#endif
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+void OpenIslandPage(); // qt/linux/main.cpp
+#endif
 
 namespace HomeLayout {
     const std::vector<std::string>& Ids() { static const std::vector<std::string> kIds; return kIds; }
@@ -17,7 +25,11 @@ namespace SettingsPage {
 }
 namespace IslandSettings {
     void Open() { // шестерёнка в островке: показать главное окно (страницы «Островок» на Qt ещё нет)
+#ifdef _WIN32
         if (const HWND w = FindWindowW(L"ZaviriaWindow", nullptr)) PostMessageW(w, WM_APP + 12, 0, 0); // kOpenIslandPage: окно + страница «Островок»
+#else
+        OpenIslandPage();
+#endif
     }
 }
 

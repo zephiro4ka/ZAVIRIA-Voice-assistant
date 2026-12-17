@@ -38,12 +38,30 @@ namespace {
     ImFont* g_body = nullptr, *g_semi = nullptr, *g_bold = nullptr;
     float g_dpi = 1, g_alpha = 1;
 
-    enum Page { Welcome, Folder, Model, Installing, Done };
+    enum Page { Welcome, Folder, Modules, Model, Installing, Done };
     int g_page = Welcome, g_next = Welcome, g_direction = 1;
     float g_fade = 1;
 
     char g_dir[1024] = {};
-    bool g_startMenu = true, g_desktop = true, g_autostart = true, g_autoUpdate = false;
+    bool g_startMenu = true, g_desktop = false, g_autostart = false, g_autoUpdate = false; // честно: лишнее выключено, человек включает сам
+    // модули: что включить сразу. Ненужное по умолчанию выключено; у каждого — главная настройка
+    struct Module { const char* key; const char* section; const char* ini; const char* title; const char* hint; bool on;
+                    const char* optSection; const char* optKey; const char* optNames[3]; const char* optValues[3]; int opt; };
+    Module g_modules[] = {
+        { "island", "overlay", "notch", "Островок", "Музыка, текст песен, таймеры и загрузки у края экрана.", true,
+          "overlay", "notch_along", { "слева", "по центру", "справа" }, { "0", "500", "1000" }, 1 },
+        { "pie", "pie", "enabled", "Круговое меню", "Любимые программы вокруг курсора по зажатому колёсику.", false,
+          "pie", "tap_open", { "зажать", "нажать", nullptr }, { "0", "1", nullptr }, 0 },
+        { "load", "overlay", "res", "Окно нагрузки", "FPS, процессор и память поверх игр.", false,
+          "overlay", "res_detail", { "базовое", "обычное", "подробное" }, { "0", "1", "2" }, 1 },
+        { "translate", "translate", "enabled", "Переводчик экрана", "Выдели текст на экране — рядом появится перевод.", false,
+          "translate", "engine", { "быстро", "нейросетью", nullptr }, { "fast", "ai", nullptr }, 0 },
+        { "mouse", "keys", "mouse", "Мышь поверх игры", "Зажал Ctrl + ` — курсор свободен, можно переключить трек.", false,
+          nullptr, nullptr, { nullptr, nullptr, nullptr }, { nullptr, nullptr, nullptr }, 0 },
+        { "discord", "discord", "enabled", "Статус в Discord", "Друзья видят, что у тебя играет.", false,
+          "discord", "show_music", { "с музыкой", "без музыки", nullptr }, { "1", "0", nullptr }, 0 },
+    };
+    bool g_freshDir = false; // папки с программой до установки не было — при отмене убираем всё, что успело появиться
     int g_theme = 0; // 0 тёмная, 1 светлая, 2 как в Windows; остальное настраивается в самой программе
     int g_model = 2;
     std::string g_error;
@@ -303,6 +321,7 @@ namespace {
         const HANDLE test = CreateFileW((dir + L"\\.zaviria-test").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (test == INVALID_HANDLE_VALUE) { g_error = "В эту папку нельзя записывать. Выбери другую."; return; }
         CloseHandle(test);
+        g_freshDir = GetFileAttributesW((dir + L"\\ZAVIRIA.exe").c_str()) == INVALID_FILE_ATTRIBUTES;
 
         wchar_t temp[MAX_PATH]; GetTempPathW(MAX_PATH, temp);
         g_tempDir = std::wstring(temp) + L"zaviria-setup-" + std::to_wstring(GetCurrentProcessId());
@@ -333,9 +352,30 @@ namespace {
         Go(Installing);
     }
 
+    // Отмена посреди установки: остановить её и убрать то, что успело появиться (если ставили с нуля, а не обновляли)
     void CancelInstall() {
+        const bool wasRunning = g_process != nullptr;
         if (g_job) { TerminateJobObject(g_job, 1); CloseHandle(g_job); g_job = nullptr; }
-        if (g_process) { CloseHandle(g_process); g_process = nullptr; }
+        if (g_process) { WaitForSingleObject(g_process, 5000); CloseHandle(g_process); g_process = nullptr; }
+        if (!wasRunning || !g_freshDir) return;
+        const std::wstring dir = TrimDir();
+        if (dir.size() < 4) return;
+        std::wstring from = dir + L'\0'; // SHFileOperation ждёт двойной ноль в конце
+        SHFILEOPSTRUCTW op{};
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        op.fFlags = FOF_NO_UI;
+        SHFileOperationW(&op);
+        for (const KNOWNFOLDERID& where : { FOLDERID_Desktop, FOLDERID_Programs }) {
+            PWSTR folder = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(where, 0, nullptr, &folder))) { DeleteFileW((std::wstring(folder) + L"\\ZAVIRIA.lnk").c_str()); CoTaskMemFree(folder); }
+        }
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{7E3C1A52-9B46-4D1E-8F27-5A0C6D2B9E11}_is1");
+        HKEY run = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &run) == ERROR_SUCCESS) {
+            RegDeleteValueW(run, L"ZAVIRIA");
+            RegCloseKey(run);
+        }
     }
 
     void LaunchApp();
@@ -368,8 +408,23 @@ namespace {
         CloseHandle(g_process); g_process = nullptr;
         if (g_job) { CloseHandle(g_job); g_job = nullptr; }
         WritePrivateProfileStringW(L"app", L"lang", g_english ? L"en" : L"ru", (TrimDir() + L"\\zaviria.ini").c_str()); // выбранный язык сохраняем для программы
-        if (!g_autoUpdate) // при обновлении оформление не трогаем
-            WritePrivateProfileStringW(L"look", L"mode", std::to_wstring(g_theme).c_str(), (TrimDir() + L"\\zaviria.ini").c_str());
+        if (!g_autoUpdate) { // при обновлении оформление и модули не трогаем
+            const std::wstring ini = TrimDir() + L"\\zaviria.ini";
+            WritePrivateProfileStringW(L"look", L"mode", std::to_wstring(g_theme).c_str(), ini.c_str());
+            { // откуда скачан установщик: браузер пишет адрес в метку файла (Zone.Identifier) — программа покажет его в «О приложении»
+                wchar_t self[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, self, MAX_PATH);
+                const std::wstring zone = std::wstring(self) + L":Zone.Identifier";
+                wchar_t url[2048] = {};
+                if (!GetPrivateProfileStringW(L"ZoneTransfer", L"ReferrerUrl", L"", url, 2048, zone.c_str()))
+                    GetPrivateProfileStringW(L"ZoneTransfer", L"HostUrl", L"", url, 2048, zone.c_str());
+                if (*url && _wcsnicmp(url, L"about:", 6) != 0) WritePrivateProfileStringW(L"app", L"source", url, ini.c_str());
+            }
+            for (const Module& m : g_modules) {
+                WritePrivateProfileStringW(Wide(m.section).c_str(), Wide(m.ini).c_str(), m.on ? L"1" : L"0", ini.c_str());
+                if (m.on && m.optKey && m.optValues[m.opt]) WritePrivateProfileStringW(Wide(m.optSection).c_str(), Wide(m.optKey).c_str(), Wide(m.optValues[m.opt]).c_str(), ini.c_str());
+            }
+        }
         g_failed = code != 0 || GetFileAttributesW((TrimDir() + L"\\ZAVIRIA.exe").c_str()) == INVALID_FILE_ATTRIBUTES;
         std::string failed;
         if (!g_failed && ReadableFile(g_progressFile + L".failed", failed)) g_warnings = failed;
@@ -490,6 +545,33 @@ namespace {
         }
         y += P(64);
         if (!g_error.empty()) Text(g_semi, 15, ImVec2(r.x0, y), C(255, 150, 170), g_error.c_str(), r.x1 - r.x0);
+    }
+
+    void PageModules(const Area& r) {
+        float y = r.y0 + P(14);
+        y += Text(g_semi, 18, ImVec2(r.x0, y), Ink(), "Что включить сразу") + P(6);
+        y += Text(g_body, 15, ImVec2(r.x0, y), Muted(), "Лишнее выключено. Всё можно поменять потом в настройках.", r.x1 - r.x0) + P(12);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (Module& m : g_modules) {
+            const bool opts = m.on && m.optNames[0];
+            const float h = opts ? P(86) : P(54);
+            const ImVec2 a(r.x0, y), b(r.x1, y + h);
+            dl->AddRectFilled(a, b, C(255, 255, 255, m.on ? 0.06f : 0.03f), P(14));
+            dl->AddRect(a, b, C(255, 255, 255, m.on ? 0.16f : 0.09f), P(14), 0, P(1));
+            Text(g_semi, 16, ImVec2(a.x + P(16), a.y + P(9)), Ink(), m.title);
+            Text(g_body, 13, ImVec2(a.x + P(16), a.y + P(31)), Muted(), m.hint, r.x1 - r.x0 - P(110));
+            Toggle(m.key, ImVec2(b.x - P(62), a.y + P(12)), &m.on);
+            if (opts) {
+                const float bw = P(110), bh = P(26);
+                for (int i = 0; i < 3 && m.optNames[i]; ++i) {
+                    char id[40];
+                    sprintf_s(id, "%s-opt%d", m.key, i);
+                    const float x = a.x + P(16) + i * (bw + P(6));
+                    if (Button(id, m.optNames[i], ImVec2(x, a.y + P(52)), ImVec2(x + bw, a.y + P(52) + bh), m.opt == i)) m.opt = i;
+                }
+            }
+            y += h + P(6);
+        }
     }
 
     void PageModel(const Area& r) {
@@ -707,6 +789,7 @@ namespace {
         switch (g_page) {
         case Welcome: PageWelcome(area); break;
         case Folder: PageFolder(area); break;
+        case Modules: PageModules(area); break;
         case Model: PageModel(area); break;
         case Installing: PageInstalling(area); break;
         case Done: PageDone(area); break;
@@ -724,10 +807,14 @@ namespace {
             break; }
         case Folder:
             if (Button("back", "Назад", backA, backB, false) && canClick) Go(Welcome);
-            if (Button("next", "Далее", nextA, nextB, true, Utf8(TrimDir()).size() > 3) && canClick) { g_error.clear(); Go(Model); }
+            if (Button("next", "Далее", nextA, nextB, true, Utf8(TrimDir()).size() > 3) && canClick) { g_error.clear(); Go(Modules); }
+            break;
+        case Modules:
+            if (Button("back", "Назад", backA, backB, false) && canClick) Go(Folder);
+            if (Button("next", "Далее", nextA, nextB, true) && canClick) Go(Model);
             break;
         case Model: {
-            if (Button("back", "Назад", backA, backB, false) && canClick) Go(Folder);
+            if (Button("back", "Назад", backA, backB, false) && canClick) Go(Modules);
             const double free = FreeGb();
             const bool enough = free < 0 || free >= NeedGb();
             if (!enough) { char t[120]; sprintf_s(t, "Нужно около %.1f ГБ, свободно %.1f ГБ", NeedGb(), free); Text(g_semi, 14, ImVec2(backB.x + P(16), (bottom0 + bottom1 - P(18)) * 0.5f), C(255, 150, 170), t); }
@@ -789,7 +876,7 @@ namespace {
         }
         case WM_CLOSE:
             if (g_process) {
-                if (MessageBoxW(hwnd, L"Установка ещё идёт. Прервать её?", L"ZAVIRIA", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return 0;
+                if (MessageBoxW(hwnd, L"Установка ещё идёт. Прервать её? Всё, что успело установиться, будет удалено.", L"ZAVIRIA", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return 0;
                 CancelInstall();
             }
             DestroyWindow(hwnd);

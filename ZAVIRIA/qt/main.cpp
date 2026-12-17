@@ -4,6 +4,9 @@
 // Ключи для проверки: --shot файл.png [--shot-delay мс] [--theme dark|light] [--size ШxВ] — снимок окна и выход.
 
 #include "AppBridge.h"
+#include "Http.h"
+#include "KeyBinds.h"
+#include "Watchdog.h"
 #include "CoverProvider.h"
 #include "Prefs.h"
 #include "PieEd.h"
@@ -53,6 +56,7 @@
 #include <QGuiApplication>
 #include <QLocale>
 #include <QQmlApplicationEngine>
+#include "MemorySaver.h"
 #include <QQmlContext>
 #include <QQuickWindow>
 #include <QTimer>
@@ -343,6 +347,7 @@ void HideMainWindowToTray() {
 }
 
 int main(int argc, char* argv[]) {
+    Http::LocalToken(); // ключ помощников — в окружение, пока потоков ещё нет
     const std::wstring args = GetCommandLineW();
     const bool autostart = args.find(Autostart::kFlag) != std::wstring::npos;
     Layout::Migrate();
@@ -431,6 +436,8 @@ int main(int argc, char* argv[]) {
         ScreenTranslate::Start();
         Telegram::Start();
         DiscordRpc::Start();
+        KeyBinds::Start(); // особые клавиши: мышь поверх игры и свои сочетания
+        Watchdog::Start(); // присматривает за островком и оверлеем: завис — перезапуск
         Ai::Start();
     } else { // снимок: без микрофона, голоса и бота, но с погодой и музыкой для живой картинки
         Weather::Start();
@@ -468,6 +475,7 @@ int main(int argc, char* argv[]) {
     if (engine.rootObjects().isEmpty()) return 1;
     g_window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
     if (!g_window) return 1;
+    MemorySaver::Attach(g_window, &engine);
     frame.Attach(g_window);
     g_frame = &frame;
 

@@ -5,29 +5,43 @@
 #include "Input.h"
 #include "TextUtils.h"
 
+#ifdef _WIN32
 #include <knownfolders.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#else // Linux: программы — .desktop-файлы из XDG_DATA_DIRS/applications
+#include "../platform/Desktop.h"
+#include "../platform/Os.h"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#endif
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "shell32.lib")
+#endif
 
 namespace {
     constexpr float kMatchThreshold = 0.72f;
 
     struct App {
         std::wstring displayName;
-        std::wstring launchTarget;  // shell:AppsFolder\… или путь к ярлыку
+        std::wstring launchTarget;  // shell:AppsFolder\… или путь к ярлыку (Linux — к .desktop)
         std::string key;            // фонетический ключ всего названия
         std::vector<std::string> words;
+        std::string altKey;         // Linux: английское название, если показываем русское (Name и Name[ru])
+        std::vector<std::string> altWords;
         bool junk = false;          // «Удалить …», «Документация …» и т.п.
     };
 
@@ -90,6 +104,7 @@ namespace {
         return app;
     }
 
+#ifdef _WIN32
     // ------------------------------------------------------------ сбор списка программ
     void IndexAppsFolder(std::vector<App>& out) {
         IShellItem* folder = nullptr;
@@ -141,6 +156,129 @@ namespace {
         std::lock_guard lock(g_mutex);
         g_apps = std::move(apps);
     }
+#else
+    // ------------------------------------------------------------ сбор списка программ: .desktop-файлы
+    std::string Lang2() { // «ru» из LANGUAGE / LC_ALL / LC_MESSAGES / LANG
+        for (const char* var : { "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG" })
+            if (const char* v = std::getenv(var); v && std::strlen(v) >= 2 && std::strcmp(v, "C") != 0) return std::string(v, 2);
+        return "en";
+    }
+
+    // Строка из .desktop: \s \n \t \r \\ (спецификация Desktop Entry)
+    std::string Unescape(const std::string& v) {
+        std::string out;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i] != '\\' || i + 1 == v.size()) { out += v[i]; continue; }
+            const char c = v[++i];
+            out += c == 's' ? ' ' : c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
+        }
+        return out;
+    }
+
+    struct Entry { std::map<std::string, std::string> keys; };
+    bool ReadEntry(const std::filesystem::path& file, Entry& e) {
+        std::ifstream in(file);
+        if (!in) return false;
+        bool inMain = false;
+        for (std::string line; std::getline(in, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            if (line[0] == '[') { inMain = line == "[Desktop Entry]"; continue; }
+            if (!inMain) continue;
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = Text::Trim(line.substr(0, eq));
+            if (!e.keys.count(k)) e.keys[k] = Unescape(Text::Trim(line.substr(eq + 1)));
+        }
+        return !e.keys.empty();
+    }
+    std::string Get(const Entry& e, const std::string& k) { const auto it = e.keys.find(k); return it == e.keys.end() ? std::string() : it->second; }
+
+    std::vector<std::filesystem::path> AppDirs() {
+        std::vector<std::filesystem::path> dirs;
+        const std::wstring home = Os::Env(L"HOME");
+        std::wstring data = Os::Env(L"XDG_DATA_HOME");
+        if (data.empty()) data = home + L"/.local/share";
+        dirs.push_back(Os::FsPath(data) / "applications");
+        std::string sys = Os::ToUtf8(Os::Env(L"XDG_DATA_DIRS"));
+        if (sys.empty()) sys = "/usr/local/share:/usr/share";
+        for (size_t at = 0; at <= sys.size();) {
+            const size_t colon = std::min(sys.find(':', at), sys.size());
+            if (colon > at) dirs.push_back(std::filesystem::path(sys.substr(at, colon - at)) / "applications");
+            at = colon + 1;
+        }
+        return dirs;
+    }
+
+    void BuildIndex() {
+        namespace fs = std::filesystem;
+        const std::string lang = Lang2();
+        std::vector<App> apps;
+        std::set<std::string> seen; // id файла: первый по порядку каталогов перекрывает остальные (как в меню KDE)
+        for (const fs::path& dir : AppDirs()) {
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
+                if (ec) break;
+                if (it->path().extension() != ".desktop") continue;
+                std::string id = fs::relative(it->path(), dir, ec).string();
+                std::replace(id.begin(), id.end(), '/', '-');
+                if (!seen.insert(id).second) continue;
+                Entry e;
+                if (!ReadEntry(it->path(), e)) continue;
+                if (Get(e, "Type") != "Application" || Get(e, "NoDisplay") == "true" || Get(e, "Hidden") == "true" || Get(e, "Exec").empty()) continue;
+                const std::string name = Get(e, "Name"), local = Get(e, "Name[" + lang + "]");
+                const std::string shown = local.empty() ? name : local;
+                if (shown.empty()) continue;
+                App app = MakeApp(Text::ToWide(shown), Os::FromFsPath(it->path()));
+                if (!local.empty() && local != name) {
+                    app.altWords = Fuzzy::PhoneticWords(name);
+                    app.altKey = Fuzzy::Join(app.altWords);
+                }
+                apps.push_back(std::move(app));
+            }
+        }
+        std::lock_guard lock(g_mutex);
+        g_apps = std::move(apps);
+    }
+
+    // Exec из .desktop → аргументы: кавычки по спецификации, коды %f %u… убираются (файлов не передаём)
+    std::vector<std::string> ExecArgs(const Entry& e, const std::string& file) {
+        const std::string exec = Get(e, "Exec");
+        std::vector<std::string> args;
+        std::string cur;
+        bool quoted = false, any = false;
+        for (size_t i = 0; i < exec.size(); ++i) {
+            const char c = exec[i];
+            if (quoted) {
+                if (c == '\\' && i + 1 < exec.size() && std::strchr("\"`$\\", exec[i + 1])) cur += exec[++i];
+                else if (c == '"') quoted = false;
+                else cur += c;
+                continue;
+            }
+            if (c == '"') { quoted = any = true; continue; }
+            if (c == ' ' || c == '\t') { if (any || !cur.empty()) args.push_back(cur); cur.clear(); any = false; continue; }
+            if (c == '%' && i + 1 < exec.size()) {
+                const char code = exec[++i];
+                if (code == '%') cur += '%';
+                else if (code == 'c') cur += Get(e, "Name");
+                else if (code == 'k') cur += file;
+                else if (code == 'i' && !Get(e, "Icon").empty()) { args.push_back("--icon"); args.push_back(Get(e, "Icon")); }
+                continue; // %f %F %u %U и устаревшие — без файлов
+            }
+            cur += c;
+        }
+        if (any || !cur.empty()) args.push_back(cur);
+        if (!args.empty() && Get(e, "Terminal") == "true") args.insert(args.begin(), { "konsole", "-e" });
+        return args;
+    }
+
+    bool LaunchEntry(const std::wstring& target) {
+        Entry e;
+        const std::string file = Os::ToUtf8(target);
+        if (!ReadEntry(Os::FsPath(target), e)) return false;
+        return Desktop::Run(ExecArgs(e, file));
+    }
+#endif
 
     // Убираем вежливые и лишние слова: «открой мне пожалуйста игру стим» → «стим»
     std::string CleanQuery(const std::string& spoken) {
@@ -163,7 +301,7 @@ namespace {
         const App* best = nullptr;
         float bestScore = 0.0f;
         for (const auto& app : apps) {
-            float score = Score(query, app.key, app.words) - (app.junk ? 0.3f : 0.0f);
+            float score = std::max(Score(query, app.key, app.words), app.altKey.empty() ? 0.0f : Score(query, app.altKey, app.altWords)) - (app.junk ? 0.3f : 0.0f);
             const bool better = score > bestScore + 0.001f ||
                 (std::abs(score - bestScore) <= 0.001f && best && app.displayName.size() < best->displayName.size());
             if (better) {
@@ -174,6 +312,7 @@ namespace {
         return bestScore >= kMatchThreshold ? best : nullptr;
     }
 
+#ifdef _WIN32
     // ------------------------------------------------------------ окна запущенных программ
     struct OpenWindow {
         HWND handle;
@@ -260,6 +399,7 @@ namespace {
         Input::Tap(VK_MENU); // Windows не даёт фоновой программе забирать фокус; нажатие Alt снимает этот запрет
         SetForegroundWindow(window);
     }
+#endif
 }
 
 // ---------------------------------------------------------------------
@@ -274,6 +414,25 @@ Launcher::Result Launcher::Find(const std::string& spokenName) {
     return app ? Result{ true, Text::ToUtf8(app->displayName) } : Result{};
 }
 
+#ifndef _WIN32
+// Wayland не показывает чужие окна: «показать», «спрятать» и «закрыть» программу пока нельзя — только запустить.
+// Запущенная программа обычно сама выводит своё окно вперёд при повторном запуске (Telegram, Discord, Steam, браузеры).
+Launcher::Result Launcher::Open(const std::string& spokenName) {
+    std::wstring target, name;
+    {
+        std::lock_guard lock(g_mutex);
+        const App* app = FindBest(g_apps, spokenName);
+        if (!app) return {};
+        target = app->launchTarget;
+        name = app->displayName;
+    }
+    return { LaunchEntry(target), Text::ToUtf8(name) };
+}
+Launcher::Result Launcher::Close(const std::string&) { return {}; }
+Launcher::Result Launcher::Minimize(const std::string&) { return {}; }
+Launcher::Result Launcher::Show(const std::string&) { return {}; }
+void* Launcher::MainWindowOf(const std::string&) { return nullptr; }
+#else
 Launcher::Result Launcher::Open(const std::string& spokenName) {
     // уже запущена (свёрнута или спрятана в трей) — просто показываем: повторный запуск окно не вернёт
     if (const auto shown = Show(spokenName); shown.found) return shown;
@@ -313,6 +472,7 @@ void* Launcher::MainWindowOf(const std::string& spokenName) {
     const Match match = BestProcess(spokenName, windows);
     return match.pid ? MainWindow(windows, match.pid) : nullptr;
 }
+#endif
 
 std::wstring Launcher::TargetOf(const std::string& name) {
     std::lock_guard lock(g_mutex);
@@ -329,6 +489,7 @@ std::vector<std::string> Launcher::AppNames() {
     return names;
 }
 
+#ifdef _WIN32
 Launcher::Result Launcher::Show(const std::string& spokenName) {
     const auto windows = ListWindows(true);
     const Match match = BestProcess(spokenName, windows);
@@ -347,3 +508,4 @@ Launcher::Result Launcher::Show(const std::string& spokenName) {
     BringToFront(window);
     return { true, Text::ToUtf8(match.name) };
 }
+#endif

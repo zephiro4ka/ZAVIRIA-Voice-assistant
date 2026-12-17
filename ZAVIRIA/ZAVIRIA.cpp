@@ -87,6 +87,8 @@
 #include "ImGui/imgui_impl_dx11.h"
 #include "ImGui/imgui_impl_win32.h"
 #include "Resource.h"
+#include "KeyBinds.h"
+#include "Watchdog.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -442,6 +444,8 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     ScreenTranslate::Start(); // перевод выделенной области экрана по сочетанию клавиш
     Telegram::Start();
     DiscordRpc::Start();
+    KeyBinds::Start(); // особые клавиши: мышь поверх игры и свои сочетания
+    Watchdog::Start(); // присматривает за островком и оверлеем: завис — перезапуск
     Ai::Start(); // нейросеть грузится в фоне, Аня уже отвечает
     DevProbe::Start();
 

@@ -103,7 +103,9 @@ Item {
         if (n.kind === "site") return Prefs.glyphById(14, 1).src
         return "image://pieicon/" + encodeURIComponent(n.kind) + "/" + encodeURIComponent(n.target || "") + "/" + encodeURIComponent(n.name || "")
     }
-    function label(n) { return n.name || n.target || "" }
+    readonly property var sysNames: ({ brightness: qsTr("Яркость"), mic: qsTr("Микрофон"), wifi: "Wi‑Fi", bluetooth: "Bluetooth",
+                                        nightlight: qsTr("Ночной свет"), dnd: qsTr("Не беспокоить") })
+    function label(n) { return n.name || (n.kind === "sys" ? (root.sysNames[n.target] || n.target) : n.target) || "" }
 
     Text {
         visible: (root.tree.items || []).length === 0
@@ -354,7 +356,7 @@ Item {
         id: addMenu
         property var target: []
         property int tab: 0
-        width: 320; height: tab === 0 ? 420 : 210
+        width: 440; height: tab === 0 ? 420 : tab === 4 ? 330 : tab === 5 ? 250 : 210
         padding: 10
         function openAt(item) {
             const p = item.mapToItem(root, item.width / 2, item.height)
@@ -376,7 +378,8 @@ Item {
             spacing: 8
             Segmented {
                 width: parent.width
-                model: [{ text: qsTr("Программа"), value: 0 }, { text: qsTr("Папка"), value: 1 }, { text: qsTr("Сайт"), value: 2 }, { text: qsTr("Файл"), value: 3 }]
+                model: [{ text: qsTr("Программа"), value: 0 }, { text: qsTr("Папка"), value: 1 }, { text: qsTr("Сайт"), value: 2 }, { text: qsTr("Файл"), value: 3 },
+                        { text: qsTr("Система"), value: 4 }, { text: qsTr("Своё"), value: 5 }]
                 value: addMenu.tab; onPicked: (v) => addMenu.tab = v
             }
             ZField { id: findApp; visible: addMenu.tab === 0; width: parent.width; placeholderText: qsTr("Найти программу") }
@@ -399,20 +402,51 @@ Item {
                     onClicked: addMenu.add({ kind: "app", name: ar.modelData, target: "", items: [] })
                 }
             }
-            ZField { id: nameF; visible: addMenu.tab !== 0; width: parent.width; placeholderText: addMenu.tab === 1 ? qsTr("Название папки") : qsTr("Подпись (можно пусто)") }
+            // системные регуляторы: работают и в Windows, и в Linux; чего нет на компьютере — в меню будет серым
+            Column {
+                visible: addMenu.tab === 4
+                width: parent.width; spacing: 2
+                Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; font.pixelSize: 12.5 * Theme.k; color: Theme.inkMuted
+                       text: qsTr("Колесо над регулятором меняет уровень, щелчок включает и выключает. Чего нет на этом компьютере — будет серым.") }
+                Repeater {
+                    model: ["brightness", "mic", "wifi", "bluetooth", "nightlight", "dnd"]
+                    delegate: AbstractButton {
+                        id: sr
+                        required property string modelData
+                        width: parent.width; height: 36
+                        hoverEnabled: true
+                        background: Rectangle { radius: Theme.r8; color: sr.hovered ? Theme.hover : "transparent" }
+                        contentItem: Row {
+                            spacing: 10; leftPadding: 6
+                            Image { anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; sourceSize: Qt.size(40, 40); source: "image://pieicon/sys/" + sr.modelData + "/" }
+                            Text { anchors.verticalCenter: parent.verticalCenter; text: root.sysNames[sr.modelData]; font.family: Theme.font; font.pixelSize: 14 * Theme.k; color: Theme.ink }
+                        }
+                        onClicked: addMenu.add({ kind: "sys", name: "", target: sr.modelData, items: [] })
+                    }
+                }
+            }
+            ZField { id: nameF; visible: addMenu.tab >= 1 && addMenu.tab !== 4; width: parent.width; placeholderText: addMenu.tab === 1 ? qsTr("Название папки") : addMenu.tab === 5 ? qsTr("Подпись, например «Звук»") : qsTr("Подпись (можно пусто)") }
             Row {
-                visible: addMenu.tab >= 2
+                visible: addMenu.tab === 2 || addMenu.tab === 3 || addMenu.tab === 5
                 width: parent.width; spacing: 6
-                ZField { id: addrF; width: parent.width - (addMenu.tab === 3 ? pickBtn.width + 6 : 0); placeholderText: addMenu.tab === 2 ? qsTr("Адрес, например youtube.com") : qsTr("Путь к файлу или папке") }
+                ZField { id: addrF; width: parent.width - (addMenu.tab === 3 ? pickBtn.width + 6 : 0)
+                         placeholderText: addMenu.tab === 2 ? qsTr("Адрес, например youtube.com") : addMenu.tab === 5
+                                          ? (Qt.platform.os === "windows" ? qsTr("Команда или ms-settings:sound") : qsTr("Команда, например systemsettings kcm_pulseaudio"))
+                                          : qsTr("Путь к файлу или папке") }
                 ZButton { id: pickBtn; visible: addMenu.tab === 3; text: qsTr("Обзор"); onClicked: { const f = PieEd.pickFile(); if (f) addrF.text = f } }
             }
+            Text {
+                visible: addMenu.tab === 5
+                width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; font.pixelSize: 12.5 * Theme.k; color: Theme.inkMuted
+                text: qsTr("Любая своя настройка: команда системы или страница настроек. Выполняется только по щелчку.")
+            }
             ZButton {
-                visible: addMenu.tab !== 0
+                visible: addMenu.tab !== 0 && addMenu.tab !== 4
                 width: parent.width; primary: true
                 enabled: addMenu.tab === 1 ? nameF.text.trim().length > 0 : addrF.text.trim().length > 0
                 text: qsTr("Добавить")
                 onClicked: addMenu.add(addMenu.tab === 1 ? { kind: "folder", name: nameF.text.trim(), target: "", items: [] }
-                                                         : { kind: addMenu.tab === 2 ? "site" : "path", name: nameF.text.trim(), target: addrF.text.trim(), items: [] })
+                                                         : { kind: addMenu.tab === 2 ? "site" : addMenu.tab === 5 ? "cmd" : "path", name: nameF.text.trim(), target: addrF.text.trim(), items: [] })
             }
         }
     }

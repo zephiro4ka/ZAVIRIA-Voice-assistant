@@ -37,7 +37,9 @@ int Http::Local(unsigned short port, const wchar_t* method, const wchar_t* path,
     Handle request{ WinHttpOpenRequest(connection.h, method, path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) };
     if (!request.h) return 0;
 
-    const wchar_t* headers = L"Content-Type: application/json; charset=utf-8\r\n";
+    std::wstring headerText = L"Content-Type: application/json; charset=utf-8\r\n";
+    if (const std::string& key = LocalToken(); !key.empty()) headerText += L"Authorization: Bearer " + std::wstring(key.begin(), key.end()) + L"\r\n"; // ключ — шестнадцатеричный
+    const wchar_t* headers = headerText.c_str();
     void* data = body.empty() ? nullptr : const_cast<char*>(body.data());
     const DWORD size = static_cast<DWORD>(body.size());
     if (!WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1), data, size, size, 0)) return 0;

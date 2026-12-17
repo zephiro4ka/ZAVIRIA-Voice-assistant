@@ -6,11 +6,8 @@
 
 #include "../third_party/nlohmann/json.hpp"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#include <wincrypt.h>
+#include "Platform.h"
+#include "../platform/Crypto.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <cstdlib>
 #include <ctime>
 #include <future>
 #include <atomic>
@@ -56,14 +54,7 @@ namespace {
     // Слова названия: только буквы и цифры, ударения сняты, кириллица латиницей
     std::vector<std::wstring> Words(const std::string& utf8) {
         std::wstring w = Lower(Text::ToWide(utf8));
-        if (!w.empty()) { // é → e + ́ → e
-            const int n = NormalizeString(NormalizationKD, w.c_str(), static_cast<int>(w.size()), nullptr, 0);
-            if (n > 0) {
-                std::wstring d(static_cast<size_t>(n), L'\0');
-                const int m = NormalizeString(NormalizationKD, w.c_str(), static_cast<int>(w.size()), d.data(), n);
-                if (m > 0) { d.resize(static_cast<size_t>(m)); w = std::move(d); }
-            }
-        }
+        w = Os::DecomposeKD(w); // é → e + ́ → e
         std::vector<std::wstring> out;
         std::wstring cur;
         for (wchar_t c : w) {
@@ -253,7 +244,7 @@ namespace {
         return m;
     }
 
-    struct Candidate { Meta meta; std::string synced, plain, source; };
+    struct Candidate { Meta meta; std::string synced, plain, source; bool instrumental = false; }; // instrumental — LRCLIB знает, что слов нет
 
     struct Best {
         double score = 1e18;
@@ -272,10 +263,23 @@ namespace {
         return letters ? static_cast<double>(cjk) / letters : 0;
     }
 
+    // Доля кириллицы среди букв
+    double CyrShare(const std::string& utf8) {
+        size_t letters = 0, cyr = 0;
+        for (wchar_t c : Text::ToWide(utf8)) {
+            if (!IsCharAlphaW(c)) continue;
+            ++letters;
+            if (c >= 0x0400 && c <= 0x04FF) ++cyr;
+        }
+        return letters ? static_cast<double>(cyr) / letters : 0;
+    }
+
     void Consider(const Candidate& c, const Want& ref, bool strict, Best& best) {
         if (c.synced.empty() && c.plain.empty()) return;
         // «BITE! 咬合力» вместо «BITE!»: у трека иероглифов нет, а у кандидата есть — это другая (переводная) версия
         if (CjkShare(ref.song + " " + ref.artist) < 0.05 && (CjkShare(c.meta.song) > 0.05 || CjkShare(c.synced.empty() ? c.plain : c.synced) > 0.3)) return;
+        // название и исполнитель по-русски, а в тексте почти нет кириллицы — это перевод или другая песня
+        if (CyrShare(ref.song + " " + ref.artist) >= 0.5 && CyrShare(c.synced.empty() ? c.plain : c.synced) < 0.2) return;
         const Match m = Compare(c.meta, ref, strict);
         if (!m.ok) return; // чужая песня с тем же названием — лучше без слов, чем чужие слова
         const bool syncedOk = !c.synced.empty() && (!m.known || m.diff <= 8); // длина сильно другая — время строк поедет
@@ -368,7 +372,12 @@ namespace {
         if (body.empty()) return out;
         const json j = json::parse(body, nullptr, false);
         auto one = [&](const json& item) {
-            if (!item.is_object() || item.value("instrumental", false)) return;
+            if (!item.is_object()) return;
+            if (item.value("instrumental", false)) {
+                Candidate c{ { Str(item, "trackName"), Str(item, "artistName"), Str(item, "albumName"), Num(item, "duration") }, "", "", "lrclib", true };
+                out.push_back(std::move(c));
+                return;
+            }
             Candidate c{ { Str(item, "trackName"), Str(item, "artistName"), Str(item, "albumName"), Num(item, "duration") }, Str(item, "syncedLyrics"), Str(item, "plainLyrics"), "lrclib" };
             if (!c.synced.empty() || !c.plain.empty()) out.push_back(std::move(c));
         };
@@ -458,11 +467,9 @@ namespace {
         const json j = json::parse(n.Get(L"lyrics.kugou.com", L"/download?ver=1&client=pc&fmt=lrc&charset=utf8&id=" + Enc(h.id) + L"&accesskey=" + Enc(h.key)), nullptr, false);
         const std::string b64 = Str(j, "content");
         if (b64.empty() || b64.size() > 512 * 1024) return c;
-        DWORD size = 0;
-        if (!CryptStringToBinaryA(b64.data(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, nullptr, &size, nullptr, nullptr) || size == 0) return c;
-        std::string lrc(size, ' ');
-        if (!CryptStringToBinaryA(b64.data(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, reinterpret_cast<BYTE*>(lrc.data()), &size, nullptr, nullptr)) return c;
-        lrc.resize(size);
+        std::vector<unsigned char> bytes;
+        if (!Crypto::FromBase64(b64, bytes) || bytes.empty()) return c;
+        std::string lrc(bytes.begin(), bytes.end());
         if (lrc.size() >= 3 && static_cast<unsigned char>(lrc[0]) == 0xEF && static_cast<unsigned char>(lrc[1]) == 0xBB && static_cast<unsigned char>(lrc[2]) == 0xBF) lrc.erase(0, 3);
         if (lrc.find("çº¯é³ä¹") != std::string::npos) return c; // «纯音乐» — инструментал
         const std::string cleaned = NeteaseClean(lrc); // те же титры «作词 : …»
@@ -636,13 +643,12 @@ namespace {
         const json j = json::parse(n.Get(L"lyrics.kugou.com", L"/download?ver=1&client=pc&fmt=krc&charset=utf8&id=" + Enc(h.id) + L"&accesskey=" + Enc(h.key)), nullptr, false);
         const std::string b64 = Str(j, "content");
         if (b64.empty() || b64.size() > 512 * 1024) return {};
-        DWORD size = 0;
-        if (!CryptStringToBinaryA(b64.data(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, nullptr, &size, nullptr, nullptr) || size <= 4) return {};
-        std::vector<uint8_t> raw(size);
-        if (!CryptStringToBinaryA(b64.data(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, raw.data(), &size, nullptr, nullptr) || size <= 4) return {};
+        std::vector<uint8_t> raw;
+        if (!Crypto::FromBase64(b64, raw) || raw.size() <= 4) return {};
+        const size_t size = raw.size();
         if (std::memcmp(raw.data(), "krc1", 4) != 0) return {};
         static const uint8_t kKey[16] = { 64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105 };
-        for (DWORD i = 4; i < size; ++i) raw[i] ^= kKey[(i - 4) % 16];
+        for (size_t i = 4; i < size; ++i) raw[i] ^= kKey[(i - 4) % 16];
         std::string text;
         if (!Inflate(raw.data() + 4, size - 4).Run(text, 2 * 1024 * 1024)) return {};
         if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB) text.erase(0, 3);
@@ -702,6 +708,122 @@ namespace {
         return c;
     }
 
+    // ------------------------------------------------------------------ Genius: большая база (русский рэп, каверы), только простой текст.
+    // Поиск — открытый поиск сайта, текст — со страницы песни (блоки data-lyrics-container). Берётся, только если сошлись название и исполнитель.
+    size_t ElementEnd(const std::string& s, size_t open, const std::string& name) { // конец элемента с вложенными такими же: позиция «>» закрывающего тега
+        int depth = 0;
+        for (size_t p = open; p < s.size();) {
+            const size_t o = s.find("<" + name, p), c = s.find("</" + name, p);
+            if (c == std::string::npos) return std::string::npos;
+            if (o != std::string::npos && o < c) { ++depth; p = o + 1; continue; }
+            --depth;
+            p = c + 1;
+            if (depth <= 0) return s.find('>', c);
+        }
+        return std::string::npos;
+    }
+
+    std::string TagName(const std::string& s, size_t open) {
+        size_t e = open + 1;
+        while (e < s.size() && std::isalnum(static_cast<unsigned char>(s[e]))) ++e;
+        return s.substr(open + 1, e - open - 1);
+    }
+
+    std::string HtmlText(const std::string& s) { // <br> — перенос строки, теги прочь, сущности — в буквы
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size();) {
+            if (s[i] == '<') {
+                const size_t e = s.find('>', i);
+                if (e == std::string::npos) break;
+                if ((s[i + 1] == 'b' || s[i + 1] == 'B') && i + 2 < s.size() && (s[i + 2] == 'r' || s[i + 2] == 'R')) out += '\n';
+                i = e + 1;
+                continue;
+            }
+            if (s[i] == '&') {
+                const size_t e = s.find(';', i);
+                if (e != std::string::npos && e - i <= 9) {
+                    const std::string ent = s.substr(i + 1, e - i - 1);
+                    std::string rep;
+                    bool known = true;
+                    if (ent == "amp") rep = "&";
+                    else if (ent == "quot") rep = "\"";
+                    else if (ent == "apos") rep = "'";
+                    else if (ent == "lt") rep = "<";
+                    else if (ent == "gt") rep = ">";
+                    else if (ent == "nbsp") rep = " ";
+                    else if (ent.size() > 1 && ent[0] == '#') {
+                        const bool hex = ent[1] == 'x' || ent[1] == 'X';
+                        const unsigned long cp = std::strtoul(ent.c_str() + (hex ? 2 : 1), nullptr, hex ? 16 : 10);
+                        if (cp > 0 && cp < 0xD800) rep = Text::ToUtf8(std::wstring(1, static_cast<wchar_t>(cp)));
+                    } else known = false;
+                    if (known) { out += rep; i = e + 1; continue; }
+                }
+            }
+            out += s[i++];
+        }
+        return out;
+    }
+
+    std::vector<std::pair<std::string, Meta>> GeniusSearch(Net& n, const std::string& query) {
+        std::vector<std::pair<std::string, Meta>> out;
+        const json j = json::parse(n.Get(L"genius.com", L"/api/search/multi?q=" + Enc(query)), nullptr, false);
+        if (!j.is_object() || !j.contains("response") || !j["response"].is_object()) return out;
+        const json& resp = j["response"];
+        if (!resp.contains("sections") || !resp["sections"].is_array()) return out;
+        for (const auto& sec : resp["sections"]) {
+            if (Str(sec, "type") != "song" || !sec.contains("hits") || !sec["hits"].is_array()) continue;
+            for (const auto& h : sec["hits"]) {
+                if (!h.is_object() || !h.contains("result") || !h["result"].is_object()) continue;
+                const json& r = h["result"];
+                const std::string artist = Str(r, "artist_names"), path = Str(r, "path");
+                if (path.empty() || path[0] != '/' || artist.find("Genius") != std::string::npos) continue; // переводы и транслит — не сам текст
+                out.push_back({ path, Meta{ Str(r, "title"), artist, "", 0 } });
+            }
+        }
+        return out;
+    }
+
+    Candidate GeniusLyric(Net& n, const std::string& path, const Meta& meta) {
+        Candidate c{ meta, "", "", "genius" };
+        const std::string html = n.Get(L"genius.com", Text::ToWide(path));
+        std::string raw;
+        for (size_t at = html.find("data-lyrics-container=\"true\""); at != std::string::npos; at = html.find("data-lyrics-container=\"true\"", at + 1)) {
+            const size_t open = html.rfind('<', at);
+            if (open == std::string::npos) break;
+            const std::string name = TagName(html, open);
+            const size_t start = html.find('>', at), end = name.empty() ? std::string::npos : ElementEnd(html, open, name);
+            if (start == std::string::npos || end == std::string::npos || end <= start) break;
+            std::string inner = html.substr(start + 1, html.rfind('<', end) - start - 1);
+            // служебные вставки внутри блока («N Contributors», «Read More») помечены data-exclude-from-selection
+            for (size_t ex; (ex = inner.find("data-exclude-from-selection=\"true\"")) != std::string::npos;) {
+                const size_t eo = inner.rfind('<', ex);
+                const std::string en = eo == std::string::npos ? "" : TagName(inner, eo);
+                const size_t ee = en.empty() ? std::string::npos : ElementEnd(inner, eo, en);
+                if (ee == std::string::npos) { inner.erase(eo == std::string::npos ? ex : eo); break; }
+                inner.erase(eo, ee + 1 - eo);
+            }
+            raw += inner + "<br>";
+            at = end;
+        }
+        std::string text, line;
+        bool blank = false;
+        const std::string all = HtmlText(raw);
+        for (size_t p = 0; p <= all.size(); ++p) {
+            if (p < all.size() && all[p] != '\n') { line += all[p]; continue; }
+            const std::string t = Text::Trim(line);
+            line.clear();
+            if (t.size() > 1 && t.front() == '[' && t.back() == ']') continue; // [Куплет 1], [Припев] — не слова
+            if (t.empty()) { if (!text.empty()) blank = true; continue; }
+            if (text.empty() && t.back() == ':' && t.size() < 40) continue; // «Текст:», «Lyrics:» в начале — подпись, не слова
+            if (blank) text += "\n";
+            blank = false;
+            text += t + "\n";
+        }
+        if (Text::Trim(text).size() >= 40) c.plain = text;
+        return c;
+    }
+
     // ------------------------------------------------------------------ строки
     std::vector<Lyrics::Line> PlainLines(const std::string& s) {
         std::vector<Lyrics::Line> lines;
@@ -727,7 +849,7 @@ namespace {
         for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
         char name[32];
         std::snprintf(name, sizeof name, "%016llx.lrc", h);
-        return fs::path(Text::DataDirectory()) / L"lyrics" / name;
+        return Os::FsPath(Text::DataDirectory()) / "lyrics" / name;
     }
 
     struct Cached { bool ok = false; std::string state, source, body; long long time = 0; };
@@ -778,6 +900,7 @@ namespace {
         std::string verified; // какие каталоги подтвердили песню: «deezer,itunes»
         Meta identity;        // какая это песня по каталогам
         int requests = 0;
+        bool instrumental = false; // песня без слов
     };
 
     std::vector<Want> Wants(const std::string& title, const std::string& artistRaw, double length) {
@@ -803,7 +926,7 @@ namespace {
         if (!left.empty() && leftIsArtist) add(right, left, false);
         add(light, artist, false);
         if (bare != light) add(bare, artist, false);
-        if (!left.empty() && !leftIsArtist) { add(right, left, true); add(left, right, true); } // порядок бывает и «Песня - Исполнитель»
+        if (!left.empty() && !leftIsArtist) { add(right, left, true); add(left, right, true); add(right, artist, true); } // порядок бывает и «Песня - Исполнитель»; «Персонаж — Песня | Канал» — песня канала
         return wants;
     }
 
@@ -867,6 +990,9 @@ namespace {
         auto take = [&](const std::vector<Candidate>& list) { for (const auto& c : list) { Consider(c, ref, strict, best); seen.push_back(c); } };
         take(lrcGet.get());
         take(lrcSearch.get());
+        // LRCLIB знает эту песню как инструментал — слов нет; иначе NetEase и другие подсунут текст чужой песни с тем же названием
+        for (const auto& c : seen)
+            if (c.instrumental && Compare(c.meta, ref, false).ok) { f.instrumental = true; return f; }
 
         // NetEase: текст качаем у двух лучших по сверке
         auto neteaseFrom = [&](const std::vector<std::pair<long long, Meta>>& songs) {
@@ -910,37 +1036,29 @@ namespace {
         if (best.c.synced.empty()) take(LrclibSearch(net, L"track_name=" + Enc(CleanTitle(ref.song, true))));
         // 4) простой текст с lyrics.ovh — только для песни, которую подтвердил каталог
         if (best.c.synced.empty() && best.c.plain.empty() && confirmed) Consider(LyricsOvh(net, identity.meta), ref, false, best);
-
-        // 5) кавер: у исполнителя своего текста нигде нет, а у той же песни другого исполнителя (оригинала) — есть.
-        // Берём, только если песню знает каталог, название совпало точно, длина почти та же и у оригинала
-        // не меньше двух записей одного исполнителя (одна случайная тёзка не годится). Честно подписываем.
-        std::string original;
-        if (best.c.synced.empty() && best.c.plain.empty() && confirmed) {
-            const bool cjkRef = CjkShare(ref.song + " " + ref.artist) >= 0.05;
-            std::vector<const Candidate*> pool;
-            for (const auto& c : seen) {
-                if (c.meta.length <= 1 || ref.length <= 1 || std::fabs(c.meta.length - ref.length) > 10) continue;
-                if (!cjkRef && (CjkShare(c.meta.song) > 0.05 || CjkShare(c.synced.empty() ? c.plain : c.synced) > 0.3)) continue;
-                if (Squash(CleanTitle(c.meta.song, true)) != Squash(CleanTitle(ref.song, true))) continue;
-                pool.push_back(&c);
-            }
-            const Candidate* pick = nullptr;
-            size_t votes = 0;
-            for (const Candidate* a : pool) {
-                size_t same = 0;
-                for (const Candidate* b : pool) if (ArtistSimilar(a->meta.artist, b->meta.artist) >= 0.75) ++same;
-                const bool better = !pick || same > votes || (same == votes &&
-                    ((!a->synced.empty() && pick->synced.empty()) || (a->synced.empty() == pick->synced.empty() && std::fabs(a->meta.length - ref.length) < std::fabs(pick->meta.length - ref.length))));
-                if (better) { pick = a; votes = same; }
-            }
-            if (pick && votes >= 2) {
-                best.c = *pick;
-                if (std::fabs(pick->meta.length - ref.length) > 4) best.c.synced.clear(); // другая длина — время строк поедет
-                if (best.c.synced.empty() && best.c.plain.empty()) best.c.plain = pick->synced; // не бывает, но на всякий случай
-                best.c.source = "lrclib, оригинал: " + FirstArtist(pick->meta.artist);
-                original = FirstArtist(pick->meta.artist);
+        // 4б) Genius — там много того, чего нет в LRCLIB и NetEase (русский рэп, каверы); только простой текст
+        if (best.c.synced.empty() && best.c.plain.empty()) {
+            std::vector<std::string> queries;
+            const auto addQuery = [&](const std::string& artist, const std::string& song) {
+                const std::string q = Text::Trim(FirstArtist(artist) + " " + CleanTitle(song, true));
+                if (!CleanTitle(song, true).empty() && std::find(queries.begin(), queries.end(), q) == queries.end()) queries.push_back(q);
+            };
+            addQuery(ref.artist, ref.song);
+            addQuery(w0.artist, w0.song);
+            for (size_t qi = 0; qi < queries.size() && best.c.plain.empty(); ++qi) {
+                std::vector<std::pair<double, std::pair<std::string, Meta>>> ok;
+                for (const auto& h : GeniusSearch(net, queries[qi])) {
+                    const Match mt = Compare(h.second, ref, strict);
+                    if (mt.ok) ok.push_back({ (1 - mt.title) * 40 + (1 - std::min(1.0, mt.artist)) * 20, h });
+                }
+                std::stable_sort(ok.begin(), ok.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (size_t i = 0; i < ok.size() && i < 2 && best.c.plain.empty(); ++i) Consider(GeniusLyric(net, ok[i].second.first, ok[i].second.second), ref, strict, best);
             }
         }
+
+        // 5) (убрано) текст оригинала для кавера: каверы часто переведены — у русского кавера получались японские
+        // и английские слова. Своего текста нет — честно «не нашёлся», а не чужие слова.
+        const std::string original;
 
         // 6) время каждого слова: тот же текст из KRC (Kugou) — для подсветки по буквам
         if (!best.c.synced.empty() && original.empty())
@@ -1039,7 +1157,8 @@ Lyrics::Result Lyrics::Find(const std::string& title, const std::string& artist,
     const std::string key = Key(title, artist);
     const Cached c = ReadCache(key);
     const long long age = c.ok ? static_cast<long long>(std::time(nullptr)) - c.time : 0;
-    if (c.ok && c.state == "synced") {
+    const bool coverCache = c.ok && !OriginalOf(c.source).empty(); // старый кэш с текстом оригинала вместо кавера — ищем заново
+    if (c.ok && c.state == "synced" && !coverCache) {
         Result r;
         r.lines = ParseLrc(c.body);
         r.state = r.lines.empty() ? State::NotFound : State::Synced;
@@ -1061,22 +1180,23 @@ Lyrics::Result Lyrics::Find(const std::string& title, const std::string& artist,
         if (!r.lines.empty()) return r;
     }
     Result cachedPlain;
-    if (c.ok && c.state == "plain") {
+    if (c.ok && c.state == "plain" && !coverCache) {
         cachedPlain.lines = PlainLines(c.body);
         cachedPlain.state = cachedPlain.lines.empty() ? State::NotFound : State::Plain;
         cachedPlain.source = c.source;
         cachedPlain.original = OriginalOf(c.source);
-        if (age < 14 * 86400 && !cachedPlain.lines.empty()) return cachedPlain; // через две недели — вдруг появился текст со временем
+        if ((age < 86400 || c.source == "вручную") && !cachedPlain.lines.empty()) return cachedPlain; // вставленный руками — навсегда // через сутки — вдруг появился текст со временем (LRCLIB пополняется часто)
     }
-    if (c.ok && c.state == "none2" && age < 86400) { Result r; r.state = State::NotFound; r.source = "cache"; return r; } // не нашлось — сутки не дёргаем сеть (у свежих релизов текст появляется быстро)
+    if (c.ok && c.state == "none3" && age < 86400) // none3: после Genius — старые «не нашлось» ищем заново
+        { Result r; r.state = State::NotFound; r.source = "cache"; return r; } // не нашлось — сутки не дёргаем сеть (у свежих релизов текст появляется быстро)
 
     const Found f = Lookup(title, artist, album, duration);
     Result r = f.result;
     if (r.state == State::Synced) WriteCache(key, "synced", r.source, f.best.c.synced);
     else if (r.state == State::Plain) WriteCache(key, "plain", r.source, f.best.c.plain);
     else if (!cachedPlain.lines.empty()) { WriteCache(key, "plain", cachedPlain.source, c.body); r = cachedPlain; } // освежаем дату
-    else if (!r.offline) WriteCache(key, "none2", "", "");
-    Log::Write("текст песни: «" + title + "» — " + artist + ": " + (r.state == State::Synced ? "есть по времени" : r.state == State::Plain ? "есть без времени" : r.offline ? "нет сети" : "не нашёлся") +
+    else if (!r.offline) WriteCache(key, "none3", "", "");
+    Log::Write("текст песни: «" + title + "» — " + artist + ": " + (r.state == State::Synced ? "есть по времени" : r.state == State::Plain ? "есть без времени" : r.offline ? "нет сети" : f.instrumental ? "песня без слов" : "не нашёлся") +
                (r.source.empty() ? "" : " (" + r.source + ")") + (f.verified.empty() ? ", ни один каталог не знает песню" : ", песню подтвердили: " + f.verified) +
                ", запросов " + std::to_string(f.requests));
     return r;
@@ -1122,4 +1242,35 @@ int Lyrics::RunTest(const std::wstring& args) {
     }
     out << "# total " << total << ", synced " << synced << ", plain " << plain << "\n";
     return 0;
+}
+
+bool Lyrics::HasCache(const std::string& title, const std::string& artist) {
+    return ReadCache(Key(title, artist)).ok;
+}
+
+void Lyrics::Forget(const std::string& title, const std::string& artist) {
+    const std::string key = Key(title, artist);
+    if (const Cached c = ReadCache(key); !c.ok || c.source == "вручную") return; // вставленное руками не трогаем
+    std::lock_guard lock(g_cacheMutex);
+    std::error_code ec;
+    fs::remove(CacheFile(key), ec);
+}
+
+Lyrics::Result Lyrics::SaveManual(const std::string& title, const std::string& artist, const std::string& text) {
+    Result r;
+    const std::string body = Text::Trim(text);
+    if (body.size() < 10 || body.size() > 200000) return r;
+    std::vector<Line> lines = ParseLrc(body); // скопировали LRC со временем строк — будет караоке
+    if (lines.size() >= 3) {
+        r.state = State::Synced;
+        r.lines = std::move(lines);
+        WriteCache(Key(title, artist), "synced", "вручную", body);
+    } else {
+        r.lines = PlainLines(body);
+        if (r.lines.empty()) return r;
+        r.state = State::Plain;
+        WriteCache(Key(title, artist), "plain", "вручную", body);
+    }
+    r.source = "вручную";
+    return r;
 }

@@ -1,7 +1,18 @@
 #include "Downloads.h"
 
-#include <windows.h>
+#include "Platform.h"
+#include "../platform/Os.h"
+
+#ifdef _WIN32
 #include <shlobj.h>
+#else
+#include "../platform/Desktop.h"
+#include <dirent.h>
+#include <poll.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -9,8 +20,10 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#endif
 
 namespace {
     struct Track {
@@ -55,6 +68,7 @@ namespace {
         return path.substr(0, path.size() - tail);
     }
 
+#ifdef _WIN32
     bool Stat(const std::wstring& path, uint64_t& size, bool& dir, DWORD& attr) {
         WIN32_FILE_ATTRIBUTE_DATA d{};
         if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return false;
@@ -89,7 +103,7 @@ namespace {
                 const uint64_t written = (static_cast<uint64_t>(f.ftLastWriteTime.dwHighDateTime) << 32) | f.ftLastWriteTime.dwLowDateTime;
                 const uint64_t size = (static_cast<uint64_t>(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
                 if (!size) continue; // пустые заглушки Firefox
-                all.push_back({ name, g_folder + L"\\" + name, size, (std::max)(created, written) });
+                all.push_back({ name, g_folder + Os::kSepStr + name, size, (std::max)(created, written) });
             } while (FindNextFileW(h, &f));
             FindClose(h);
         }
@@ -99,6 +113,49 @@ namespace {
         std::lock_guard lock(g_mutex);
         g_latest = std::move(all);
     }
+
+#else
+    constexpr DWORD FILE_ATTRIBUTE_HIDDEN = 0x2, FILE_ATTRIBUTE_SYSTEM = 0x4;
+    bool Stat(const std::wstring& path, uint64_t& size, bool& dir, DWORD& attr) {
+        struct stat st{};
+        if (::stat(Os::ToUtf8(path).c_str(), &st) != 0) return false;
+        size = static_cast<uint64_t>(st.st_size);
+        dir = S_ISDIR(st.st_mode);
+        attr = 0;
+        return true;
+    }
+    bool Exists(const std::wstring& path, uint64_t* size = nullptr) {
+        uint64_t s = 0; bool dir = false; DWORD a = 0;
+        if (!Stat(path, s, dir, a) || dir) return false;
+        if (size) *size = s;
+        return true;
+    }
+    bool Writing(const std::wstring&) { return false; } // в Linux чужую запись не видно — готово, когда файл 3 с не растёт
+
+    template <class F> void ForEachFile(F&& f) {
+        DIR* d = ::opendir(Os::ToUtf8(g_folder).c_str());
+        if (!d) return;
+        while (dirent* e = ::readdir(d)) f(Os::FromUtf8(e->d_name));
+        ::closedir(d);
+    }
+
+    void RefreshLatest() {
+        std::vector<Downloads::Recent> all;
+        ForEachFile([&](const std::wstring& name) {
+            if (Ignored(name) || TempTail(name)) return;
+            struct stat st{};
+            if (::stat(Os::ToUtf8(g_folder + Os::kSepStr + name).c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) return;
+            // время как FILETIME (сотни нс с 1601): так его ждёт островок
+            const int64_t t = std::max(st.st_mtim.tv_sec, st.st_ctim.tv_sec);
+            all.push_back({ name, g_folder + Os::kSepStr + name, static_cast<uint64_t>(st.st_size), static_cast<unsigned long long>(116444736000000000LL + t * 10000000LL) });
+        });
+        const size_t n = std::min<size_t>(5, all.size());
+        std::partial_sort(all.begin(), all.begin() + n, all.end(), [](const auto& a, const auto& b) { return a.time > b.time; });
+        all.resize(n);
+        std::lock_guard lock(g_mutex);
+        g_latest = std::move(all);
+    }
+#endif
 
     Track* Find(const std::wstring& path) {
         const std::wstring l = Lower(path);
@@ -119,7 +176,7 @@ namespace {
     // Событие о файле (под замком)
     void Notice(const std::wstring& name, bool created, ULONGLONG now) {
         if (Ignored(name)) return;
-        const std::wstring path = g_folder + L"\\" + name;
+        const std::wstring path = g_folder + Os::kSepStr + name;
         if (Find(path)) return;
         const bool temp = TempTail(name) != 0;
         if (!temp && !created) return; // старые файлы, которые просто сохранили ещё раз, — не загрузки
@@ -139,7 +196,7 @@ namespace {
     }
 
     void Renamed(const std::wstring& from, const std::wstring& to, ULONGLONG now) {
-        const std::wstring oldPath = g_folder + L"\\" + from, newPath = g_folder + L"\\" + to;
+        const std::wstring oldPath = g_folder + Os::kSepStr + from, newPath = g_folder + Os::kSepStr + to;
         Track* t = Find(oldPath);
         if (!t) { Notice(to, true, now); return; }
         if (TempTail(to)) { t->path = newPath; if (const std::wstring f = FinalFor(newPath); !f.empty()) t->final = f; return; }
@@ -180,6 +237,7 @@ namespace {
         });
     }
 
+#ifdef _WIN32
     void Loop() {
         const HANDLE dir = CreateFileW(g_folder.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
@@ -254,15 +312,74 @@ namespace {
         CloseHandle(ov.hEvent);
         CloseHandle(dir);
     }
+#else
+    void Rescan(ULONGLONG now) { ForEachFile([&](const std::wstring& name) { if (TempTail(name)) Notice(name, false, now); }); }
+
+    void Loop() {
+        const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (fd < 0) { g_run = false; return; }
+        if (inotify_add_watch(fd, Os::ToUtf8(g_folder).c_str(), IN_CREATE | IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) < 0) {
+            ::close(fd);
+            g_run = false;
+            return;
+        }
+        RefreshLatest();
+        { std::lock_guard lock(g_mutex); Rescan(GetTickCount64()); } // уже идущие загрузки
+        alignas(inotify_event) static char buffer[64 * 1024];
+        std::wstring renameFrom;
+        uint32_t renameCookie = 0;
+        while (g_run) {
+            bool busy;
+            { std::lock_guard lock(g_mutex); busy = !g_tracks.empty(); }
+            pollfd p{ fd, POLLIN, 0 };
+            const int ready = ::poll(&p, 1, busy ? 250 : 1000);
+            const ULONGLONG now = GetTickCount64();
+            bool changed = false;
+            if (ready > 0) {
+                const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+                std::lock_guard lock(g_mutex);
+                for (ssize_t off = 0; got > 0 && off < got;) {
+                    const auto* e = reinterpret_cast<const inotify_event*>(buffer + off);
+                    off += static_cast<ssize_t>(sizeof(inotify_event) + e->len);
+                    if (e->mask & IN_Q_OVERFLOW) { Rescan(now); changed = true; continue; }
+                    if (!e->len || (e->mask & IN_ISDIR)) continue;
+                    const std::wstring name = Os::FromUtf8(e->name);
+                    if (e->mask & IN_CREATE) { Notice(name, true, now); changed = true; }
+                    else if (e->mask & (IN_MODIFY | IN_CLOSE_WRITE)) Notice(name, false, now);
+                    else if (e->mask & IN_DELETE) changed = true;
+                    else if (e->mask & IN_MOVED_FROM) { renameFrom = name; renameCookie = e->cookie; }
+                    else if (e->mask & IN_MOVED_TO) {
+                        if (!renameFrom.empty() && e->cookie == renameCookie) Renamed(renameFrom, name, now);
+                        else Notice(name, true, now); // перенесли откуда-то ещё
+                        renameFrom.clear();
+                        changed = true;
+                    }
+                }
+            }
+            {
+                std::lock_guard lock(g_mutex);
+                const size_t doneBefore = std::count_if(g_tracks.begin(), g_tracks.end(), [](const Track& t) { return t.done; });
+                Poll(now);
+                if (std::count_if(g_tracks.begin(), g_tracks.end(), [](const Track& t) { return t.done; }) != doneBefore) changed = true;
+            }
+            if (changed) RefreshLatest();
+        }
+        ::close(fd);
+    }
+#endif
 }
 
 void Downloads::Start(const std::wstring& folder) {
     if (g_run.exchange(true)) return;
     g_folder = folder;
     if (g_folder.empty()) {
+#ifdef _WIN32
         PWSTR p = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p))) g_folder = p;
         CoTaskMemFree(p);
+#else
+        g_folder = Desktop::KnownFolder(Desktop::Folder::Downloads);
+#endif
     }
     while (!g_folder.empty() && (g_folder.back() == L'\\' || g_folder.back() == L'/')) g_folder.pop_back();
     if (g_folder.empty()) { g_run = false; return; }

@@ -62,3 +62,10 @@ tools/dev/sakura-proto/*.pdb
 tools/dev/sakura-proto/*.png
 tools/dev/sakura-proto/*.jpg
 ZAVIRIA/third_party/qwentts.cpp/
+tools/.cache/
+build-release/
+build/
+build-release/
+tools/.cache/
+__pycache__/
+media/

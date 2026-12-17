@@ -27,6 +27,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString caption READ caption NOTIFY stateChanged)
     Q_PROPERTY(bool captionLive READ captionLive NOTIFY stateChanged)
     Q_PROPERTY(QString clock READ clock NOTIFY clockChanged)
+    Q_PROPERTY(bool candyVisible READ candyVisible NOTIFY candyChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY stateChanged)
     Q_PROPERTY(bool thinking READ thinking NOTIFY stateChanged)
     Q_PROPERTY(bool speaking READ speaking NOTIFY stateChanged)
@@ -98,6 +99,7 @@ public:
     QString caption() const { return m_caption; }
     bool captionLive() const { return m_captionLive; }
     QString clock() const { return m_clock; }
+    bool candyVisible() const { return m_candy; }
     bool listening() const { return m_listening; }
     bool thinking() const { return m_thinking; }
     bool speaking() const { return m_speaking; }
@@ -175,6 +177,8 @@ public:
     // вложение к вопросу: картинка уходит нейросети картинкой, текстовый файл — содержимым, папка — списком
     Q_PROPERTY(QString attachmentName READ attachmentName NOTIFY attachmentChanged)
     QString attachmentName() const;
+    Q_INVOKABLE void giveCandy(); // отдал конфету с рабочего стола
+    Q_INVOKABLE void giveGift(const QStringList& urls, const QString& hint); // картинку перетащили на окно — подарок Ави
     Q_INVOKABLE void pickAttachment(bool folder);
     Q_INVOKABLE void attachScreenshot();
     Q_INVOKABLE bool pasteImage(); // Ctrl+V: в буфере картинка — прикрепить её
@@ -185,6 +189,7 @@ signals:
     void stateChanged();
     void levelChanged();
     void clockChanged();
+    void candyChanged();
     void loadChanged();
     void themeChanged();
     void mediaChanged();
@@ -210,6 +215,7 @@ private:
     CoverProvider* m_covers = nullptr;
 
     QString m_assistant, m_caption, m_clock;
+    bool m_candy = false;
     bool m_captionLive = false, m_listening = false, m_thinking = false, m_speaking = false, m_micEnabled = true, m_wakeWord = false;
     double m_micLevel = 0;
     QVariantList m_pastChats;

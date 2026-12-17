@@ -11,6 +11,32 @@ ZAVIRIA запускает его скрыто и закрывает вмест�
 
 Модель: ESpeech/ESpeech-TTS-1_RL-V2 (Apache 2.0), вокодер Vocos (MIT), RUAccent (Apache 2.0).
 """
+import sys as _sys
+
+if "--setup" in _sys.argv:  # Linux: ZAVIRIA ставит окружение сама, один раз (python espeech_server.py --setup --models DIR)
+    import os as _os
+    import subprocess as _sp
+    _models = _sys.argv[_sys.argv.index("--models") + 1]
+    _os.makedirs(_models, exist_ok=True)
+    print("pip: f5-tts, ruaccent", flush=True)
+    _sp.check_call([_sys.executable, "-m", "pip", "install", "--upgrade", "pip"])
+    _sp.check_call([_sys.executable, "-m", "pip", "install", "f5-tts", "ruaccent", "python-crfsuite", "huggingface_hub"])
+    from huggingface_hub import hf_hub_download, snapshot_download
+    for _name in ("espeech_tts_rlv2.pt", "vocab.txt"):
+        if _os.path.isfile(_os.path.join(_models, _name)) and _os.path.getsize(_os.path.join(_models, _name)) > 0:
+            continue  # уже лежит (например, перенесён из версии для Windows) — не качаем заново
+        print("model:", _name, flush=True)
+        hf_hub_download("ESpeech/ESpeech-TTS-1_RL-V2", _name, local_dir=_models)
+    print("vocoder: vocos", flush=True)
+    snapshot_download("charactr/vocos-mel-24khz", local_dir=_os.path.join(_models, "vocos"))
+    try:  # словари ударений: RUAccent скачивает их сам при первой загрузке
+        from ruaccent import RUAccent
+        RUAccent().load(omograph_model_size="tiny2.1", use_dictionary=True, workdir=_os.path.join(_models, "ruaccent"))
+    except Exception as _error:
+        print("ruaccent:", _error, flush=True)
+    print("done", flush=True)
+    raise SystemExit(0)
+
 import argparse
 import json
 import os
@@ -18,6 +44,24 @@ import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+
+# Ключ этого запуска ZAVIRIA (переменная окружения от программы): без него сервер не отвечает —
+# другие программы на компьютере не могут пользоваться голосом/переводом/распознаванием в обход Ави
+import hmac as _hmac
+import os as _zos
+_ZAVIRIA_TOKEN = _zos.environ.get("ZAVIRIA_TOKEN", "")
+
+
+def _authorized(handler) -> bool:
+    if not _ZAVIRIA_TOKEN:
+        return True
+    if _hmac.compare_digest(handler.headers.get("Authorization", ""), "Bearer " + _ZAVIRIA_TOKEN):
+        return True
+    handler.send_response(403)
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+    return False
+
 
 import numpy as np
 import torch
@@ -57,6 +101,15 @@ def clear_o(text: str) -> str:
     return WORD.sub(fix, text)
 
 
+def trim_memory() -> None:
+    """Вернуть системе освобождённую память (glibc держит её у себя после больших загрузок)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--models", required=True)   # папка models\espeech
@@ -67,9 +120,42 @@ def main() -> None:
     from f5_tts.infer.utils_infer import infer_process, load_model, load_vocoder, preprocess_ref_audio_text
     from f5_tts.model import DiT
 
-    model = load_model(DiT, CFG, os.path.join(args.models, "espeech_tts_rlv2.pt"), vocab_file=os.path.join(args.models, "vocab.txt"))
-    vocoder = load_vocoder(vocoder_name="vocos", is_local=os.path.isdir(os.path.join(args.models, "vocos")),
-                           local_path=os.path.join(args.models, "vocos"))
+    # Видеокарта — если на ней есть место (нейросеть и распознавание тоже её занимают); иначе и при нехватке — процессор
+    device = "cpu"
+    if torch.cuda.is_available():
+        try:
+            free, _total = torch.cuda.mem_get_info()
+            device = "cuda" if free > 1_500_000_000 else "cpu"
+        except Exception:
+            device = "cpu"
+
+    # Чекпойнт 2,6 ГБ (в нём и обучающие веса): читаем его отображением файла на процессор — не копируем целиком
+    # ни в оперативку, ни на видеокарту (иначе пик в гигабайты и нехватка видеопамяти). Нужное потом уходит на устройство
+    _torch_load = torch.load
+    def light_load(*a, **k):
+        k["map_location"] = "cpu"
+        try:
+            return _torch_load(*a, mmap=True, **k)
+        except Exception:
+            return _torch_load(*a, **k)
+    torch.load = light_load
+
+    def load(dev):
+        m = load_model(DiT, CFG, os.path.join(args.models, "espeech_tts_rlv2.pt"), vocab_file=os.path.join(args.models, "vocab.txt"), device=dev)
+        v = load_vocoder(vocoder_name="vocos", is_local=os.path.isdir(os.path.join(args.models, "vocos")),
+                         local_path=os.path.join(args.models, "vocos"), device=dev)
+        return m, v
+    try:
+        model, vocoder = load(device)
+    except torch.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        device = "cpu"
+        model, vocoder = load(device)
+    torch.load = _torch_load
+    import gc
+    gc.collect()
+    trim_memory()
+    print("espeech: device", device, flush=True)
     with open(os.path.join(args.models, "avi.txt"), encoding="utf-8") as fh:
         ref_text_raw = fh.read().strip()
     ref_audio, ref_text = preprocess_ref_audio_text(os.path.join(args.models, "avi.wav"), ref_text_raw, show_info=lambda *a: None)
@@ -105,10 +191,12 @@ def main() -> None:
         return clear_o(text) + " "
 
     def speak(text: str, rate: int, nfe: int = 32) -> np.ndarray:
+        if device == "cpu":
+            nfe = min(nfe, 16)  # на процессоре — меньше шагов, иначе фраза ждётся слишком долго
         with LOCK:
             torch.manual_seed(1)
             wav, sr, _ = infer_process(ref_audio, ref_text, prepare(text), model, vocoder, nfe_step=nfe, cfg_strength=2.0,
-                                       speed=0.97, cross_fade_duration=0.15, show_info=lambda *a: None)
+                                       speed=0.97, cross_fade_duration=0.15, show_info=lambda *a: None, device=device)
         w = soften(np.asarray(wav, dtype=np.float64), sr)
         if rate != sr:
             w = AF.resample(torch.from_numpy(w).float(), sr, rate).numpy()
@@ -121,12 +209,16 @@ def main() -> None:
             pass
 
         def do_GET(self):
+            if not _authorized(self):
+                return
             if self.path == "/health":
                 self._reply(200, b"ok", "text/plain")
             else:
                 self._reply(404, b"not found", "text/plain")
 
         def do_POST(self):
+            if not _authorized(self):
+                return
             if self.path != "/tts":
                 return self._reply(404, b"not found", "text/plain")
             try:

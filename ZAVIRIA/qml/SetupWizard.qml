@@ -101,7 +101,7 @@ Item {
             ZField { id: spoken; visible: root.step === 0; Layout.fillWidth: true; placeholderText: qsTr("необязательно") }
             Label_ { visible: root.step === 0; text: qsTr("Оформление") }
             Segmented { visible: root.step === 0; value: { Prefs.rev; return Prefs.get("!mode", 0) } onPicked: (v) => Prefs.set("!mode", v)
-                        model: [{ text: qsTr("тёмная"), value: 0 }, { text: qsTr("светлая"), value: 1 }, { text: qsTr("как в Windows"), value: 2 }] }
+                        model: [{ text: qsTr("тёмная"), value: 0 }, { text: qsTr("светлая"), value: 1 }, { text: (Qt.platform.os === "windows" ? qsTr("как в Windows") : qsTr("как в системе")), value: 2 }] }
 
             // шаг 1
             Label_ { visible: root.step === 1; text: qsTr("Твой город") }

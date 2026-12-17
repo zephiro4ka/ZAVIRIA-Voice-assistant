@@ -95,7 +95,13 @@ namespace {
         pos += needle.size();
         while (pos < json.size() && json[pos] != ']') {
             if (json.compare(pos, 4, "null") == 0) { out.push_back(NAN); pos += 4; }
-            else { char* end = nullptr; out.push_back(std::strtod(json.c_str() + pos, &end)); pos = end - json.c_str(); }
+            else {
+                char* end = nullptr;
+                const double v = std::strtod(json.c_str() + pos, &end);
+                if (end == json.c_str() + pos) break; // не число — дальше разбирать нечего, иначе цикл встанет на месте
+                out.push_back(v);
+                pos = end - json.c_str();
+            }
             if (pos < json.size() && json[pos] == ',') ++pos;
         }
         return out;

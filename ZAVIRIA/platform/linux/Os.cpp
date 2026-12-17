@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <unicode/unorm2.h>
+
 namespace {
     void PutUtf8(std::string& out, char32_t c) {
         if (c < 0x80) out += static_cast<char>(c);
@@ -49,20 +51,21 @@ namespace {
         return ok;
     }
 
-    std::wstring FromCp1251(const std::string& s) {
-        static constexpr char16_t kHigh[64] = { // 0x80…0xBF; 0xC0…0xFF — А…я подряд
-            0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
-            0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F,
-            0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
-            0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457 };
-        std::wstring out;
-        out.reserve(s.size());
-        for (const char ch : s) {
-            const unsigned char b = static_cast<unsigned char>(ch);
-            out += b < 0x80 ? static_cast<wchar_t>(b) : b < 0xC0 ? static_cast<wchar_t>(kHigh[b - 0x80]) : static_cast<wchar_t>(0x0410 + (b - 0xC0));
-        }
-        return out;
+}
+
+std::wstring Os::FromCp1251(const std::string& s) {
+    static constexpr char16_t kHigh[64] = { // 0x80…0xBF; 0xC0…0xFF — А…я подряд
+        0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
+        0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F,
+        0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
+        0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457 };
+    std::wstring out;
+    out.reserve(s.size());
+    for (const char ch : s) {
+        const unsigned char b = static_cast<unsigned char>(ch);
+        out += b < 0x80 ? static_cast<wchar_t>(b) : b < 0xC0 ? static_cast<wchar_t>(kHigh[b - 0x80]) : static_cast<wchar_t>(0x0410 + (b - 0xC0));
     }
+    return out;
 }
 
 std::wstring Os::FromUtf8(const std::string& utf8) {
@@ -152,6 +155,30 @@ bool Os::IsLetter(wchar_t c) {
 
 bool Os::IsLetterOrDigit(wchar_t c) { return (c >= L'0' && c <= L'9') || IsLetter(c); }
 
+std::wstring Os::DecomposeKD(const std::wstring& text) {
+    if (text.empty()) return text;
+    UErrorCode status = U_ZERO_ERROR;
+    const UNormalizer2* nfkd = unorm2_getNFKDInstance(&status);
+    if (U_FAILURE(status)) return text;
+    std::u16string in; // wchar_t в Linux — UTF-32, ICU работает в UTF-16
+    for (wchar_t c : text) {
+        const uint32_t u = static_cast<uint32_t>(c);
+        if (u >= 0x10000 && u <= 0x10FFFF) { in += static_cast<char16_t>(0xD800 + ((u - 0x10000) >> 10)); in += static_cast<char16_t>(0xDC00 + ((u - 0x10000) & 0x3FF)); }
+        else in += static_cast<char16_t>(u);
+    }
+    std::u16string out(in.size() * 4 + 16, u'\0');
+    const int32_t n = unorm2_normalize(nfkd, reinterpret_cast<const UChar*>(in.data()), static_cast<int32_t>(in.size()),
+                                       reinterpret_cast<UChar*>(out.data()), static_cast<int32_t>(out.size()), &status);
+    if (U_FAILURE(status) || n < 0) return text;
+    std::wstring result;
+    for (int32_t i = 0; i < n; ++i) {
+        const char16_t c = out[static_cast<size_t>(i)];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n) { result += static_cast<wchar_t>(0x10000 + ((c - 0xD800) << 10) + (out[static_cast<size_t>(++i)] - 0xDC00)); }
+        else result += static_cast<wchar_t>(c);
+    }
+    return result;
+}
+
 // ---------------------------------------------------------------- ini
 // Как у GetPrivateProfileString: разделы и ключи без учёта регистра, пробелы по краям срезаются,
 // значение в одинаковых кавычках — без кавычек. Файл старый (cp1251 из Windows) читается, пишется уже UTF-8.
@@ -178,7 +205,7 @@ namespace {
         std::string raw = ss.str();
         if (raw.size() >= 3 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0) raw.erase(0, 3);
         std::wstring text;
-        if (!DecodeUtf8(raw, text)) text = FromCp1251(raw);
+        if (!DecodeUtf8(raw, text)) text = Os::FromCp1251(raw);
         size_t start = 0;
         while (start <= text.size()) {
             const size_t nl = text.find(L'\n', start);

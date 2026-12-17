@@ -18,6 +18,7 @@ namespace Os {
 
     std::wstring FromUtf8(const std::string& utf8); // битые байты → U+FFFD
     std::string ToUtf8(const std::wstring& wide);
+    std::wstring FromCp1251(const std::string& text); // старые русские сайты и файлы из Windows
 
     std::wstring ExecutablePath();
     uint64_t TickMs();          // монотонные миллисекунды
@@ -32,6 +33,7 @@ namespace Os {
     std::wstring Upper(std::wstring text);
     bool IsLetter(wchar_t ch);
     bool IsLetterOrDigit(wchar_t ch);
+    std::wstring DecomposeKD(const std::wstring& text); // Unicode NFKD: «é» → «e» + знак ударения; при ошибке — как было
 
     // ini: в Windows — системный разбор (кодировка файла как раньше), в Linux — свой, UTF-8
     std::wstring IniGet(const std::wstring& file, const std::wstring& section, const std::wstring& key, const std::wstring& fallback);

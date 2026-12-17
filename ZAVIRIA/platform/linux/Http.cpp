@@ -102,6 +102,7 @@ int Http::Local(unsigned short port, const wchar_t* method, const wchar_t* path,
     r.method = Os::ToUtf8(method);
     r.body = body;
     r.headers = { "Content-Type: application/json; charset=utf-8" };
+    if (const std::string& key = LocalToken(); !key.empty()) r.headers.push_back("Authorization: Bearer " + key);
     r.timeoutMs = timeoutMs;
     r.connectMs = 1000;
     r.noProxy = true;

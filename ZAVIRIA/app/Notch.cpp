@@ -10,6 +10,7 @@
 #include "FileGuard.h"
 #include "EcoMode.h"
 #include "Http.h"
+#include "Input.h"
 #include "Json.h"
 #include "Glyphs.h"
 #include "Lang.h"
@@ -18,6 +19,7 @@
 #include "TrackWave.h"
 #include "ModelStore.h"
 #include "Platform.h"
+#include "../platform/Os.h"
 #include "Pc.h"
 #include "Settings.h"
 #include "Skills.h"
@@ -26,15 +28,29 @@
 #include "ThemeCore.h"
 #include "UiHooks.h"
 #include "Weather.h"
+#include "Watchdog.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#else // Linux: GDI+ поверх QPainter, окно — layer-shell (см. qt/linux)
+#include "../platform/Desktop.h"
+#include "../qt/linux/GdiPlus.h"
+#include "../qt/linux/WinShim.h"
+#include <QDBusInterface>
+#include <QDBusReply>
+#include <QImageReader>
+#include <filesystem>
+#endif
 
 #include <algorithm>
+#include <map>
+#include <set>
+#include <fstream>
 #include <cwctype>
 #include <array>
 #include <atomic>
@@ -47,10 +63,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#endif
 
 using namespace Gdiplus;
 
@@ -59,14 +77,14 @@ namespace {
     constexpr float kWinW = 900, kWinH = 270;
     constexpr float kSideIdleW = 50, kSideIdleH = 122; // маленький островок у бокового края: вглубь и вдоль края
     constexpr float kDevW = 30; // значок устройства с зарядом справа в маленьком островке
-    constexpr float kIdleW = 172, kIdleH = 39, kWaveW = 26, kPanelW = 440, kPanelH = 134, kLyricsW = 250, kEar = 18, kTabH = 46, kLyricsNarrow = 110, kDlW = 372, kDlH = 66; // со словами плеер уже на столько — островок меньше
+    constexpr float kIdleW = 172, kIdleH = 36, kWaveW = 26, kPanelW = 440, kPanelH = 134, kLyricsW = 250, kEar = 14, kTabH = 46, kLyricsNarrow = 110, kDlW = 372, kDlDownW = 330, kDlH = 52; // со словами плеер уже на столько — островок меньше
     constexpr int kShelfMax = 8;
     enum class Mode { Hidden, Idle, Toast, Download, Panel, Listening, Thinking, Speaking };
     enum Page { kMusic, kShelf, kWeather, kTimers, kStopwatch, kPomodoro, kWater, kDownloads, kPageCount, kConfig = kPageCount };
     enum HitId {
         kNone = 0, kPrev = 1, kPlay, kNext, kArrowL = 10, kArrowR, kClear = 20, kSwStart = 30, kSwLap, kSwReset,
         kPomoStart = 40, kPomoReset, kDrink = 45, kPomoMin = 50, kPomoMinus = 54, kPomoPlus, kUndo, kBell, kTimerX = 60, kTimerAdd = 70, kTimerPause, kItem = 100, kRemove = 200, kTab = 300, kGear = 400, kLyrics, kTabStrip = 410,
-        kChip = 500, kSeek = 700, kDlOpen = 600, kDlFolder, kDlDelete, kDlRow = 610, kDlRowFolder = 620, kDlRowDelete = 630, kVoice = 1000, kVolume = 1100
+        kChip = 500, kSeek = 700, kDlOpen = 600, kDlFolder, kDlDelete, kDlRow = 610, kDlRowFolder = 620, kDlRowDelete = 630, kVoice = 1000, kVolume = 1100, kLyrPaste = 1200, kLyrFull = 1210, kLike = 1220, kDislike = 1221, kLyrLine0 = 5000, kLyrLineEnd = 9000
     };
 
     float g_scale = 1.1f; // размер островка: обычный 1.1 (03.12 — крупнее, его просьба), [overlay] notch_scale в %
@@ -100,11 +118,15 @@ namespace {
     std::string g_dumpFolder;
 
     // Пружина: k — жёсткость, zeta < 1 даёт лёгкий отскок, как у Dynamic Island.
+    // Жёсткость и затухание запоминаются в момент новой цели (Aim) и не меняются на ходу — иначе на перелёте
+    // ускорение скачет и островок дёргается.
     struct Spring {
-        float x = 0, v = 0, to = 0, stiff = 1.0f; // stiff > 1 — быстрее (всплывашки короткие, должны успеть раскрыться)
+        float x = 0, v = 0, to = 0, k = 120.0f, zeta = 1.0f, aimed = -1e9f;
+        void Aim(float target, float kk, float z) {
+            if (std::fabs(target - aimed) > 0.5f) { aimed = target; k = kk; zeta = z; }
+            to = target;
+        }
         void Step(float dt) {
-            const bool closing = to < x; // сворачивается мягче и дольше, раскрывается быстро
-            const float k = (closing ? 80.0f : 120.0f) * stiff, zeta = 1.0f; // критическое затухание: перетекает без перелёта и отскока
             const float c = 2.0f * std::sqrt(k) * zeta;
             v += (k * (to - x) - c * v) * dt;
             x += v * dt;
@@ -112,6 +134,7 @@ namespace {
         bool Settled() const { return std::fabs(to - x) < 0.25f && std::fabs(v) < 0.25f; }
     };
 
+#ifdef _WIN32
     struct Surface {
         HWND hwnd = nullptr;
         int width = 0, height = 0;
@@ -140,6 +163,22 @@ namespace {
             UpdateLayeredWindow(hwnd, nullptr, &target, &size, dc, &source, 0, &blend, ULW_ALPHA);
         }
     };
+#else
+    struct Surface {
+        HWND hwnd = nullptr;
+        int width = 0, height = 0;
+        std::vector<uint32_t> buffer;
+        void* bits = nullptr;
+        void Resize(int w, int h) {
+            if (w == width && h == height && bits) return;
+            buffer.assign(static_cast<size_t>(w) * h, 0);
+            bits = buffer.data();
+            width = w;
+            height = h;
+        }
+        void Present(int x, int y) const { ShimPresent(hwnd, bits, width, height, x, y); }
+    };
+#endif
 
     // Перо с круглыми концами
     struct RPen : Pen {
@@ -153,6 +192,7 @@ namespace {
     std::wstring g_flash;          // то же, но когда панель открыта — строкой в шапке
     ULONGLONG g_flashUntil = 0;
     bool g_panelOpen = false;
+    std::atomic<bool> g_mouseMode{ false }, g_mouseModeDirty{ false };
 
     void ShowToast(const std::wstring& text, int icon, const std::wstring& badge = L"", ULONGLONG ms = 1800) {
         Mood(4, ms + 600); // всплывашка — глазки-плюсики
@@ -228,8 +268,14 @@ namespace {
         return s;
     }
     void ShowInFolder(const std::wstring& path) {
+#ifdef _WIN32
         if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str())) { SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0); ILFree(pidl); }
         else ShellExecuteW(nullptr, L"open", Downloads::Folder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else // файловый менеджер с выделенным файлом (Dolphin понимает FileManager1), иначе — просто папка
+        QDBusInterface fm(QStringLiteral("org.freedesktop.FileManager1"), QStringLiteral("/org/freedesktop/FileManager1"), QStringLiteral("org.freedesktop.FileManager1"));
+        const QDBusMessage r = fm.call(QStringLiteral("ShowItems"), QStringList{ QUrl::fromLocalFile(QString::fromStdWString(path)).toString() }, QString());
+        if (r.type() == QDBusMessage::ErrorMessage) Desktop::Open(Downloads::Folder());
+#endif
     }
     void DeleteDownload(const std::wstring& path) {
         if (FileGuard::Recycle(path)) {
@@ -266,6 +312,7 @@ namespace {
     }
 
     // «Удаление»: брошенное в островок удаляется насовсем, мимо корзины. Корень диска, папки Windows и профиля не трогаем
+#ifdef _WIN32
     void DeleteForever(std::vector<std::wstring> paths) {
         wchar_t windows[MAX_PATH] = {}, profile[MAX_PATH] = {};
         GetWindowsDirectoryW(windows, MAX_PATH);
@@ -288,6 +335,27 @@ namespace {
         else if (refused) Flash("Это удалять нельзя — системная папка");
         else Flash("Не получилось удалить — файл занят?");
     }
+#else
+    void DeleteForever(std::vector<std::wstring> paths) {
+        namespace fs = std::filesystem;
+        const char* home = std::getenv("HOME");
+        const std::wstring profile = home ? Os::FromUtf8(home) : L"";
+        int done = 0, refused = 0;
+        for (const auto& p : paths) {
+            std::wstring clean = p;
+            while (clean.size() > 1 && clean.back() == L'/') clean.pop_back();
+            // корень, домашнюю папку и системные папки не трогаем
+            const bool system = clean.size() <= 1 || clean == profile || (clean.find(L'/', 1) == std::wstring::npos && clean.rfind(L"/home", 0) != 0)
+                             || clean.rfind(L"/usr", 0) == 0 || clean.rfind(L"/etc", 0) == 0 || clean.rfind(L"/boot", 0) == 0;
+            if (system) { ++refused; continue; }
+            std::error_code ec;
+            if (fs::remove_all(Os::FsPath(clean), ec) > 0 && !ec) ++done;
+        }
+        if (done) Flash(("Удалено навсегда: " + std::to_string(done)).c_str());
+        else if (refused) Flash("Это удалять нельзя — системная папка");
+        else Flash("Не получилось удалить — файл занят?");
+    }
+#endif
 
     void LoadShelf() {
         const std::wstring all = Text::ToWide(Config::Value("overlay", "shelf", ""));
@@ -301,6 +369,7 @@ namespace {
         }
     }
 
+#ifdef _WIN32
     // Значок или миниатюра файла — как в проводнике
     std::unique_ptr<Thumb> LoadThumb(const std::wstring& path, int size) {
         IShellItemImageFactory* factory = nullptr;
@@ -335,6 +404,25 @@ namespace {
         item->Release();
         return data;
     }
+#else
+    // Миниатюра картинки; у остальных файлов — значок по умолчанию (рисует сама полка)
+    std::unique_ptr<Thumb> LoadThumb(const std::wstring& path, int size) {
+        QImageReader reader(QString::fromStdWString(path));
+        reader.setAutoTransform(true);
+        if (!reader.canRead()) return nullptr;
+        const QSize full = reader.size();
+        if (full.isValid() && (full.width() > 20000 || full.height() > 20000)) return nullptr;
+        if (full.isValid()) reader.setScaledSize(full.scaled(size, size, Qt::KeepAspectRatio));
+        const QImage img = reader.read().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        if (img.isNull()) return nullptr;
+        auto t = std::make_unique<Thumb>();
+        const int w = img.width(), h = img.height();
+        t->px.resize(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) std::memcpy(&t->px[static_cast<size_t>(y) * w], img.constScanLine(y), static_cast<size_t>(w) * 4);
+        t->bmp = std::make_unique<Bitmap>(w, h, w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(t->px.data()));
+        return t;
+    }
+#endif
 
     // ---------------------------------------------------------------- страницы
     std::array<bool, kPageCount> g_pageOn = [] { std::array<bool, kPageCount> a{}; a.fill(true); return a; }(); // какие модули включены
@@ -342,6 +430,10 @@ namespace {
     int g_page = kMusic, g_pageDir = 1;
     float g_pageT = 1;
     bool g_lyricsOpen = false, g_optLyrics = false;
+    bool g_lyrFull = false;                        // весь текст песни списком (щелчок по строке слов)
+    float g_lyrFullT = 0, g_lyrFullShown = 0;      // раскрытие списка; какая строка списка по центру (плавно)
+    float g_lyrFullOff = 0;                        // куда докрутили колесом; через 4 с список сам возвращается к звучащей
+    unsigned long long g_lyrFullTouch = 0;
     float g_lyrT = 0; // 0…1: слова открываются — медиа плавно сжимается, колонка слов растёт
 
     // Раскрытый островок (его рисунок): три блока в одну строку — текст песни, медиа, док (громкость и вкладки).
@@ -352,6 +444,8 @@ namespace {
     std::array<int, 4> g_order = kDefaultOrder;
     // его просьба 28.11: компактнее и без скачков — у всех вкладок одна ширина (kPageW = kMediaW), высота постоянная, док — столбиком
     constexpr float kPad2 = 14, kSepW = 17, kGapW = 12, kLyrW = 236, kMediaSmallW = 172, kMediaW = 268, kPageW = kMediaW, kDockW = 26, kVolW = 22, kPanel2H = 100;
+    constexpr float kCutW = 480, kCutH = 138, kCutLyrH = 40, kCutLyrFullH = 196; // «вырез» (его выбор 12.12): все вкладки дока; у музыки со строкой песни — выше на kCutLyrH
+    bool CutPage(int page) { return page == kMusic || page == kDownloads || page == kShelf || page == kStopwatch || page == kTimers; }
     bool Soft(int b) { return b == kBlkVolume || b == kBlkDock; } // у громкости и вкладок нет черты-разделителя — просто воздух
     void ParseOrder(const std::string& v) {
         std::array<int, 4> o{};
@@ -373,6 +467,7 @@ namespace {
     }
     float JoinW(int a, int b) { return Soft(a) || Soft(b) ? kGapW : kSepW; }
     float PanelWFor(int page) {
+        if (CutPage(page)) return kCutW; // вкладки дока — общая рамка «выреза», порядок блоков на них не влияет
         float w = kPad2 * 2;
         int prev = -1;
         for (int b : g_order) { const float bw = BlockW(b, page); if (bw <= 0) continue; if (prev >= 0) w += JoinW(prev, b); prev = b; w += bw; }
@@ -427,6 +522,7 @@ namespace {
         Go(page, DockIndex(page) > DockIndex(g_page) ? 1 : -1);
     }
 
+#ifdef _WIN32
     struct DropTarget : IDropTarget {
         bool ok = false;
         HRESULT __stdcall QueryInterface(REFIID id, void** out) override {
@@ -471,6 +567,7 @@ namespace {
             return S_OK;
         }
     } g_drop;
+#endif
 
     // ---------------------------------------------------------------- секундомер, помодоро, вода
     struct Stopwatch {
@@ -550,8 +647,76 @@ namespace {
         std::string key;            // «название|исполнитель» как пришло от плеера
         int state = 0;              // 0 нет, 1 ищу, 2 есть синхронный, 3 только простой текст, 4 не нашлось
         bool offline = false;       // не нашли, потому что нет сети
+        bool approx = false;        // время строк прикинуто по простому тексту (у источника его не было)
         std::vector<LyricLine> lines;
+        std::string preTitle, preArtist; // заготовка следующей песни из очереди плеера
     } g_lyrics;
+
+    // Оценки песен: ♥ — нравится, ✕ — не нравится (сразу дальше, и в следующий раз пропускается сама).
+    // Плееры не дают общего способа лайкнуть, поэтому список свой: music_votes.txt в папке данных, строка «L|D<TAB>ключ песни»
+    struct Votes {
+        std::mutex mutex;
+        bool loaded = false;
+        std::map<std::string, char> map;
+        std::filesystem::path File() { return Os::FsPath(Text::DataDirectory()) / "music_votes.txt"; }
+        void Load() {
+            if (loaded) return;
+            loaded = true;
+            std::ifstream in(File(), std::ios::binary);
+            std::string line;
+            while (std::getline(in, line))
+                if (line.size() > 2 && (line[0] == 'L' || line[0] == 'D') && line[1] == '\t') map[line.substr(2)] = line[0];
+        }
+        void Save() {
+            std::error_code ec;
+            std::filesystem::create_directories(File().parent_path(), ec);
+            const std::filesystem::path tmp = File().wstring() + L".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                for (const auto& [k, v] : map) out << v << '\t' << k << '\n';
+                if (!out) return;
+            }
+            std::filesystem::rename(tmp, File(), ec);
+        }
+        char Get(const std::string& key) { std::lock_guard l(mutex); Load(); const auto it = map.find(key); return it == map.end() ? 0 : it->second; }
+        char Toggle(const std::string& key, char v) { // повторное нажатие снимает оценку
+            std::lock_guard l(mutex);
+            Load();
+            char& cur = map[key];
+            cur = cur == v ? 0 : v;
+            const char now = cur;
+            if (!now) map.erase(key);
+            Save();
+            return now;
+        }
+    } g_votes;
+    std::string SongKey(const MediaNow::Track& t) { return t.title.empty() ? std::string() : Lyrics::Key(t.title, t.artist); }
+
+    // Простой текст без времени: строки раскладываются по песне — по слогам, пустая строка — пауза между куплетами,
+    // вступление и концовка без слов. Так текст идёт и в свёрнутом островке, и с подсветкой, пусть и примерно
+    void EstimateTimes(std::vector<LyricLine>& L, double length) {
+        if (L.empty() || length < 20) return;
+        const double intro = std::min(12.0, length * 0.07), outro = std::min(10.0, length * 0.06), span = length - intro - outro;
+        std::vector<double> w(L.size());
+        double total = 0;
+        for (size_t i = 0; i < L.size(); ++i) {
+            int syl = 0;
+            for (const wchar_t c : L[i].text) syl += std::wstring(L"аеёиоуыэюяaeiouyАЕЁИОУЫЭЮЯAEIOUY").find(c) != std::wstring::npos;
+            w[i] = L[i].text.empty() ? 2.5 : 1.2 + std::max(2, syl) * 0.3;
+            total += w[i];
+        }
+        double t = intro;
+        for (size_t i = 0; i < L.size(); ++i) { L[i].at = t; L[i].words.clear(); t += span * w[i] / total; }
+    }
+
+    // Принять найденный текст (под замком g_lyrics.mutex)
+    void TakeLyrics(Lyrics::Result&& r, double length) {
+        g_lyrics.lines = std::move(r.lines);
+        g_lyrics.approx = r.state == Lyrics::State::Plain && length >= 20 && !g_lyrics.lines.empty();
+        if (g_lyrics.approx) EstimateTimes(g_lyrics.lines, length);
+        g_lyrics.state = r.state == Lyrics::State::Synced || g_lyrics.approx ? 2 : r.state == Lyrics::State::Plain ? 3 : 4;
+        g_lyrics.offline = r.offline;
+    }
 
     void FetchLyrics(const MediaNow::Track& t) {
         const std::string key = t.title + "|" + t.artist;
@@ -562,16 +727,45 @@ namespace {
             g_lyrics.state = 1;
             g_lyrics.offline = false;
             g_lyrics.lines.clear();
+            g_lyrics.approx = false;
+            if (!g_lyrics.preTitle.empty()) { // заготовка не пригодилась (перескочили на другую песню) — стираем, место не занимаем
+                if (g_lyrics.preTitle + "|" + g_lyrics.preArtist != key) {
+                    std::thread([t = g_lyrics.preTitle, a = g_lyrics.preArtist] { Lyrics::Forget(t, a); }).detach();
+                }
+                g_lyrics.preTitle.clear();
+                g_lyrics.preArtist.clear();
+            }
         }
-        std::thread([key, title = t.title, artist = t.artist, album = t.album, length = t.duration] {
+        std::thread([key, title = t.title, artist = t.artist, album = t.album, length = t.duration,
+                     nTitle = t.nextTitle, nArtist = t.nextArtist, nAlbum = t.nextAlbum, nLength = t.nextDuration]() mutable {
+            // плеер шлёт название раньше длины: сразу после смены трека длина бывает ещё от прошлого — и сверка песню отвергает
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            if (const MediaNow::Track now = MediaNow::Snapshot(); now.title + "|" + now.artist == key) { length = now.duration; album = now.album; }
+            else { std::lock_guard lock(g_lyrics.mutex); if (g_lyrics.key != key) return; } // трек уже сменился — искать незачем
             Lyrics::Result r = Lyrics::Find(title, artist, album, length);
-            std::lock_guard lock(g_lyrics.mutex);
-            if (g_lyrics.key != key) return; // пока искали, трек сменился
-            g_lyrics.state = r.state == Lyrics::State::Synced ? 2 : r.state == Lyrics::State::Plain ? 3 : 4;
-            g_lyrics.lines = std::move(r.lines);
-            if (!r.original.empty() && !g_lyrics.lines.empty()) // кавер: слова оригинала — подписываем, а не выдаём за свои
-                g_lyrics.lines.insert(g_lyrics.lines.begin(), { 0, Tw("Текст оригинала") + L" · " + Text::ToWide(r.original), {} });
-            g_lyrics.offline = r.offline;
+            {
+                std::lock_guard lock(g_lyrics.mutex);
+                if (g_lyrics.key != key) return; // пока искали, трек сменился
+                TakeLyrics(std::move(r), length);
+            }
+            // пока звучит эта — тихо готовим следующую из очереди (если плеер её показывает и её ещё нет в кэше)
+            if (nTitle.empty() || nTitle + "|" + nArtist == key || Lyrics::HasCache(nTitle, nArtist)) return;
+            std::this_thread::sleep_for(std::chrono::seconds(8)); // не в момент смены трека — сеть и так занята
+            {
+                std::lock_guard lock(g_lyrics.mutex);
+                if (g_lyrics.key != key) return;
+                g_lyrics.preTitle = nTitle;
+                g_lyrics.preArtist = nArtist;
+            }
+            const Lyrics::Result pre = Lyrics::Find(nTitle, nArtist, nAlbum, nLength);
+            bool stale = false;
+            {
+                std::lock_guard lock(g_lyrics.mutex);
+                if (pre.offline && g_lyrics.preTitle == nTitle) { g_lyrics.preTitle.clear(); g_lyrics.preArtist.clear(); }
+                // пока готовили, перескочили мимо неё — заготовку уже «стёрли» раньше, чем она записалась: стираем сейчас
+                stale = g_lyrics.preTitle != nTitle && g_lyrics.key != nTitle + "|" + nArtist;
+            }
+            if (stale) Lyrics::Forget(nTitle, nArtist);
         }).detach();
     }
 
@@ -608,7 +802,27 @@ namespace {
         Weather::Today weather;
         std::vector<Skills::Countdown> timers;
         SYSTEMTIME local{};
+        bool closing = false;            // островок сворачивается: содержимое уходит раньше плашки
     };
+
+    // системная «меньше анимации» (Windows; KDE — скорость анимации на нуле): без сдвигов, пружины почти мгновенные
+    bool CalmMotion() {
+        static bool s_calm = false;
+        static ULONGLONG s_at = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (s_at && now - s_at < 3000) return s_calm;
+        s_at = now;
+#ifdef _WIN32
+        BOOL animations = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+        s_calm = !animations;
+#else
+        std::wstring config = Os::Env(L"XDG_CONFIG_HOME");
+        if (config.empty()) config = Os::Env(L"HOME") + L"/.config";
+        s_calm = Os::IniGet(config + L"/kdeglobals", L"KDE", L"AnimationDurationFactor", L"1") == L"0";
+#endif
+        return s_calm;
+    }
 
     // Фиолетовый → розовый, как логотип
     // Палитра островка — как у самого приложения (тема и атмосфера): фон, текст, любимый цвет.
@@ -690,7 +904,7 @@ namespace {
         std::string files;                                  // какой шрифт загружен (меняется вместе со шрифтом приложения)
         std::unique_ptr<PrivateFontCollection> collection;  // шрифт приложения из файла — островок «под приложение»
         std::unique_ptr<FontFamily> family;
-        std::unique_ptr<Font> text, label, title, tiny, note, big, lyric, idle, idleLyric;
+        std::unique_ptr<Font> text, label, title, tiny, note, big, lyric, idle, idleLyric, head, mTitle, mArtist, mTime, bigNum, rowName, rowMeta, btn;
         void Ensure() {
             std::string regular, bold;
             Theme::FontFiles(regular, bold);
@@ -728,6 +942,14 @@ namespace {
             lyric = make(S(17), FontStyleBold);
             idle = make(S(20.5f), FontStyleBold);
             idleLyric = make(S(14.5f), FontStyleBold);
+            head = make(S(12), FontStyleBold);      // «вырез»: шапка панели
+            mTitle = make(S(18), FontStyleBold);    // название песни
+            mArtist = make(S(12.5f), FontStyleRegular);
+            mTime = make(S(11), FontStyleBold);
+            bigNum = make(S(34), FontStyleBold);    // время секундомера и таймера
+            rowName = make(S(13), FontStyleBold);   // строки вкладок
+            rowMeta = make(S(11.5f), FontStyleRegular);
+            btn = make(S(13), FontStyleBold);
         }
     } g_fonts;
 
@@ -744,7 +966,7 @@ namespace {
     // Форма: верх ровно по краю экрана, по бокам у рамки — вогнутые «ушки» (островок плавно
     // перетекает в рамку монитора, а не висит под ней), снизу скругление.
     void Shape(GraphicsPath& p, REAL cx, REAL w, REAL h) {
-        const REAL r = std::min({ S(26), h * 0.5f, w * 0.5f });
+        const REAL r = std::min({ S(26) + S(10) * Clamp01((h - S(100)) / S(38)), h * 0.5f, w * 0.5f }); // «вырез»: у большой панели низ r36
         const REAL f = std::min(S(kEar), h - r);
         const REAL x0 = cx - w * 0.5f, x1 = cx + w * 0.5f;
         if (f > 0.5f) p.AddArc(x0 - 2 * f, 0.0f, 2 * f, 2 * f, 270.0f, 90.0f); else p.AddLine(x0, 0.0f, x0, 0.0f);
@@ -1059,6 +1281,48 @@ namespace {
         Text1(g, text, g_fonts.tiny.get(), r, Gray(hot ? 250 : 215, a), StringAlignmentCenter);
     }
 
+    // ---- «вырез»: общие кнопки вкладок — значок без подложки, текстовая таблетка и главная белая кнопка
+    void CutIcon(Graphics& g, int kind, REAL cx, REAL cy, REAL size, const Color& c) { // 0 назад, 1 пауза, 2 играть, 3 вперёд — контуры образца (поле 24)
+        const REAL k = size / 24, ox = cx - 12 * k, oy = cy - 12 * k;
+        SolidBrush b(c);
+        const auto rect = [&](REAL x, REAL y, REAL w, REAL h) { GraphicsPath p; Rounded(p, ox + x * k, oy + y * k, w * k, h * k, k * 0.8f); g.FillPath(&b, &p); };
+        const auto tri = [&](REAL ax, REAL ay, REAL bx, REAL by, REAL qx, REAL qy) {
+            PointF t[] = { { ox + ax * k, oy + ay * k }, { ox + bx * k, oy + by * k }, { ox + qx * k, oy + qy * k } };
+            g.FillPolygon(&b, t, 3);
+        };
+        if (kind == 0) { rect(6, 5, 2, 14); tri(20, 5, 20, 19, 9, 12); }
+        else if (kind == 3) { rect(16, 5, 2, 14); tri(4, 5, 4, 19, 15, 12); }
+        else if (kind == 1) { rect(7, 5, 3.5f, 14); rect(13.5f, 5, 3.5f, 14); }
+        else tri(8, 5, 8, 19, 19, 12);
+    }
+    REAL CutBtnW(Graphics& g, const std::wstring& text) { return TextWidth(g, text, g_fonts.btn.get()) + S(18); }
+    void CutTextBtn(Graphics& g, RectF r, const std::wstring& text, bool hot, float a) {
+        GraphicsPath p;
+        Rounded(p, r.X, r.Y, r.Width, r.Height, r.Height * 0.5f);
+        SolidBrush b(Gray(255, a * (hot ? 0.15f : 0.07f)));
+        g.FillPath(&b, &p);
+        Text1(g, text, g_fonts.btn.get(), r, Gray(255, a * (hot ? 1.0f : 0.85f)), StringAlignmentCenter);
+    }
+    void CutMainBtn(Graphics& g, REAL cx, REAL cy, REAL r, bool playing, bool hot, bool down, float a) {
+        const REAL rr = down ? r * 0.92f : r;
+        SolidBrush b(Gray(255, a * (hot ? 1.0f : 0.92f)));
+        g.FillEllipse(&b, cx - rr, cy - rr, 2 * rr, 2 * rr);
+        CutIcon(g, playing ? 1 : 2, cx + (playing ? 0 : rr * 0.08f), cy, rr * 0.95f, Gray(0, a));
+    }
+    // ряд текстовых кнопок справа налево от x; возвращает, где ряд кончился слева
+    REAL CutBtnRow(Graphics& g, REAL x, REAL cy, std::initializer_list<std::pair<std::wstring, int>> btns, int hover, std::vector<Hit>* hits, float a) {
+        const REAL bh = S(30);
+        for (const auto& [text, id] : btns) {
+            const REAL w = CutBtnW(g, text);
+            x -= w;
+            const RectF r(x, cy - bh * 0.5f, w, bh);
+            CutTextBtn(g, r, text, hover == id, a);
+            AddHit(hits, r, id);
+            x -= S(8);
+        }
+        return x;
+    }
+
     // выбор из нескольких (15 / 30 / 60): слово, у выбранного — яркое и с полоской цвета снизу
     void ChoiceWord(Graphics& g, RectF r, const std::wstring& text, bool on, bool hot, float a) {
         Text1(g, text, g_fonts.tiny.get(), r, on ? Gray(250, a) : Gray(hot ? 220 : 140, a), StringAlignmentCenter);
@@ -1182,6 +1446,8 @@ namespace {
 
     float g_lyricScroll = 0; // плавная прокрутка строк: дробный номер строки по центру
     float g_idleLyrT = 0;     // свёрнутый островок: 0 — часы, 1 — строка песни
+    std::wstring g_idleMeasured; // строка, ширину которой уже измерили при рисовании
+    float g_idleNeedW = 0;       // сколько островку нужно под неё целиком (без масштаба экрана)
 
     double g_lyrOffset = 0; // [overlay] lyric_offset, мс → с: плюс — слова позже (если текст спешит)
     #define kLyricLead (0.12 - g_lyrOffset) // строка загорается чуть раньше голоса — глаз успевает
@@ -1196,11 +1462,42 @@ namespace {
 
     // Сколько длится пение строки без меток слов. До следующей строки близко к прикидке — поют весь промежуток;
     // промежуток длинный (проигрыш) — поют чуть медленнее прикидки, а остаток — музыка без слов
+    bool IsVowel(wchar_t c) {
+        static const std::wstring v = L"аеёиоуыэюяaeiouyАЕЁИОУЫЭЮЯAEIOUY";
+        return v.find(c) != std::wstring::npos;
+    }
+    int Syllables(const std::wstring& s) { int n = 0; for (const wchar_t c : s) n += IsVowel(c); return std::max(1, n); }
+
+    // Сколько длится пение строки без меток слов. Поют слогами (~3–4 в секунду), а не буквами.
+    // До следующей строки близко к прикидке — поют весь промежуток; промежуток длинный (проигрыш) — остаток музыка без слов
     double LineSpan(const std::vector<LyricLine>& L, int i) {
-        const double n = static_cast<double>(L[i].text.size());
         const double gap = i + 1 < static_cast<int>(L.size()) ? L[i + 1].at - L[i].at : 8.0;
-        const double est = std::max(1.2, n * 0.1 + 0.6);
-        return gap <= est * 2.4 ? gap * 0.95 : std::min(gap * 0.95, est * 1.6);
+        const double est = std::max(1.0, Syllables(L[i].text) * 0.27 + 0.35);
+        return gap <= est * 1.9 ? gap * 0.92 : std::min(gap * 0.92, est * 1.35);
+    }
+
+    // Строка без меток слов: доля времени 0…1 → сколько букв спето. Время делится по слогам: гласная — слог,
+    // согласные и пробелы — коротко, запятая — вдох, последний слог тянется (так поют концы строк)
+    double SyllableChars(const std::wstring& s, double frac) {
+        const size_t n = s.size();
+        if (n == 0 || frac <= 0) return 0;
+        if (frac >= 1) return static_cast<double>(n);
+        std::vector<double> w(n);
+        size_t lastVowel = n;
+        for (size_t k = 0; k < n; ++k) {
+            const wchar_t c = s[k];
+            w[k] = IsVowel(c) ? 1.0 : std::iswspace(c) ? 0.25 : (c == L',' || c == L';' || c == L':' || c == L'—' || c == L'-') ? 0.6 : (std::iswalpha(c) || (c >= 0x400 && c <= 0x4FF)) ? 0.2 : 0.05;
+            if (IsVowel(c)) lastVowel = k;
+        }
+        if (lastVowel < n) w[lastVowel] += 1.0;
+        double total = 0;
+        for (const double x : w) total += x;
+        double left = frac * total;
+        for (size_t k = 0; k < n; ++k) {
+            if (left <= w[k]) return static_cast<double>(k) + left / w[k];
+            left -= w[k];
+        }
+        return static_cast<double>(n);
     }
 
     // Когда кончается пение строки (по метке последнего слова или по прикидке)
@@ -1264,8 +1561,18 @@ namespace {
             }
             return static_cast<double>(n);
         }
+        // меток слов нет — заполняем по слогам за время, пока строку поют (а не вспышкой всей строки)
         const double span = LineSpan(L, i);
-        return span > 0 ? std::clamp((pos - line.at) / span, 0.0, 1.0) * n : static_cast<double>(n);
+        if (span <= 0) return static_cast<double>(n);
+        return SyllableChars(line.text, std::clamp((pos - line.at) / span, 0.0, 1.0));
+    }
+
+    // Насколько строка пропета по времени (0…1) — для сдвига длинной строки: по словам, а без них по прикидке длины
+    float LineFrac(const std::vector<LyricLine>& L, int i, double pos) {
+        const size_t n = L[i].text.size();
+        if (L[i].words.size() > 1) return static_cast<float>(SungChars(L, i, pos) / std::max<size_t>(1, n));
+        const double span = LineSpan(L, i);
+        return span > 0 ? static_cast<float>(SyllableChars(L[i].text, std::clamp((pos - L[i].at) / span, 0.0, 1.0)) / std::max<size_t>(1, n)) : 1.0f;
     }
 
     // Ширина без полей GDI+ и с пробелами в конце — чтобы край подсветки стоял ровно на букве
@@ -1363,36 +1670,26 @@ namespace {
 
     void ShelfPage(Graphics& g, RectF area, float a, int hover, bool dragOver, std::vector<Hit>* hits) {
         const bool empty = true; // полки больше нет: это зона удаления
-        if (empty) {
+        if (empty) { // «вырез»: тихая зона, с файлом над ней — краснеет
             static float s_drag = 0; // наведение с файлом — плавно, а не рывком
             s_drag += ((dragOver ? 1.0f : 0.0f) - s_drag) * 0.22f;
             const float d = s_drag;
-            const Color tint = GlowColor(1.0f);
-            const auto mixc = [&](int i) { const BYTE c1[3] = { tint.GetR(), tint.GetG(), tint.GetB() }, c2[3] = { 255, 92, 110 }; return static_cast<int>(c1[i] + (c2[i] - c1[i]) * d); };
-            const Color ring = Rgb(mixc(0), mixc(1), mixc(2), 1.0f);
+            const auto red = [&](float al) { return Rgb(255, 92, 110, al); };
             GraphicsPath p;
-            Rounded(p, area.X, area.Y, area.Width, area.Height, S(16));
-            LinearGradientBrush glass(PointF(0, area.Y), PointF(0, area.GetBottom()), Rgb(255, 255, 255, a * (0.055f + 0.03f * d)), Rgb(255, 255, 255, a * 0.015f));
-            g.FillPath(&glass, &p);
-            Pen edge(d > 0.01f ? WithA(ring, a * (0.25f + 0.5f * d)) : Rgb(255, 255, 255, a * 0.08f), S(1));
+            Rounded(p, area.X, area.Y, area.Width, area.Height, S(18));
+            SolidBrush base(Gray(255, a * 0.045f * (1.0f - d)));
+            g.FillPath(&base, &p);
+            if (d > 0.01f) { SolidBrush hotFill(red(a * 0.12f * d)); g.FillPath(&hotFill, &p); }
+            Pen edge(d > 0.01f ? red(a * (0.08f + 0.5f * d)) : Gray(255, a * 0.08f), S(1));
             g.DrawPath(&edge, &p);
-            const REAL cx = area.X + S(26), cy = area.Y + area.Height * 0.5f, r = S(14) + S(2) * d;
-            for (int k = 3; k >= 1; --k) {
-                const REAL e = S(2.4f) * k;
-                SolidBrush halo(WithA(ring, a * (0.07f + 0.08f * d) / k));
-                g.FillEllipse(&halo, cx - r - e, cy - r - e, 2 * (r + e), 2 * (r + e));
-            }
-            LinearGradientBrush disc(PointF(cx, cy - r), PointF(cx, cy + r), Rgb(40, 40, 46, a), Rgb(16, 16, 20, a));
+            const REAL r = S(22) + S(2) * d, cx = area.X + S(18) + S(22), cy = area.Y + area.Height * 0.5f;
+            SolidBrush disc(d > 0.01f ? red(a * (0.08f + 0.2f * d)) : Gray(255, a * 0.08f));
             g.FillEllipse(&disc, cx - r, cy - r, 2 * r, 2 * r);
-            Pen rp(WithA(ring, a * 0.75f), S(1.2f));
-            g.DrawEllipse(&rp, cx - r + S(0.6f), cy - r + S(0.6f), 2 * r - S(1.2f), 2 * r - S(1.2f));
-            TrayIcon(g, cx, cy, Gray(235, a));
-            const REAL tx = cx + S(16) + S(12), tw = area.GetRight() - tx - S(8);
-            static std::unique_ptr<Font> fMain, fSub;
-            static float fFor = 0;
-            if (!fMain || fFor != S(1)) { fMain = std::make_unique<Font>(g_fonts.family.get(), S(12.5f), FontStyleBold, UnitPixel); fSub = std::make_unique<Font>(g_fonts.family.get(), S(11), FontStyleRegular, UnitPixel); fFor = S(1); }
-            Text1(g, Tw(dragOver ? "Отпусти — удалю навсегда" : "Перетащи сюда — удалю навсегда"), fMain.get(), RectF(tx, cy - S(26), tw, S(34)), d > 0.5f ? WithA(ring, a) : Gray(242, a), StringAlignmentNear, true);
-            Text1(g, Tw("Файлы и папки удаляются насовсем, мимо корзины"), fSub.get(), RectF(tx, cy + S(8), tw, S(15)), Gray(140, a));
+            GlyphGdi(g, Glyphs::Id::Trash, cx, cy, S(20), d > 0.5f ? Rgb(255, 140, 150, a) : Gray(255, a * 0.9f));
+            (void)&TrayIcon;
+            const REAL tx = cx + S(22) + S(16), tw = area.GetRight() - tx - S(14);
+            Text1(g, Tw(dragOver ? "Отпусти — удалю навсегда" : "Перетащи сюда — удалю навсегда"), g_fonts.label.get(), RectF(tx, cy - S(20), tw, S(20)), d > 0.5f ? Rgb(255, 160, 170, a) : Gray(255, a));
+            Text1(g, Tw("Файлы и папки удаляются насовсем, мимо корзины"), g_fonts.rowMeta.get(), RectF(tx, cy + S(2), tw, S(17)), Gray(255, a * 0.45f));
             return;
         }
         const int n = static_cast<int>(g_shelf.size());
@@ -1509,30 +1806,33 @@ namespace {
     // «Таймер» по его образцу: кольцо прогресса с процентом, крупно «осталось», имя и когда будет готово, «+ 1 мин» / «Пауза» / «Стоп»
     void TimersPage(Graphics& g, const std::vector<Skills::Countdown>& timers, RectF area, float a, int hover, std::vector<Hit>* hits) {
         if (timers.empty()) {
-            Text1(g, Tw("Нет таймеров"), g_fonts.label.get(), RectF(area.X, area.Y + S(8), area.Width, S(22)), Gray(235, a), StringAlignmentCenter);
+            Text1(g, Tw("Нет таймеров"), g_fonts.rowName.get(), area, Gray(255, a * 0.5f), StringAlignmentCenter);
             return;
         }
         const auto& t = timers[0];
         const Clock now = NowMs();
         const ULONGLONG left = t.paused ? t.pausedLeft : (t.end > now ? t.end - now : 0);
         const float done = t.length ? Clamp01(1.0f - static_cast<float>(left) / static_cast<float>(t.length)) : 0.0f;
-        const REAL dial = std::min(area.Height - S(4), S(64)), dr = dial * 0.5f, dcx = area.X + dr + S(2), dcy = area.Y + area.Height * 0.5f;
-        const REAL rr = dr - S(4);
+        // кольцо: сколько прошло — цветом обложки, в середине проценты
+        const REAL dial = std::min(area.Height - S(4), S(76)), dr = dial * 0.5f, dcx = area.X + dr, dcy = area.Y + area.Height * 0.5f, rr = dr - S(4);
         RPen track(Gray(255, a * 0.08f), S(5));
         g.DrawEllipse(&track, dcx - rr, dcy - rr, rr * 2, rr * 2);
         if (done > 0.003f) {
-            RPen arc(t.paused ? Gray(150, a) : GlowColor(a), S(5));
-            arc.SetStartCap(LineCapRound); arc.SetEndCap(LineCapRound);
+            if (!t.paused) { RPen glow(GlowColor(a * 0.18f), S(10)); g.DrawArc(&glow, dcx - rr, dcy - rr, rr * 2, rr * 2, -90.0f, 360.0f * done); }
+            RPen arc(t.paused ? Gray(255, a * 0.35f) : GlowColor(a), S(5));
             g.DrawArc(&arc, dcx - rr, dcy - rr, rr * 2, rr * 2, -90.0f, 360.0f * done);
         }
-        Text1(g, std::to_wstring(static_cast<int>(done * 100 + 0.5f)) + L"%", g_fonts.tiny.get(), RectF(dcx - dr, dcy - S(8), dial, S(16)), Gray(225, a), StringAlignmentCenter);
-
-        const REAL tx = dcx + dr + S(12), tw = area.GetRight() - tx;
-        const std::wstring big = SwText(left, false);
-        Text1(g, big, g_fonts.big.get(), RectF(tx, area.Y - S(2), tw, S(34)), Gray(250, a));
-        const REAL bigW = TextWidth(g, big, g_fonts.big.get());
-        Text1(g, Tw(t.paused ? "на паузе" : "осталось"), g_fonts.tiny.get(), RectF(tx + bigW + S(6), area.Y + S(13), std::max(S(10), tw - bigW - S(6)), S(16)), Gray(150, a));
-        std::wstring sub = t.about.empty() ? Tw("таймер") : L"«" + Text::ToWide(t.about) + L"»";
+        Text1(g, std::to_wstring(static_cast<int>(done * 100 + 0.5f)) + L"%", g_fonts.rowMeta.get(), RectF(dcx - dr, dcy - S(9), dial, S(18)), Gray(255, a * 0.7f), StringAlignmentCenter);
+        // справа: «+1 мин», «Стоп» и главная кнопка пауза/дальше
+        const REAL mr = S(20), mcx = area.GetRight() - mr;
+        CutMainBtn(g, mcx, dcy, mr, !t.paused, hover == kTimerPause, hover == kTimerPause && g_pressed == kTimerPause, a);
+        AddHit(hits, RectF(mcx - mr, dcy - mr, mr * 2, mr * 2), kTimerPause);
+        const REAL bx = CutBtnRow(g, mcx - mr - S(10), dcy, { { Tw("Стоп"), kTimerX }, { L"+ " + Tw("1 мин"), kTimerAdd } }, hover, hits, a);
+        // посередине: сколько осталось крупно, под ним — что за таймер и когда будет готово
+        const REAL tx = dcx + dr + S(18), tw = std::max(S(20), bx - tx);
+        Text1(g, SwText(left, false), g_fonts.bigNum.get(), RectF(tx, area.Y + S(9), tw, S(44)), Gray(255, a * (t.paused ? 0.75f : 1.0f)));
+        std::wstring sub = Tw(t.paused ? "на паузе" : "осталось");
+        if (!t.about.empty()) sub += L" · «" + Text::ToWide(t.about) + L"»";
         if (!t.paused) {
             SYSTEMTIME lt{}; GetLocalTime(&lt);
             FILETIME ft{}; SystemTimeToFileTime(&lt, &ft);
@@ -1544,21 +1844,7 @@ namespace {
             sub += L" · " + Tw("готово в") + L" " + at;
         }
         if (timers.size() > 1) sub += L" · " + Tw("ещё") + L" " + std::to_wstring(timers.size() - 1);
-        Text1(g, sub, g_fonts.tiny.get(), RectF(tx, area.Y + S(30), tw, S(16)), Gray(150, a));
-        // кнопки-таблетки
-        const REAL py = area.Y + S(50), ph = S(22);
-        REAL px = tx;
-        auto pill = [&](const std::wstring& text, int id, bool accent) {
-            const REAL pw = TextWidth(g, text, g_fonts.tiny.get()) + S(20);
-            if (px + pw > area.GetRight() + S(2)) return;
-            const RectF r(px, py, pw, ph);
-            Pill(g, r, text, accent || hover == id, hover == id, a);
-            AddHit(hits, r, id);
-            px += pw + S(6);
-        };
-        pill(L"+ " + Tw("1 мин"), kTimerAdd, false);
-        pill(Tw(t.paused ? "Дальше" : "Пауза"), kTimerPause, false);
-        pill(Tw("Стоп"), kTimerX, false);
+        Text1(g, sub, g_fonts.rowMeta.get(), RectF(tx + S(2), area.Y + S(55), tw, S(18)), Gray(255, a * 0.45f));
     }
 
     // ---- «Секундомер»
@@ -1566,7 +1852,7 @@ namespace {
         const ULONGLONG ms = g_sw.Elapsed();
         const int count = static_cast<int>(g_sw.laps.size());
         // кольцо: тихая дорожка, дуга текущей минуты градиентом со светящимся концом, 12 точек-часов; в середине — номер круга
-        const REAL dial = std::min(area.Height, S(62)), dr = dial * 0.5f, dcx = area.X + dr, dcy = area.Y + area.Height * 0.5f;
+        const REAL dial = std::min(area.Height - S(4), S(76)), dr = dial * 0.5f, dcx = area.X + dr, dcy = area.Y + area.Height * 0.5f;
         {
             const Color gc = GlowColor(1.0f);
             for (int k = 3; k >= 1; --k) {
@@ -1623,31 +1909,24 @@ namespace {
                 Text1(g, Tw("круг"), g_fonts.tiny.get(), RectF(dcx - dr, dcy + S(4), dial, S(13)), Gray(130, a), StringAlignmentCenter);
             }
         }
-        // справа: минуты и секунды крупно, десятые — мельче и тише; под ними — последний круг; внизу — «старт», «Круг», «Сброс»
-        area.X += dial + S(12);
-        area.Width -= dial + S(12);
-        {
-            const std::wstring full = SwText(ms, true);
-            const size_t dot = full.rfind(L'.');
-            const std::wstring head = dot == std::wstring::npos ? full : full.substr(0, dot), tail = dot == std::wstring::npos ? L"" : full.substr(dot);
-            const RectF timeBox(area.X, area.Y - S(2), area.Width, area.Height * (count > 0 ? 0.44f : 0.54f));
-            Text1(g, head, g_fonts.big.get(), timeBox, Gray(g_sw.running ? 250 : 215, a));
-            const REAL hw = TextWidth(g, head, g_fonts.big.get());
-            Text1(g, tail, g_fonts.title.get(), RectF(area.X + hw - S(8), timeBox.Y + S(4), S(40), timeBox.Height), Gray(g_sw.running ? 170 : 140, a));
-            if (count > 0) {
-                const std::wstring last = Tw("круг") + L" " + std::to_wstring(count) + L"  " + SwText(g_sw.laps[count - 1], true);
-                Text1(g, last, g_fonts.tiny.get(), RectF(area.X + S(1), timeBox.GetBottom() - S(3), area.Width, S(14)), Gray(140, a));
-            }
-        }
-        const REAL pr = S(13), rowY = area.Y + area.Height * 0.56f, rowH = S(26), pcx = area.X + pr, pcy = rowY + rowH * 0.5f;
-        GlowPlay(g, pcx, pcy, pr, g_sw.running, hover == kSwStart, a);
-        AddHit(hits, RectF(pcx - pr, pcy - pr, pr * 2, pr * 2), kSwStart);
-        const REAL bw = std::min(S(58), (area.Width - pr * 2 - S(16)) * 0.5f), by = pcy - S(11);
-        const RectF lap(area.X + pr * 2 + S(10), by, bw, S(22)), reset(lap.GetRight() + S(6), by, bw, S(22));
-        Pill(g, lap, Tw("Круг"), false, hover == kSwLap, a);
-        AddHit(hits, lap, kSwLap);
-        Pill(g, reset, Tw("Сброс"), false, hover == kSwReset, a);
-        AddHit(hits, reset, kSwReset);
+        // справа: «Круг», «Сброс» и главная кнопка; посередине минуты и секунды крупно, десятые тише, под ними — круг или подсказка
+        area.X += dial + S(18);
+        area.Width -= dial + S(18);
+        const REAL mr = S(20), mcx = area.GetRight() - mr;
+        CutMainBtn(g, mcx, dcy, mr, g_sw.running, hover == kSwStart, hover == kSwStart && g_pressed == kSwStart, a);
+        AddHit(hits, RectF(mcx - mr, dcy - mr, mr * 2, mr * 2), kSwStart);
+        const REAL bx = CutBtnRow(g, mcx - mr - S(10), dcy, { { Tw("Сброс"), kSwReset }, { Tw("Круг"), kSwLap } }, hover, hits, a);
+        const REAL tw = std::max(S(20), bx - area.X);
+        const std::wstring full = SwText(ms, true);
+        const size_t dot = full.rfind(L'.');
+        const std::wstring head = dot == std::wstring::npos ? full : full.substr(0, dot), tail = dot == std::wstring::npos ? L"" : full.substr(dot);
+        const RectF timeBox(area.X, area.Y + S(9), tw, S(44));
+        Text1(g, head, g_fonts.bigNum.get(), timeBox, Gray(255, a * (g_sw.running ? 1.0f : 0.8f)));
+        const REAL hw = TextWidth(g, head, g_fonts.bigNum.get());
+        Text1(g, tail, g_fonts.mTitle.get(), RectF(area.X + hw - S(8), timeBox.Y + S(5), S(50), timeBox.Height), Gray(255, a * 0.45f));
+        const std::wstring sub = count > 0 ? Tw("круг") + L" " + std::to_wstring(count) + L"  " + SwText(g_sw.laps[count - 1], true)
+            : Tw(g_sw.running ? "идёт" : ms > 0 ? "на паузе" : "нажми, чтобы начать");
+        Text1(g, sub, g_fonts.rowMeta.get(), RectF(area.X + S(2), area.Y + S(55), tw, S(18)), Gray(255, a * 0.45f));
     }
 
     // ---- «Помодоро»
@@ -1940,66 +2219,110 @@ namespace {
         g.DrawLine(&fill, a0, y, a1, y);
     }
 
+    Color AccLight(float a) { // акцент, высветленный к белому — кольцо загрузки (в образце #c79bf0)
+        float c[3];
+        for (int i = 0; i < 3; ++i) c[i] = g_col.acc0[i] + (255 - g_col.acc0[i]) * 0.45f;
+        return Rgb(static_cast<int>(c[0]), static_cast<int>(c[1]), static_cast<int>(c[2]), a);
+    }
+    // «вырез»: всплывашка загрузки 52 px — кольцо прогресса 30 px, имя и строка под ним; готово — кнопки справа
     void DownloadPopup(Graphics& g, REAL x0, REAL w, REAL h, float t, int hover, std::vector<Hit>* hits) {
         const auto& i = g_dl.item;
-        const float a = Clamp01((h - S(40)) / S(16));
+        const float a = Clamp01((h - S(34)) / S(14));
         if (a <= 0) return;
-        const REAL tile = S(38), mid = h * 0.5f;
-        DlTile(g, x0 + S(18), mid - tile * 0.5f, tile, i.done, t, a);
-        const REAL tx = x0 + S(18) + tile + S(12), right = x0 + w - S(20);
+        (void)&ShieldIcon;
+        const REAL mid = h * 0.5f, rr = S(15), rcx = x0 + S(14) + rr, right = x0 + w - S(18);
+        const FileGuard::Verdict v = g_dl.verdict;
+        const bool threat = i.done && v == FileGuard::Verdict::Threat;
+        const Color red = Rgb(255, 92, 110, a);
+        // кольцо: сколько скачано; размер неизвестен — бегущая дуга; готово — полное
+        const REAL th = S(3.5f), r0 = rr - th * 0.5f;
+        RPen track(Gray(255, a * 0.12f), th);
+        g.DrawEllipse(&track, rcx - r0, mid - r0, r0 * 2, r0 * 2);
+        const float k = i.done ? 1.0f : i.total ? Clamp01(static_cast<float>(static_cast<double>(i.bytes) / i.total)) : -1.0f;
+        RPen arc(threat ? red : AccLight(a), th);
+        if (k < 0) g.DrawArc(&arc, rcx - r0, mid - r0, r0 * 2, r0 * 2, std::fmod(t * 300.0f, 360.0f) - 90.0f, 90.0f);
+        else if (k > 0.003f) g.DrawArc(&arc, rcx - r0, mid - r0, r0 * 2, r0 * 2, -90.0f, 360.0f * k);
+        { // внутри кольца: стрелка качается, готово — галочка, опасно — восклицание
+            RPen pen(threat ? red : Gray(255, a * (i.done && v == FileGuard::Verdict::Checking ? 0.5f : 1.0f)), S(1.7f));
+            if (!i.done) {
+                const REAL bob = std::sin(t * 4.0f) * S(0.8f);
+                g.DrawLine(&pen, rcx, mid - S(4.5f) + bob, rcx, mid + S(3.5f) + bob);
+                PointF head[] = { { rcx - S(3), mid + S(0.5f) + bob }, { rcx, mid + S(3.5f) + bob }, { rcx + S(3), mid + S(0.5f) + bob } };
+                g.DrawLines(&pen, head, 3);
+            } else if (threat) {
+                g.DrawLine(&pen, rcx, mid - S(4.5f), rcx, mid + S(0.5f));
+                SolidBrush dot(red);
+                g.FillEllipse(&dot, rcx - S(1.2f), mid + S(3), S(2.4f), S(2.4f));
+            } else {
+                PointF tick[] = { { rcx - S(4), mid }, { rcx - S(1.2f), mid + S(3) }, { rcx + S(4.2f), mid - S(3) } };
+                g.DrawLines(&pen, tick, 3);
+            }
+        }
+        const REAL tx = rcx + rr + S(12);
         std::wstring name = DlName(i);
         if (g_dl.more > 0 && !i.done) name += L"  +" + std::to_wstring(g_dl.more);
         if (!i.done) {
-            std::wstring pct;
-            if (i.total) pct = std::to_wstring(static_cast<int>(std::min<uint64_t>(100, i.bytes * 100 / i.total))) + L"%";
-            const REAL pw = pct.empty() ? 0 : TextWidth(g, pct, g_fonts.label.get()) + S(8);
-            Text1(g, name, g_fonts.label.get(), RectF(tx, mid - S(22), right - tx - pw, S(20)), Gray(245, a));
-            if (!pct.empty()) Text1(g, pct, g_fonts.label.get(), RectF(right - pw, mid - S(22), pw, S(20)), Grad(0.6f, a), StringAlignmentFar);
-            DlBar(g, tx, right, mid + S(3), i, t, a, S(4));
-            Text1(g, DlLine(i), g_fonts.tiny.get(), RectF(tx, mid + S(8), right - tx, S(16)), Gray(150, a));
+            Text1(g, name, g_fonts.rowName.get(), RectF(tx, mid - S(18), right - tx, S(18)), Gray(255, a));
+            Text1(g, DlLine(i), g_fonts.rowMeta.get(), RectF(tx, mid + S(1), right - tx, S(16)), Gray(255, a * 0.5f));
+            if (k > 0.003f) { // по низу — свет, сколько скачано
+                const REAL sx0 = x0 + S(24), sx1 = sx0 + (w - S(48)) * k;
+                SolidBrush halo(AccLight(a * 0.15f)), line(AccLight(a * 0.9f));
+                g.FillRectangle(&halo, sx0, h - S(5), sx1 - sx0, S(5));
+                g.FillRectangle(&line, sx0, h - S(2), sx1 - sx0, S(2));
+            }
             return;
         }
-        // справа от имени — ответ Защитника, как проценты у идущей загрузки
-        const FileGuard::Verdict v = g_dl.verdict;
-        const bool threat = v == FileGuard::Verdict::Threat;
-        std::wstring status;
-        Color sc = Gray(150, a);
-        if (v == FileGuard::Verdict::Checking) { status = Tw("Проверяю…"); sc = Gray(115 + static_cast<int>(45 * (0.5f + 0.5f * std::sin(t * 4.0f))), a); }
-        else if (v == FileGuard::Verdict::Clean) { status = Tw("Вирусов нет"); sc = Grad(0, a); }
-        else if (threat) { status = Tw("Опасный файл"); sc = Rgb(244, 88, 88, a); }
-        REAL nameRight = right;
-        if (!status.empty()) {
-            const REAL sw = TextWidth(g, status, g_fonts.tiny.get()) + S(2);
-            Text1(g, status, g_fonts.tiny.get(), RectF(right - sw, mid - S(21), sw, S(20)), sc, StringAlignmentFar);
-            ShieldIcon(g, right - sw - S(7), mid - S(11), S(5.5f), sc, v);
-            nameRight = right - sw - S(18);
+        // готово: справа «Открыть» (белая), «в папке» и «удалить» значками; «точно?» и опасный файл — красная таблетка
+        REAL bx = right;
+        const REAL bh = S(28), by = mid - bh * 0.5f;
+        const bool gone = threat && g_dl.gone;
+        if (!gone) {
+            const bool sure = g_dl.Confirming(i.path);
+            if (sure || threat) {
+                const std::wstring del = Tw(sure ? "Точно удалить?" : "Удалить");
+                const REAL bw = TextWidth(g, del, g_fonts.btn.get()) + S(18);
+                const RectF r(bx - bw, by, bw, bh);
+                GraphicsPath p;
+                Rounded(p, r.X, r.Y, r.Width, r.Height, bh * 0.5f);
+                SolidBrush b(Rgb(255, 92, 110, a * (hover == kDlDelete ? 0.42f : 0.28f)));
+                g.FillPath(&b, &p);
+                Text1(g, del, g_fonts.btn.get(), r, Gray(255, a), StringAlignmentCenter);
+                AddHit(hits, r, kDlDelete);
+                bx -= bw + S(6);
+            }
+            const auto iconBtn = [&](Glyphs::Id gid, int id) {
+                const RectF r(bx - bh, by, bh, bh);
+                const bool on = hover == id;
+                if (on) { SolidBrush b(Gray(255, a * 0.1f)); g.FillEllipse(&b, r); }
+                GlyphGdi(g, gid, r.X + bh * 0.5f, mid, S(15), Gray(255, a * (on ? 1.0f : 0.6f)));
+                AddHit(hits, r, id);
+                bx -= bh + S(4);
+            };
+            if (!sure && !threat) iconBtn(Glyphs::Id::Trash, kDlDelete);
+            if (!threat) {
+                iconBtn(Glyphs::Id::Folder, kDlFolder);
+                const std::wstring open = Tw("Открыть");
+                const REAL bw = TextWidth(g, open, g_fonts.btn.get()) + S(18);
+                const RectF r(bx - bw, by, bw, bh);
+                GraphicsPath p;
+                Rounded(p, r.X, r.Y, r.Width, r.Height, bh * 0.5f);
+                SolidBrush b(Gray(255, a * (hover == kDlOpen ? 1.0f : 0.92f)));
+                g.FillPath(&b, &p);
+                Text1(g, open, g_fonts.btn.get(), r, Gray(0, a), StringAlignmentCenter);
+                AddHit(hits, r, kDlOpen);
+                bx -= bw + S(6);
+            }
         }
-        Text1(g, name, g_fonts.label.get(), RectF(tx, mid - S(21), nameRight - tx, S(20)), Gray(245, a));
-
-        const REAL bh = S(20), by = mid + S(1);
-        if (threat && g_dl.gone) { // Защитник файл уже забрал — делать нечего, только сказать
-            Text1(g, Tw("Защитник Windows уже убрал его"), g_fonts.tiny.get(), RectF(tx, by, right - tx, bh), Gray(160, a));
-            return;
-        }
-        // кнопки слева под именем: «Открыть», «В папке», «Удалить» (опасный файл — только «Удалить»)
-        const bool sure = g_dl.Confirming(i.path);
-        const std::wstring del = Tw(sure ? "Точно удалить?" : "Удалить");
-        REAL bx = tx;
-        auto button = [&](const std::wstring& text, int id, bool accent) {
-            const REAL bw = TextWidth(g, text, g_fonts.tiny.get()) + S(22);
-            const RectF r(bx, by, bw, bh);
-            Pill(g, r, text, accent, hover == id, a);
-            AddHit(hits, r, id);
-            bx += bw + S(6);
-        };
-        if (!threat) {
-            button(Tw("Открыть"), kDlOpen, true);
-            button(Tw("В папке"), kDlFolder, false);
-        }
-        button(del, kDlDelete, sure || threat);
-        const std::wstring meta = threat ? Tw("Лучше не открывать") : SizeText(i.bytes);
-        const REAL mw = TextWidth(g, meta, g_fonts.tiny.get()) + S(4);
-        if (right - bx >= mw) Text1(g, meta, g_fonts.tiny.get(), RectF(right - mw, by, mw, bh), threat ? Rgb(244, 88, 88, a) : Gray(140, a), StringAlignmentFar);
+        // под именем — что сказал Защитник и размер
+        std::wstring sub = SizeText(i.bytes);
+        Color sc = Gray(255, a * 0.5f);
+        if (gone) { sub = Tw("Защитник Windows уже убрал его"); sc = red; }
+        else if (threat) { sub = Tw("Опасный файл") + L" · " + Tw("Лучше не открывать"); sc = red; }
+        else if (v == FileGuard::Verdict::Checking) { sub = Tw("Проверяю…") + L" · " + sub; sc = Gray(255, a * (0.35f + 0.2f * (0.5f + 0.5f * std::sin(t * 4.0f)))); }
+        else if (v == FileGuard::Verdict::Clean) { sub = Tw("Вирусов нет") + L" · " + sub; sc = Rgb(76, 207, 122, a); }
+        const REAL tw = std::max(S(20), bx - S(4) - tx);
+        Text1(g, name, g_fonts.rowName.get(), RectF(tx, mid - S(18), tw, S(18)), Gray(255, a));
+        Text1(g, sub, g_fonts.rowMeta.get(), RectF(tx, mid + S(1), tw, S(16)), sc);
     }
 
     // ---- «Загрузки»: сначала то, что качается, потом последние готовые файлы
@@ -2029,25 +2352,25 @@ namespace {
             rows.push_back({ r.name, r.path, SizeText(r.size) + L" · " + when, nullptr });
         }
         if (rows.empty()) {
-            Text1(g, Tw("Здесь появятся скачанные файлы"), g_fonts.tiny.get(), area, Gray(140, a), StringAlignmentCenter);
+            Text1(g, Tw("Здесь появятся скачанные файлы"), g_fonts.rowName.get(), area, Gray(255, a * 0.45f), StringAlignmentCenter);
             return;
         }
-        const REAL rowH = S(34);
+        const REAL rowH = S(41);
         rows.resize(std::min(rows.size(), static_cast<size_t>(std::max(1.0f, std::floor(area.Height / rowH))))); // высота постоянная — лишние строки не показываем
         for (size_t n = 0; n < rows.size(); ++n) {
             const Row& r = rows[n];
             const float in = Ease(Clamp01(g_pageT * 2.2f - n * 0.18f)); // строки появляются по очереди, снизу вверх
             a = a0 * in;
-            const RectF cell(area.X - S(6), area.Y + n * rowH + (1.0f - in) * S(8), area.Width + S(12), rowH);
+            const RectF cell(area.X - S(8), area.Y + n * rowH + (1.0f - in) * S(8), area.Width + S(16), rowH);
             const int id = kDlRow + static_cast<int>(n), fid = kDlRowFolder + static_cast<int>(n), did = kDlRowDelete + static_cast<int>(n);
             const bool hot = hover == id || hover == fid || hover == did;
-            if (hot) { GraphicsPath hp; Rounded(hp, cell.X, cell.Y + S(1), cell.Width, cell.Height - S(2), S(10)); SolidBrush hb(Rgb(255, 255, 255, a * 0.06f)); g.FillPath(&hb, &hp); }
-            // плитка с расширением файла, как в его образце; у живой загрузки — своя анимированная
-            const REAL ic = S(26), ix = cell.X + S(6), iy = cell.Y + (rowH - ic) * 0.5f;
+            if (hot) { GraphicsPath hp; Rounded(hp, cell.X, cell.Y + S(1), cell.Width, cell.Height - S(2), S(12)); SolidBrush hb(Gray(255, a * 0.06f)); g.FillPath(&hb, &hp); }
+            // плитка с расширением файла; у живой загрузки — своя, со стрелкой
+            const REAL ic = S(30), ix = cell.X + S(8), iy = cell.Y + (rowH - ic) * 0.5f;
             if (r.live) DlTile(g, ix, iy, ic, false, t, a);
             else {
                 GraphicsPath ip;
-                Rounded(ip, ix, iy, ic, ic, S(8));
+                Rounded(ip, ix, iy, ic, ic, S(9));
                 SolidBrush ib(Gray(255, a * 0.08f));
                 g.FillPath(&ib, &ip);
                 std::wstring ext;
@@ -2056,27 +2379,27 @@ namespace {
                 if (ext.size() > 3) ext.resize(3);
                 static std::unique_ptr<Font> micro;
                 static float microFor = 0;
-                if (!micro || microFor != S(1)) { micro = std::make_unique<Font>(g_fonts.family.get(), S(8), FontStyleBold, UnitPixel); microFor = S(1); }
-                Text1(g, ext.empty() ? L"•" : ext, micro.get(), RectF(ix - S(2), iy, ic + S(4), ic), Gray(215, a), StringAlignmentCenter);
+                if (!micro || microFor != S(1)) { micro = std::make_unique<Font>(g_fonts.family.get(), S(8.5f), FontStyleBold, UnitPixel); microFor = S(1); }
+                Text1(g, ext.empty() ? L"•" : ext, micro.get(), RectF(ix - S(2), iy, ic + S(4), ic), Gray(255, a * 0.75f), StringAlignmentCenter);
             }
-            // справа круглые кнопки: у идущей — «в папке», у готовой — галочка, под мышкой «в папке» и «удалить»
-            const REAL bd = S(22), by = cell.Y + (rowH - bd) * 0.5f;
+            // справа значки без кругов: у идущей — «в папке», у готовой — галочка, под мышкой «в папке» и «удалить»
+            const REAL bd = S(28), by = cell.Y + (rowH - bd) * 0.5f;
             REAL right = cell.GetRight() - S(6);
-            auto roundBtn = [&](Glyphs::Id gid, int hid, bool danger) {
+            auto iconBtn = [&](Glyphs::Id gid, int hid, bool danger) {
                 const RectF br(right - bd, by, bd, bd);
-                SolidBrush bb(danger ? Rgb(226, 85, 79, a * (hover == hid ? 0.38f : 0.24f)) : Gray(255, a * (hover == hid ? 0.16f : 0.08f)));
-                g.FillEllipse(&bb, br);
-                GlyphGdi(g, gid, br.X + bd * 0.5f, br.Y + bd * 0.5f, S(12), Gray(235, a));
+                const bool on = hover == hid;
+                if (on || danger) { SolidBrush bb(danger ? Rgb(255, 92, 110, a * (on ? 0.32f : 0.2f)) : Gray(255, a * 0.1f)); g.FillEllipse(&bb, br); }
+                GlyphGdi(g, gid, br.X + bd * 0.5f, br.Y + bd * 0.5f, S(15), danger ? Rgb(255, 160, 170, a) : Gray(255, a * (on ? 1.0f : 0.6f)));
                 AddHit(hits, br, hid);
-                right -= bd + S(6);
+                right -= bd + S(4);
             };
-            if (r.live) roundBtn(Glyphs::Id::Folder, fid, false);
-            else if (hot) { roundBtn(Glyphs::Id::Trash, did, g_dl.Confirming(r.path)); roundBtn(Glyphs::Id::Folder, fid, false); }
-            else { GlyphGdi(g, Glyphs::Id::Check, right - bd * 0.5f, by + bd * 0.5f, S(14), Rgb(76, 207, 122, a)); right -= bd + S(6); }
-            const REAL tx = ix + ic + S(10), tw = std::max(S(20), right - tx - S(4));
+            if (r.live) iconBtn(Glyphs::Id::Folder, fid, false);
+            else if (hot) { iconBtn(Glyphs::Id::Trash, did, g_dl.Confirming(r.path)); iconBtn(Glyphs::Id::Folder, fid, false); }
+            else { GlyphGdi(g, Glyphs::Id::Check, right - bd * 0.5f, by + bd * 0.5f, S(15), Rgb(76, 207, 122, a)); right -= bd + S(4); }
+            const REAL tx = ix + ic + S(12), tw = std::max(S(20), right - tx - S(4));
             const std::wstring meta = !r.live && hot && g_dl.Confirming(r.path) ? Tw("Точно? Нажми ещё раз") : r.meta;
-            Text1(g, r.name, g_fonts.tiny.get(), RectF(tx, cell.Y + S(1), tw, S(17)), Gray(240, a));
-            Text1(g, meta, g_fonts.tiny.get(), RectF(tx, cell.Y + S(16), tw, S(14)), Gray(135, a));
+            Text1(g, r.name, g_fonts.rowName.get(), RectF(tx, cell.Y + S(3), tw, S(19)), Gray(255, a));
+            Text1(g, meta, g_fonts.rowMeta.get(), RectF(tx, cell.Y + S(21), tw, S(16)), Gray(255, a * 0.45f));
             if (r.live) DlBar(g, tx, tx + tw, cell.Y + rowH - S(4), *r.live, t, a, S(3));
             const REAL metaW = cell.GetRight() - right;
             AddHit(hits, RectF(cell.X, cell.Y, cell.Width - metaW, rowH), id);
@@ -2085,9 +2408,6 @@ namespace {
 
     // Значки устройств — тонкие линии (как в макетах), кружок-подложка со свечением; у Bluetooth — фиолетовая метка
     void DeviceGlyph(Graphics& g, const Toast& t, REAL cx, REAL cy, float a) {
-        SolidBrush halo(Rgb(140, 108, 255, a * 0.22f)), disc(Gray(255, a * 0.10f));
-        g.FillEllipse(&halo, cx - S(17), cy - S(17), S(34), S(34));
-        g.FillEllipse(&disc, cx - S(14), cy - S(14), S(28), S(28));
         RPen pen(Gray(250, a), S(1.6f));
         pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
         pen.SetLineJoin(LineJoinRound);
@@ -2142,13 +2462,14 @@ namespace {
     }
 
     void ToastIconDraw(Graphics& g, const Toast& t, REAL cx, REAL cy, float a) {
+        if (t.icon != kIconLayout) { SolidBrush disc(Gray(255, a * 0.08f)); g.FillEllipse(&disc, cx - S(15), cy - S(15), S(30), S(30)); } // «вырез»: значок в тихом круге 30
         switch (t.icon) {
         case kIconLayout: {
             GraphicsPath p;
             Rounded(p, cx - S(14), cy - S(9), S(28), S(18), S(6));
-            LinearGradientBrush b(PointF(cx - S(14), 0), PointF(cx + S(14), 0), Grad(0, a), Grad(1, a));
+            SolidBrush b(Gray(255, a * 0.14f));
             g.FillPath(&b, &p);
-            Text1(g, t.badge, g_fonts.tiny.get(), RectF(cx - S(14), cy - S(9), S(28), S(18)), Gray(255, a), StringAlignmentCenter);
+            Text1(g, t.badge, g_fonts.mTime.get(), RectF(cx - S(14), cy - S(9), S(28), S(18)), Gray(255, a), StringAlignmentCenter);
             break;
         }
         case kIconTomato: {
@@ -2166,7 +2487,7 @@ namespace {
             break;
         }
         case kIconSpeaker: case kIconHeadphones: case kIconHeadset: case kIconDisplay: case kIconUsb: DeviceGlyph(g, t, cx, cy, a); break;
-        default: TabIcon(g, kShelf, cx, cy, S(8), Grad(0.5f, a)); break;
+        default: TabIcon(g, kShelf, cx, cy, S(8), Gray(255, a * 0.9f)); break;
         }
     }
 
@@ -2174,8 +2495,8 @@ namespace {
         g_fonts.Ensure();
         static Bitmap probe(1, 1, PixelFormat32bppPARGB);
         Graphics g(&probe);
-        const REAL text = std::max(TextWidth(g, t.text, g_fonts.label.get()), t.sub.empty() ? 0 : TextWidth(g, t.sub, g_fonts.tiny.get()));
-        return std::clamp(text + S(t.sub.empty() ? 74 : 84), S(170), S(t.sub.empty() ? 380 : 440));
+        const REAL text = std::max(TextWidth(g, t.text, g_fonts.rowName.get()), t.sub.empty() ? 0 : TextWidth(g, t.sub, g_fonts.rowMeta.get()));
+        return std::clamp(text + S(78), S(170), S(420)); // «вырез»: значок 30 и поля 14/18
     }
 
     // вкладки спрятаны (её выбор): сверху тонкая полоска, наведёшь на неё — вкладки выезжают, островок чуть вырастает
@@ -2231,16 +2552,17 @@ namespace {
 
     float g_islBars[40] = {};
     // обложка: настоящая из Windows; нет — тихая плитка с нотой
-    void CoverTile(Graphics& g, REAL ax, REAL ay, REAL art, float a) {
+    void CoverTile(Graphics& g, REAL ax, REAL ay, REAL art, float a, REAL radius = 0) {
+        if (radius <= 0) radius = S(8);
         if (g_cover.bmp) for (int k = 3; k >= 1; --k) { // свет от обложки
             const REAL e = S(3) * k;
             GraphicsPath hp;
-            Rounded(hp, ax - e, ay - e + S(1), art + 2 * e, art + 2 * e, S(8) + e);
+            Rounded(hp, ax - e, ay - e + S(1), art + 2 * e, art + 2 * e, radius + e);
             SolidBrush hb(GlowColor(a * 0.09f / k));
             g.FillPath(&hb, &hp);
         }
         GraphicsPath p;
-        Rounded(p, ax, ay, art, art, S(8));
+        Rounded(p, ax, ay, art, art, radius);
         if (g_cover.bmp) {
             const GraphicsState st = g.Save();
             g.SetClip(&p, CombineModeIntersect);
@@ -2429,9 +2751,299 @@ namespace {
         AddHit(hits, RectF(vx - S(12), vy0 - S(8), S(24), vy1 - vy0 + S(16)), kVolume);
     }
 
+    // ---------------------------------------------------------------- «вырез»: панель с музыкой (его выбор 12.12, образец
+    // journal/samples/ostrovok-2026-12-12): шапка «● Сейчас играет» и время, обложка 84, название, волна песни,
+    // белые кнопки без кругов справа, по кнопке слов — строка песни снизу через тонкую линию
+    // строка песни внизу панели: звучащая — по буквам (неспетое белое .3), прошлая уезжает вверх, длинная — уменьшается и едет
+    void CutLyricRow(Graphics& g, const View& v, RectF area, float a, int hover, std::vector<Hit>* hits) {
+        std::lock_guard lock(g_lyrics.mutex);
+        const auto& L = g_lyrics.lines;
+        const auto status = [&](const char* ru) { Text1(g, Tw(ru), g_fonts.tiny.get(), area, Gray(255, a * 0.4f), StringAlignmentCenter); };
+        if (!v.track.present) return status("Включи музыку — здесь появятся слова");
+        if (g_lyrics.state <= 1) return status("Ищу текст песни…");
+        if (g_lyrics.offline && (g_lyrics.state == 4 || L.empty())) return status("Нет интернета — текст не найти");
+        if (g_lyrics.state == 4 || L.empty()) { // нигде нет — можно вставить слова, скопированные с любого сайта (простые или LRC)
+            const std::wstring msg = Tw("Текст не нашёлся"), btn = Tw("Вставить из буфера");
+            const REAL mw = TextWidth(g, msg, g_fonts.tiny.get()), bw = CutBtnW(g, btn), gap = S(10);
+            const REAL x = area.X + (area.Width - mw - gap - bw) * 0.5f, cy = area.Y + area.Height * 0.5f;
+            Text1(g, msg, g_fonts.tiny.get(), RectF(x, area.Y, mw + S(4), area.Height), Gray(255, a * 0.4f));
+            const RectF r(x + mw + gap, cy - S(13), bw, S(26));
+            CutTextBtn(g, r, btn, hover == kLyrPaste, a);
+            AddHit(hits, r, kLyrPaste);
+            return;
+        }
+        const Font* font = g_fonts.lyric.get();
+        const GraphicsState saved = g.Save();
+        g.SetClip(area, CombineModeIntersect);
+        const REAL cx = area.X + area.Width * 0.5f, cy = area.Y + area.Height * 0.5f, aw = area.Width;
+        if (g_lyrics.state != 2) { // текст без времени — строка примерно по месту в песне
+            const double k = v.track.duration > 1 ? std::clamp(v.position / v.track.duration, 0.0, 0.999) : 0.0;
+            size_t i = std::min(L.size() - 1, static_cast<size_t>(k * L.size()));
+            while (i + 1 < L.size() && L[i].text.empty()) ++i;
+            Text1(g, L[i].text, font, area, Gray(255, a * 0.85f), StringAlignmentCenter);
+            g.Restore(saved);
+            return;
+        }
+        const float scroll = g_lyricScroll;
+        const int nowLine = LyricIndex(v.position), last = static_cast<int>(L.size()) - 1;
+        for (int i = std::max(0, static_cast<int>(std::floor(scroll)) - 1); i <= std::min(last, static_cast<int>(std::ceil(scroll)) + 1); ++i) {
+            const float d = i - scroll, q = Clamp01(1.0f - std::fabs(d)), fade = a * (1.0f - g_breakT) * q * q * (3 - 2 * q); // уход и приход — мягкой кривой
+            if (fade <= 0.01f || L[i].text.empty()) continue;
+            const REAL tw = TextWidth(g, L[i].text, font), fit = std::clamp(aw / std::max(S(1), tw), 0.8f, 1.0f);
+            const double sung = i == nowLine ? SungChars(L, i, v.position + kLetterLead) : 0.0;
+            const REAL view = aw / fit, lw = std::max(view, tw + S(8));
+            float pan = 0;
+            if (lw > view) { // не влезла и уменьшенной — едет за подсветкой
+                const float f = Clamp01((LineFrac(L, i, v.position + kLetterLead) - 0.15f) / 0.7f);
+                pan = (lw - view) * (0.5f - f * f * (3 - 2 * f));
+            }
+            const GraphicsState ls = g.Save();
+            const float sink = 1.0f - 0.1f * std::min(1.0f, std::fabs(d)); // уходящая и приходящая чуть меньше — глубина
+            g.TranslateTransform(cx, cy + d * S(26));
+            g.ScaleTransform(fit * sink, fit * sink);
+            const RectF lr(-lw * 0.5f + pan, -S(13), lw, S(26));
+            if (i == nowLine) KaraokeLine(g, L[i].text, font, lr, sung, fade, 255, 0.3f);
+            else Text1(g, L[i].text, font, lr, Gray(255, fade * 0.3f), StringAlignmentCenter);
+            g.Restore(ls);
+        }
+        BreakNote(g, font, area, a * g_breakT);
+        g.Restore(saved);
+    }
+
+    // весь текст песни: звучащая строка по центру и подсвечена, спетые тише, края списка тают; колесо — листать
+    void CutLyricFull(Graphics& g, const View& v, RectF area, float a, int hover, std::vector<Hit>* hits) {
+        std::lock_guard lock(g_lyrics.mutex);
+        const auto& L = g_lyrics.lines;
+        if (L.empty() || g_lyrics.state < 2) return;
+        const Font* font = g_fonts.lyric.get();
+        const GraphicsState saved = g.Save();
+        g.SetClip(area, CombineModeIntersect);
+        const REAL cx = area.X + area.Width * 0.5f, cy = area.Y + area.Height * 0.5f, step = S(27), half = area.Height * 0.5f;
+        const int now = g_lyrics.state == 2 ? LyricIndex(v.position) : -1, last = static_cast<int>(L.size()) - 1;
+        const float c = g_lyrFullShown;
+        const int from = std::max(0, static_cast<int>(std::floor(c - half / step)) - 1), to = std::min(last, static_cast<int>(std::ceil(c + half / step)) + 1);
+        for (int i = from; i <= to; ++i) {
+            if (L[i].text.empty()) continue;
+            const REAL y = cy + (i - c) * step;
+            const float edge = Clamp01((half - std::fabs(y - cy)) / S(34)); // у краёв строки растворяются
+            const float fade = a * edge * edge * (3 - 2 * edge);
+            if (fade <= 0.01f) continue;
+            const REAL tw = TextWidth(g, L[i].text, font), fit = std::clamp((area.Width - S(16)) / std::max(S(1), tw), 0.72f, 1.0f);
+            const GraphicsState ls = g.Save();
+            g.TranslateTransform(cx, y);
+            g.ScaleTransform(fit, fit);
+            const REAL lw = std::max(area.Width / fit, tw + S(8));
+            const RectF lr(-lw * 0.5f, -S(13), lw, S(26));
+            const bool hot = hover == kLyrLine0 + i;
+            // спетые строки остаются подсвеченными целиком, звучащая заполняется, будущие — приглушены
+            if (i == now) KaraokeLine(g, L[i].text, font, lr, SungChars(L, i, v.position + kLetterLead), fade, 255, 0.3f);
+            else if (now >= 0 && i < now) KaraokeLine(g, L[i].text, font, lr, static_cast<double>(L[i].text.size()), fade * (hot ? 1.0f : 0.85f), 255, 0.3f);
+            else Text1(g, L[i].text, font, lr, Gray(255, fade * (hot ? 0.7f : 0.42f)), StringAlignmentCenter);
+            g.Restore(ls);
+            // щелчок по строке — перемотать на неё (только у текста с временем строк)
+            if (g_lyrics.state == 2 && fade > 0.3f && i < kLyrLineEnd - kLyrLine0) {
+                const RectF hit(area.X, std::max(area.Y, y - step * 0.5f), area.Width, step);
+                if (hit.GetBottom() <= area.GetBottom() + 1) AddHit(hits, hit, kLyrLine0 + i);
+            }
+        }
+        g.Restore(saved);
+    }
+
+    // шапка всех вкладок дока: точка (горит, когда что-то идёт) и название, справа вкладки значками и время
+    void CutHeader(Graphics& g, const View& v, REAL ox, float a, int hover, std::vector<Hit>* hits) {
+        const auto& t = v.track;
+        const REAL xl = ox + S(18), xr = ox + S(kCutW - 18), hy = S(12), hh = S(16), hc = hy + hh * 0.5f;
+        std::wstring label;
+        bool live = false;
+        switch (g_page) {
+        case kMusic: live = t.present && t.playing; label = Tw(live ? "Сейчас играет" : t.present ? "На паузе" : "Музыка"); break;
+        case kDownloads: {
+            int n = 0;
+            for (const auto& i : g_dl.active) if (!i.done) ++n;
+            live = n > 0;
+            label = Tw("Загрузки");
+            if (n > 1) label += L" · " + std::to_wstring(n);
+            break;
+        }
+        case kShelf: label = Tw("Удаление"); break;
+        case kStopwatch: live = g_sw.running; label = Tw("Секундомер"); break;
+        case kTimers: live = !v.timers.empty() && !v.timers[0].paused; label = Tw("Таймер"); break;
+        default: break;
+        }
+        if (live) { SolidBrush halo(GlowColor(a * 0.25f)); g.FillEllipse(&halo, xl - S(3), hc - S(6), S(12), S(12)); }
+        SolidBrush dot(live ? GlowColor(a) : Gray(255, a * 0.3f));
+        g.FillEllipse(&dot, xl, hc - S(3), S(6), S(6));
+        wchar_t clock[16];
+        swprintf(clock, 16, L"%02d:%02d", v.local.wHour, v.local.wMinute);
+        const REAL cw = TextWidth(g, clock, g_fonts.head.get());
+        Text1(g, clock, g_fonts.head.get(), RectF(xr - cw - S(4), hy - S(2), cw + S(4), hh + S(4)), Gray(255, a * 0.8f), StringAlignmentFar);
+        REAL tabsX = xr - cw - S(10);
+        static const Glyphs::Id kIcons[] = { Glyphs::Id::Music, Glyphs::Id::Download, Glyphs::Id::Trash, Glyphs::Id::Timer, Glyphs::Id::Bell };
+        int shown = 0;
+        for (int p : kDockOrder) if (g_pageOn[p]) ++shown;
+        REAL markTo = -1;
+        if (shown > 1) { // одна вкладка — переключать некуда
+            const REAL slot = S(24), gap = S(2);
+            tabsX -= shown * slot + (shown - 1) * gap;
+            REAL x = tabsX;
+            for (int i = 0; i < kDockCount; ++i) {
+                const int page = kDockOrder[i];
+                if (!g_pageOn[page]) continue;
+                const bool on = g_page == page, hot = hover == kTab + page;
+                const REAL ccx = x + slot * 0.5f;
+                BareIcon(g, ccx, hc, slot * 0.5f, hot, a);
+                GlyphGdi(g, kIcons[i], ccx, hc, S(14), Gray(255, a * (on ? 0.95f : hot ? 0.8f : 0.4f)));
+                if (on) markTo = ccx;
+                AddHit(hits, RectF(x, hc - slot * 0.5f, slot, slot), kTab + page);
+                x += slot + gap;
+            }
+        }
+        if (markTo >= 0) { // где ты — капля цвета обложки; при смене вкладки перетекает к новой и тянется на ходу
+            static float s_x = -1, s_t = 0;
+            const float dt = std::clamp(v.t - s_t, 0.0f, 0.05f);
+            s_t = v.t;
+            if (!hits || s_x < 0 || CalmMotion() || std::fabs(markTo - s_x) > S(200)) s_x = markTo;
+            else s_x += (markTo - s_x) * (1.0f - std::exp(-dt * 14.0f));
+            const REAL stretch = std::min(S(12), std::fabs(markTo - s_x) * 0.4f), mw = S(3) + stretch;
+            GraphicsPath mp;
+            Rounded(mp, s_x - mw * 0.5f, hc + S(9), mw, S(3), S(1.5f));
+            SolidBrush mark(GlowColor(a));
+            g.FillPath(&mark, &mp);
+        }
+        Text1(g, label, g_fonts.head.get(), RectF(xl + S(14), hy - S(2), std::max(S(10), tabsX - xl - S(24)), hh + S(4)), Gray(255, a * 0.5f));
+    }
+
+    // музыка: обложка 72 r16 · название, исполнитель, волна, время · кнопки, слова, громкость; строка песни — снизу
+    void MusicCut(Graphics& g, const View& v, RectF area, float a, int hover, std::vector<Hit>* hits) {
+        const auto& t = v.track;
+        const float dim = t.present ? 1.0f : 0.45f; // ничего не играет — кнопки тише
+        const REAL rowY = area.Y, rowC = rowY + area.Height * 0.5f, art = S(72), xl = area.X, xr = area.GetRight();
+        CoverTile(g, xl, rowY + (area.Height - art) * 0.5f, art, a, S(16));
+        const REAL vx = xr - S(8), lx = xr - S(38), nx = xr - S(70), px = xr - S(104), bx = xr - S(138);
+        const auto button = [&](int id, int kind, REAL cx, REAL size) {
+            const bool hot = hover == id, down = hot && g_pressed == id;
+            BareIcon(g, cx, rowC, size * 0.5f + S(6), hot, a);
+            CutIcon(g, kind, cx, rowC, size * (down ? 0.88f : 1.0f), Gray(255, a * dim * (hot ? 1.0f : 0.92f)));
+            AddHit(hits, RectF(cx - size * 0.5f - S(6), rowC - size * 0.5f - S(6), size + S(12), size + S(12)), id);
+        };
+        button(kPrev, 0, bx, S(16));
+        button(kPlay, t.playing ? 1 : 2, px, S(24));
+        button(kNext, 3, nx, S(16));
+        {
+            const bool on = g_lyricsOpen && g_optLyrics, hot = hover == kLyrics;
+            BareIcon(g, lx, rowC, S(13), hot, a);
+            GlyphGdi(g, Glyphs::Id::Lyrics, lx, rowC, S(16), on ? GlowColor(a) : Gray(255, a * (hot ? 0.9f : 0.55f)));
+            AddHit(hits, RectF(lx - S(13), rowC - S(13), S(26), S(26)), kLyrics);
+        }
+        { // громкость: тонкий белый столбик, ручка крупнее под мышью
+            const REAL vy0 = rowY + S(6), vy1 = rowY + area.Height - S(24);
+            g_volY0 = vy0; g_volY1 = vy1;
+            const float vol = g_volume < 0 ? 0.5f : g_volume;
+            const bool hot = hover == kVolume || g_pressed == kVolume;
+            RPen rail(Gray(255, a * 0.12f), S(3));
+            g.DrawLine(&rail, vx, vy0, vx, vy1);
+            const REAL ky = vy1 - (vy1 - vy0) * vol;
+            if (vol > 0.01f) { RPen fill(Gray(255, a * 0.9f), S(3)); g.DrawLine(&fill, vx, ky, vx, vy1); }
+            const REAL kr = hot ? S(5.5f) : S(4);
+            SolidBrush shadow(Rgb(0, 0, 0, a * 0.4f)), knob(Gray(255, a));
+            g.FillEllipse(&shadow, vx - kr, ky - kr + S(1), kr * 2, kr * 2);
+            g.FillEllipse(&knob, vx - kr, ky - kr, kr * 2, kr * 2);
+            GlyphGdi(g, Glyphs::Id::Sound, vx, vy1 + S(14), S(12), Gray(255, a * (hot ? 0.8f : 0.4f)));
+            AddHit(hits, RectF(vx - S(12), vy0 - S(8), S(24), vy1 - vy0 + S(16)), kVolume);
+        }
+
+        const REAL tx = xl + art + S(16), tw = bx - S(8) - S(12) - tx - (t.present && !t.title.empty() ? S(50) : 0);
+        if (t.present && !t.title.empty()) { // ♥ и ✕ — справа от названия
+            const char vote = g_votes.Get(SongKey(t));
+            const REAL hx = tx + tw + S(14), dx = hx + S(26), hy = rowY + S(11);
+            const bool hotL = hover == kLike, hotD = hover == kDislike;
+            BareIcon(g, hx, hy, S(12), hotL, a);
+            GlyphGdi(g, Glyphs::Id::Heart, hx, hy, S(15), vote == 'L' ? GlowColor(a) : Gray(255, a * (hotL ? 0.9f : 0.45f)));
+            AddHit(hits, RectF(hx - S(12), hy - S(12), S(24), S(24)), kLike);
+            BareIcon(g, dx, hy, S(12), hotD, a);
+            GlyphGdi(g, Glyphs::Id::Close, dx, hy, S(12), vote == 'D' ? Rgb(255, 120, 120, a) : Gray(255, a * (hotD ? 0.9f : 0.45f)));
+            AddHit(hits, RectF(dx - S(12), hy - S(12), S(24), S(24)), kDislike);
+        }
+        const std::wstring title = t.present && !t.title.empty() ? Text::ToWide(t.title) : Tw("Ничего не играет");
+        const std::wstring who = t.present ? Text::ToWide(t.artist.empty() ? t.app : t.artist) : Tw("включи музыку в любом плеере");
+        Text1(g, title, g_fonts.mTitle.get(), RectF(tx, rowY - S(1), tw, S(24)), Gray(255, a));
+        Text1(g, who, g_fonts.mArtist.get(), RectF(tx, rowY + S(21), tw, S(17)), Gray(255, a * 0.5f));
+
+        // волна песни: сыгранное — цветом обложки, остальное белое .18; форма — громкость этих мест (ещё не звучали — своя у каждой песни)
+        static float s_last = 0, s_pulse = 0;
+        const float dt = std::clamp(v.t - s_last, 0.0f, 0.05f);
+        s_last = v.t;
+        float live[16] = {};
+        if (hits) AudioBands::Want(t.playing); // снимки для настроек звук не будят
+        const bool heard = hits && t.playing && AudioBands::Spectrum(live, 16, dt, 1);
+        float mean = 0;
+        for (float l : live) mean += l;
+        mean /= 16;
+        if (heard) g_energy += (std::clamp(mean * 1.8f, 0.0f, 1.0f) - g_energy) * (1.0f - std::exp(-dt / 6.0f));
+        s_pulse += ((heard ? Clamp01(mean * 2.0f) : 0.0f) - s_pulse) * (1.0f - std::exp(-dt * 12.0f));
+        const bool timed = t.present && t.duration > 1;
+        const float pk = timed ? static_cast<float>(std::clamp(v.position / t.duration, 0.0, 1.0)) : 0.0f;
+        float lv[TrackWave::kSlots];
+        TrackWave::Levels(t, lv);
+        unsigned seed = 0;
+        for (char c : t.title) seed = seed * 31 + static_cast<unsigned char>(c);
+        const float ph = (seed % 628) / 100.0f;
+        const REAL wy0 = rowY + S(44), wh = S(20), wmid = wy0 + wh * 0.5f, step = S(4.5f), bw = S(2.5f);
+        const int n = std::max(8, static_cast<int>((tw + step - bw) / step));
+        const REAL used = (n - 1) * step + bw;
+        const int head = timed ? std::min(n - 1, static_cast<int>(pk * n)) : -1;
+        const Color gc = GlowColor(1.0f);
+        for (int i = 0; i < n; ++i) {
+            const float u = (i + 0.5f) / n, l = lv[std::min(TrackWave::kSlots - 1, static_cast<int>(u * TrackWave::kSlots))];
+            const float shape = l >= 0 ? Clamp01(l) : Clamp01(std::fabs(std::sin(i * 0.7f + ph) * 14 + std::sin(i * 0.23f + ph * 1.7f) * 8) / 21.0f);
+            REAL hh = S(4) + S(16) * shape;
+            if (i == head) hh = std::min(wh, hh * (0.9f + 0.45f * s_pulse)); // где играет сейчас — дышит звуком
+            const bool played = timed && u <= pk;
+            GraphicsPath bp;
+            Rounded(bp, tx + i * step, wmid - hh * 0.5f, bw, hh, bw * 0.5f);
+            SolidBrush bb(played ? WithA(gc, a) : Gray(255, a * 0.18f * dim));
+            g.FillPath(&bb, &bp);
+        }
+        if (timed) {
+            Text1(g, Clock2(v.position), g_fonts.mTime.get(), RectF(tx, rowY + S(66), S(60), S(15)), Gray(255, a * 0.4f));
+            Text1(g, Clock2(t.duration), g_fonts.mTime.get(), RectF(tx + used - S(60), rowY + S(66), S(60), S(15)), Gray(255, a * 0.4f), StringAlignmentFar);
+            g_seekX0 = tx; g_seekX1 = tx + used; g_seekDur = t.duration;
+            AddHit(hits, RectF(tx - S(2), wy0 - S(2), used + S(4), wh + S(4)), kSeek); // перемотка — щелчком по волне
+        }
+
+        // строка песни — через линию .07, появляется вместе с подрастающей панелью
+        const float e = g_lyrT * g_lyrT * (3 - 2 * g_lyrT);
+        if (e > 0.01f) {
+            const REAL sy = area.GetBottom() + S(12);
+            Pen sep(Gray(255, a * e * 0.07f), S(1));
+            g.DrawLine(&sep, xl, sy, xr, sy);
+            const float f = g_lyrFullT * g_lyrFullT * (3 - 2 * g_lyrFullT);
+            const RectF row(xl, sy + S(5), xr - xl, S(30)), full(xl, sy + S(5), xr - xl, S(30) + S(kCutLyrFullH) * f);
+            bool canFull;
+            { std::lock_guard lock(g_lyrics.mutex); canFull = g_lyrics.state >= 2 && !g_lyrics.lines.empty(); }
+            if (canFull) { // щелчок по словам — весь текст; ещё раз — обратно одна строка
+                AddHit(hits, full, kLyrFull);
+                const REAL ax = xr - S(6), ay = row.Y + row.Height * 0.5f, k = S(3.5f) * (1.0f - 2.0f * f); // стрелка вниз → вверх
+                Pen chev(Gray(255, a * e * (hover == kLyrFull ? 0.7f : 0.3f)), S(1.6f));
+                chev.SetStartCap(LineCapRound); chev.SetEndCap(LineCapRound);
+                const PointF pts[3] = { PointF(ax - S(4), ay - k * 0.5f), PointF(ax, ay + k * 0.5f), PointF(ax + S(4), ay - k * 0.5f) };
+                g.DrawLines(&chev, pts, 3);
+            }
+            if (f < 0.99f) CutLyricRow(g, v, RectF(xl + S(14), row.Y, xr - xl - S(28), row.Height), a * e * (1.0f - f), hover, hits);
+            if (f > 0.01f) CutLyricFull(g, v, RectF(xl, full.Y, xr - xl - S(16), full.Height), a * e * f, hover, f > 0.9f ? hits : nullptr);
+        }
+    }
+
     float g_tabsT = 0.0f;
     constexpr float kTabsRoom = 17; // на столько ниже панель без вкладок
-    float PanelH() { return kPanel2H; } // одна высота на всех вкладках (его просьба: при переходах островок не растёт)
+    float PanelH() { // остальные вкладки — одна высота; у музыки («вырез») своя, строка песни плавно добавляет снизу
+        if (g_page == kMusic) {
+            const float e = g_lyrT * g_lyrT * (3 - 2 * g_lyrT), f = g_lyrFullT * g_lyrFullT * (3 - 2 * g_lyrFullT);
+            return kCutH + (kCutLyrH + kCutLyrFullH * f) * e;
+        }
+        if (CutPage(g_page)) return kCutH;
+        return kPanel2H;
+    } // одна высота на всех вкладках (его просьба: при переходах островок не растёт)
 
     void Draw(Surface& s, const View& v, int hover, bool dragOver, std::vector<Hit>* hits) {
         if (hits) hits->clear();
@@ -2455,6 +3067,7 @@ namespace {
         static bool s_oursFront = true;
         static ULONGLONG s_sampleAt = 0;
         constexpr bool kLiveIsland = false; // цвет окна впереди и анимация внутри — выключены по его просьбе (прежний островок в цвет приложения)
+#ifdef _WIN32 // цвет под островком: в Wayland пиксели экрана чужим программам не видны
         if (kLiveIsland && GetTickCount64() > s_sampleAt) {
             s_sampleAt = GetTickCount64() + 250;
             DWORD pid = 0;
@@ -2487,6 +3100,7 @@ namespace {
                 if (n) for (int i = 0; i < 3; ++i) s_target[i] = acc[i] / n;
             }
         }
+#endif
         if (kLiveIsland && !s_oursFront) {
             for (int i = 0; i < 3; ++i) s_win[i] = s_win[i] < 0 ? s_target[i] : s_win[i] + (s_target[i] - s_win[i]) * 0.12f; // плавный переход
             const float lum = (0.3f * s_win[0] + 0.55f * s_win[1] + 0.15f * s_win[2]) / 255.0f;
@@ -2500,7 +3114,16 @@ namespace {
         static Mode s_lastMode = Mode::Idle;
         static float s_modeAt = -10.0f;
         if (hits && v.mode != s_lastMode) { s_lastMode = v.mode; s_modeAt = v.t; }
-        const float swapE = hits ? Ease(Clamp01((v.t - s_modeAt) / 0.25f)) : 1.0f;
+        const float swapE0 = hits ? Ease(Clamp01((v.t - s_modeAt) / 0.25f)) : 1.0f;
+        // «вырез»: сворачивается — содержимое тает за 0,12 с и уходит вверх, в край экрана, раньше плашки
+        static bool s_wasClosing = false;
+        static float s_closeAt = 0;
+        if (hits && v.closing && !s_wasClosing) s_closeAt = v.t;
+        if (hits) s_wasClosing = v.closing;
+        const float closeE = hits && v.closing ? 1.0f - Ease(Clamp01((v.t - s_closeAt) / 0.12f)) : 1.0f;
+        const bool calm = CalmMotion();
+        const float swapE = swapE0 * closeE;
+        const float panelT = hits ? v.t - s_modeAt : 10.0f; // сколько панель уже раскрыта — содержимое входит каскадом
         // содержимое проявляется, когда плашка уже выдвинулась
         // содержимое проявляется, когда панель почти раскрылась; пороги — от её размера (было 80/260 от прежних 112×425 — после уменьшения панель оставалась на 44 % видимости)
         const float k = (panel ? Clamp01((h - S(kPanel2H * 0.55f)) / S(kPanel2H * 0.4f)) * Clamp01((w - S(200)) / S(110)) : Clamp01((h - S(26)) / S(14))) * swapE;
@@ -2521,6 +3144,25 @@ namespace {
         }
         SolidBrush black(Gray(0, 1.0f)); // цвет островка — фон приложения
         g.FillPath(&black, &path);
+        if (hits && !calm && !v.closing && g_edge == 0 && !g_float && (panel || v.mode == Mode::Toast || v.mode == Mode::Download) && panelT < 0.8f) {
+            // вау при раскрытии: по низу из середины расходится свет (цвет обложки, у загрузки — акцент) и гаснет за 0,8 с
+            const float f = panelT / 0.8f, al = Clamp01(f * 5.0f) * (1.0f - f) * (1.0f - f);
+            const Color gc = v.mode == Mode::Download ? AccLight(1.0f) : GlowColor(1.0f);
+            const REAL inset = std::min(S(40), w * 0.2f), half = (w * 0.5f - inset) * Ease(Clamp01(f * 2.2f)), y = h - S(2);
+            if (half > S(2) && al > 0.01f) {
+                const auto strip = [&](REAL y0, REAL hh, float a) {
+                    const REAL fade = half * 0.45f;
+                    LinearGradientBrush l(PointF(cx - half - 1, 0), PointF(cx - half + fade, 0), WithA(gc, 0), WithA(gc, a));
+                    g.FillRectangle(&l, cx - half, y0, fade, hh);
+                    SolidBrush m(WithA(gc, a));
+                    g.FillRectangle(&m, cx - half + fade, y0, 2 * (half - fade), hh);
+                    LinearGradientBrush r(PointF(cx + half - fade, 0), PointF(cx + half + 1, 0), WithA(gc, a), WithA(gc, 0));
+                    g.FillRectangle(&r, cx + half - fade, y0, fade, hh);
+                };
+                for (int i = 3; i >= 1; --i) strip(y - S(2.5f) * i + S(1), S(5) * i, al * 0.12f / i);
+                strip(y, S(2), al * 0.9f);
+            }
+        }
         if (false && AuroraIsland()) { // (выключено в минимализме) в активных состояниях (слушает, говорит, музыка) — статичное мягкое свечение внутри: фиолет слева, синий справа
             const bool music = panel && g_page == kMusic && v.track.playing;
             const float on = (voice || music) ? Clamp01((h - S(30)) / S(20)) : 0.0f;
@@ -2543,7 +3185,8 @@ namespace {
             g.DrawPath(&edge, &path);
         }
         if (voice) AddHit(hits, RectF(x0, 0, w, h), kVoice);
-        if (swapE < 1.0f && v.mode != Mode::Download) g.TranslateTransform(0, (1.0f - swapE) * S(6)); // всплывашки загрузок рисует своя часть — их не трогаем
+        if (!calm && swapE < 1.0f && v.mode != Mode::Download) // новое содержимое спускается из края экрана, уходящее — уезжает в него (всплывашки загрузок рисует своя часть)
+            g.TranslateTransform(0, -((1.0f - swapE0) + (1.0f - closeE)) * S(6) * (g_edge == 1 ? -1.0f : 1.0f));
 
         if (v.mode == Mode::Idle || (v.mode == Mode::Hidden && h > S(12))) { // маленькая чёлка: часы (или секундомер / помодоро) и волна музыки
             const float a = Clamp01((h - S(20)) / S(12)) * swapE;
@@ -2591,7 +3234,7 @@ namespace {
                 if (la > 0.01f) { // строки песни: звучащая — по центру, прошлая уезжает вверх и тает, новая выплывает снизу
                     std::lock_guard lock(g_lyrics.mutex);
                     const auto& L = g_lyrics.lines;
-                    const REAL left = x0 + (v.eyes || v.cover ? S(44) : S(14)), right = x1 - (v.devShown ? S(kDevW) : 0) - S(14) - (g_layIso.empty() ? 0 : S(kLayW)), aw = right - left;
+                    const REAL left = x0 + (v.eyes || v.cover ? S(44) : S(14)), right = x1 - (v.devShown ? S(kDevW) : 0) - S(14) - (g_layIso.empty() ? 0 : S(kLayW)) - (v.wave ? S(kWaveW) : 0), aw = right - left;
                     const GraphicsState st = g.Save();
                     g.SetClip(RectF(left, 0, aw, h), CombineModeIntersect);
                     const float scroll = g_lyricScroll;
@@ -2599,12 +3242,21 @@ namespace {
                     for (int i = std::max(0, static_cast<int>(std::floor(scroll)) - 1); i <= std::min(static_cast<int>(L.size()) - 1, static_cast<int>(std::ceil(scroll)) + 1); ++i) {
                         const float d = i - scroll, fade = a * la * (1.0f - g_breakT) * Clamp01(1.0f - std::fabs(d) * 1.25f);
                         if (fade <= 0.01f || L[i].text.empty()) continue;
-                        const REAL tw = TextWidth(g, L[i].text, g_fonts.idleLyric.get()), fit = std::clamp(aw / std::max(S(1), tw), 0.72f, 1.0f);
+                        const REAL tw = TextWidth(g, L[i].text, g_fonts.idleLyric.get()), fit = std::clamp(aw / std::max(S(1), tw), 0.8f, 1.0f);
+                        if (i == nowLine) { g_idleMeasured = L[i].text; g_idleNeedW = (tw + (left - x0) + S(24)) / S(1); } // эквалайзер, устройство и раскладка — сверху, в ширине островка
+                        const double sung = i == nowLine ? SungChars(L, i, v.position + kLetterLead) : 0.0;
+                        // не влезла даже уменьшенной — строка целиком, без «…», и плавно едет за подсветкой
+                        const REAL view = aw / fit, lw = std::max(view, tw + S(8));
+                        float pan = 0;
+                        if (lw > view) {
+                            const float f = Clamp01((LineFrac(L, i, v.position + kLetterLead) - 0.15f) / 0.7f);
+                            pan = (lw - view) * (0.5f - f * f * (3 - 2 * f));
+                        }
                         const GraphicsState ls = g.Save();
                         g.TranslateTransform(left + aw * 0.5f, h * 0.5f + d * S(22));
                         g.ScaleTransform(fit, fit);
-                        const RectF lr(-aw / fit * 0.5f, -S(12), aw / fit, S(24));
-                        if (i == nowLine) KaraokeLine(g, L[i].text, g_fonts.idleLyric.get(), lr, SungChars(L, i, v.position + kLetterLead), fade, 150, 0.8f);
+                        const RectF lr(-lw * 0.5f + pan, -S(12), lw, S(24));
+                        if (i == nowLine) KaraokeLine(g, L[i].text, g_fonts.idleLyric.get(), lr, sung, fade, 255, 0.35f);
                         else Text1(g, L[i].text, g_fonts.idleLyric.get(), lr, Gray(245, fade), StringAlignmentCenter);
                         g.Restore(ls);
                     }
@@ -2612,8 +3264,34 @@ namespace {
                     g.Restore(st);
                 }
             }
-            if (v.eyes && a > 0) Eyes(g, v, x0 + S(22), h * 0.5f, a);
-            if (v.cover && a > 0) CoverTile(g, x0 + S(12), h * 0.5f - S(11), S(22), a);
+            if (v.eyes && !v.cover && a > 0) Eyes(g, v, x0 + S(22), h * 0.5f, a);
+            if (v.cover && a > 0) CoverTile(g, x0 + S(12), h * 0.5f - S(11), S(22), a, S(6));
+            if ((v.cover || v.wave) && a > 0) { // «вырез»: музыка светится — полоса цвета обложки по низу, тает к краям, дышит громкостью
+                const float e = v.bandsLive ? Clamp01((v.bands[0] + v.bands[1] + v.bands[2] + v.bands[3]) * 0.3f) : 0.35f + 0.1f * std::sin(v.t * 2.0f);
+                const Color gc = GlowColor(1.0f);
+                const REAL sx0 = x0 + S(18), sx1 = x1 - S(18), sy = h - S(2), fadeW = std::min(S(40), (sx1 - sx0) * 0.25f);
+                const auto strip = [&](REAL y0, REAL hh, float al) {
+                    if (sx1 - sx0 < fadeW * 2 + 1) return;
+                    LinearGradientBrush l(PointF(sx0 - 1, 0), PointF(sx0 + fadeW, 0), WithA(gc, 0), WithA(gc, al));
+                    g.FillRectangle(&l, sx0, y0, fadeW, hh);
+                    SolidBrush mid(WithA(gc, al));
+                    g.FillRectangle(&mid, sx0 + fadeW, y0, sx1 - sx0 - 2 * fadeW, hh);
+                    LinearGradientBrush r(PointF(sx1 - fadeW, 0), PointF(sx1 + 1, 0), WithA(gc, al), WithA(gc, 0));
+                    g.FillRectangle(&r, sx1 - fadeW, y0, fadeW, hh);
+                };
+                for (int k = 3; k >= 1; --k) strip(sy - S(2.5f) * k + S(1), S(5) * k, a * (0.05f + 0.06f * e) / k); // мягкий ореол
+                strip(sy, S(2), a * (0.7f + 0.3f * e));
+            }
+            if (v.wave && a > 0) { // эквалайзер: 4 палочки цвета обложки — бас … высокие
+                const REAL bw = S(2.5f), gap = S(2), ex = x1 - (v.devShown ? S(kDevW) : 0) - (g_layIso.empty() ? 0 : S(kLayW)) - S(14) - (4 * bw + 3 * gap);
+                const Color gc = GlowColor(a);
+                for (int i = 0; i < 4; ++i) {
+                    const float lv = v.bandsLive ? Clamp01(v.bands[i]) : 0.25f + 0.2f * std::sin(v.t * (3.0f + i) + i * 1.7f);
+                    const REAL bh = S(3) + S(11) * lv;
+                    GraphicsPath bp; Rounded(bp, ex + i * (bw + gap), h * 0.5f - bh * 0.5f, bw, bh, bw * 0.5f);
+                    SolidBrush b(gc); g.FillPath(&b, &bp);
+                }
+            }
             if (v.devShown && a > 0) { // где играет звук; под значком — заряд: красный ≤20 %, жёлтый ≤50 %, зелёный выше
                 const REAL dx = x1 - S(kDevW) * 0.5f - S(8), dy = h * 0.5f - (v.dev.battery >= 0 ? S(3) : 0);
                 const auto K = v.dev.kind;
@@ -2648,27 +3326,25 @@ namespace {
             return;
         }
         if (v.mode == Mode::Download) { DownloadPopup(g, x0, w, h, v.t, hover, hits); return; }
-        if (v.mode == Mode::Toast) {
+        if (v.mode == Mode::Toast) { // «вырез»: значок в круге 30, жирная строка 13 px, под ней — тише
             const float a = Clamp01((h - S(30)) / S(12)) * swapE;
+            const REAL icx = x0 + S(14) + S(15), tx = icx + S(15) + S(12), tw = std::max(S(20), x1 - S(18) - tx);
+            ToastIconDraw(g, g_toast, icx, mid, a);
             if (!g_toast.sub.empty()) { // две строки: что подключено — ярко, где звук — тише
-                ToastIconDraw(g, g_toast, x0 + S(34), mid, a);
-                Text1(g, g_toast.text, g_fonts.label.get(), RectF(x0 + S(60), mid - S(19), w - S(74), S(20)), Gray(250, a));
-                Text1(g, g_toast.sub, g_fonts.tiny.get(), RectF(x0 + S(60), mid + S(1), w - S(74), S(18)), Gray(165, a));
-            } else {
-                ToastIconDraw(g, g_toast, x0 + S(30), mid, a);
-                Text1(g, g_toast.text, g_fonts.label.get(), RectF(x0 + S(52), 0, w - S(66), h), Gray(245, a));
-            }
+                Text1(g, g_toast.text, g_fonts.rowName.get(), RectF(tx, mid - S(18), tw, S(18)), Gray(255, a));
+                Text1(g, g_toast.sub, g_fonts.rowMeta.get(), RectF(tx, mid + S(1), tw, S(16)), Gray(255, a * 0.5f));
+            } else Text1(g, g_toast.text, g_fonts.rowName.get(), RectF(tx, 0, tw, h), Gray(255, a));
             return;
         }
         if (k <= 0) return;
 
         if (panel) {
-            const float pa = k * Ease(g_pageT);
+            float pa = k * Ease(g_pageT);
             const ULONGLONG now = GetTickCount64();
             const bool music = g_page == kMusic;
             g.SetClip(&path);
             { // акрил: из левого верхнего угла — цвет обложки; бодрый трек ярче и теплее, тихий — темнее
-                const float want = music && v.track.playing && g_cover.hasTint ? 1.0f : 0.0f;
+                const float want = 0.0f; // «вырез»: панель — чистый чёрный (подкраска обложкой гаснет)
                 g_tintShown += (want - g_tintShown) * 0.06f;
                 if (g_tintShown > 0.01f) {
                     const float strength = k * g_tintShown * (0.16f + 0.22f * g_energy);
@@ -2677,12 +3353,33 @@ namespace {
                     if (g_energy < 0.45f) { SolidBrush dim(Rgb(8, 10, 18, k * g_tintShown * (0.45f - g_energy) * 0.5f)); g.FillRectangle(&dim, x0, 0.0f, w, h); }
                 }
                 LinearGradientBrush shine(PointF(0, 0), PointF(0, h * 0.4f), Rgb(255, 255, 255, k * 0.04f), Rgb(255, 255, 255, 0)); // блик сверху, как у акрила
-                g.FillRectangle(&shine, x0, 0.0f, w, h * 0.4f);
+                if (!music) g.FillRectangle(&shine, x0, 0.0f, w, h * 0.4f);
             }
             if (!g_flash.empty() && now < g_flashUntil) // короткие сообщения («текст песни не найден»)
                 Text1(g, g_flash, g_fonts.tiny.get(), RectF(x0 + S(24), h - S(18), w - S(48), S(16)), Gray(200, k), StringAlignmentCenter);
             // блоки в порядке из настроек, от середины островка
             const REAL slide = (1.0f - Ease(g_pageT)) * S(16) * g_pageDir; // по вертикали: дальше по списку — снизу вверх
+            if (CutPage(g_page)) { // «вырез»: общая шапка не уезжает при смене вкладки, ездит только содержимое
+                const REAL ox = cx - S(kCutW) * 0.5f;
+                // раскрытие каскадом: сначала шапка, следом содержимое спускается на 8 px; смена вкладки — въезд сбоку, со стороны значка
+                const float eHead = Ease(Clamp01((panelT - 0.05f) / 0.22f)), eBody = Ease(Clamp01((panelT - 0.13f) / 0.3f));
+                const float headA = k * eHead;
+                pa *= eBody;
+                const REAL dropY = calm ? 0.0f : (1.0f - eBody) * -S(8), slideX = calm ? 0.0f : (1.0f - Ease(g_pageT)) * S(28) * g_pageDir;
+                CutHeader(g, v, ox, headA, hover, hits);
+                g.SetClip(RectF(ox, S(34), S(kCutW), std::max(S(1), h - S(34))), CombineModeIntersect);
+                const RectF content(ox + S(18) + slideX, dropY + S(40), S(kCutW - 36), S(82));
+                switch (g_page) {
+                case kMusic: MusicCut(g, v, content, pa, hover, hits); break;
+                case kShelf: ShelfPage(g, content, pa, hover, dragOver, hits); break;
+                case kStopwatch: StopwatchPage(g, content, pa, hover, hits); break;
+                case kDownloads: DownloadsPage(g, content, v.t, pa, hover, hits); break;
+                case kTimers: TimersPage(g, v.timers, content, pa, hover, hits); break;
+                default: break;
+                }
+                g.ResetClip();
+                return;
+            }
             REAL x = cx - S(PanelWFor(g_page)) * 0.5f + S(kPad2);
             const REAL top = S(12), bottom = h - S(12);
             int prev = -1;
@@ -2771,14 +3468,14 @@ namespace {
             }
             Text1(g, Tw("Думаю…"), g_fonts.label.get(), RectF(x0 + S(80), 0, x1 - x0 - S(96), h), Gray(190, k * 0.85f));
         } else if (v.mode == Mode::Speaking) {
-            for (int i = 0; i < 4; ++i) { // маленький эквалайзер от «рта» голоса
+            // только эквалайзер от «рта» голоса, по центру; текст ответа в островке не показываем (его просьба)
+            for (int i = 0; i < 5; ++i) {
                 const float lv = Clamp01(v.mouth * (0.7f + 0.3f * std::sin(v.t * 11.0f + i * 1.7f)) + 0.12f);
                 const REAL a = S(2) + S(10) * lv;
-                RPen pen(Grad(i / 3.0f, k), S(3));
-                const REAL x = x0 + S(22) + i * S(7);
+                RPen pen(Grad(i / 4.0f, k), S(3));
+                const REAL x = (x0 + x1) * 0.5f + (i - 2) * S(8);
                 g.DrawLine(&pen, x, mid - a, x, mid + a);
             }
-            Text1(g, v.text, g_fonts.text.get(), RectF(x0 + S(58), S(8), x1 - x0 - S(78), h - S(16)), Gray(245, k * 0.92f), StringAlignmentNear, true);
         }
     }
 
@@ -2796,10 +3493,15 @@ namespace {
     }
 
     void SavePng(Surface& s, const std::string& path) {
+#ifdef _WIN32
         CLSID png;
         CLSIDFromString(L"{557CF406-1A04-11D3-9A73-0000F81EF32E}", &png);
         Bitmap bitmap(s.width, s.height, s.width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(s.bits));
         bitmap.Save(Text::ToWide(path).c_str(), &png);
+#else
+        Bitmap bitmap(s.width, s.height, s.width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(s.bits));
+        bitmap.Q().save(QString::fromStdString(path));
+#endif
     }
 
     // кадр для настроек: островок в нужном состоянии у верхнего края, обрезан по видимой части
@@ -2870,7 +3572,7 @@ namespace {
             v.mode = mode; v.w = S(w); v.h = h;
             if (mode == Mode::Panel) { v.w = S(PanelWFor(page)); v.h = S(PanelH()); } // новая раскладка: размер — по блокам
             Draw(s, v, hover, drag, nullptr);
-            SavePng(s, folder + "\\notch_" + name + ".png");
+            SavePng(s, folder + Text::ToUtf8(Os::kSepStr) + "notch_" + name + ".png");
             g_page = savedPage;
         };
         shot(Mode::Idle, kIdleW, S(kIdleH), 0, false, 0, "idle");
@@ -2942,7 +3644,7 @@ namespace {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         AddToShelf(exe);
-        AddToShelf(Text::ToWide(folder + "\\notch_music.png"));
+        AddToShelf(Text::ToWide(folder) + Os::kSepStr + L"notch_music.png");
         AddToShelf(Text::ToWide(folder));
         for (auto& it : g_shelf) it.thumb = LoadThumb(it.path, static_cast<int>(S(48)));
         shot(Mode::Panel, kPanelW, S(kPanelH), kShelf, false, kItem + 1, "shelf_files");
@@ -3011,6 +3713,7 @@ namespace {
     // ---------------------------------------------------------------- окно и цикл
     std::atomic<bool> g_optionsDirty{ true };
 }
+void Notch::MouseMode(bool on) { g_mouseMode = on; g_mouseModeDirty = true; }
 void Notch::Reload() { g_optionsDirty = true; } // настройки поменялись — островок перечитает их в следующем кадре
 namespace {
 
@@ -3023,12 +3726,42 @@ namespace {
         if (id == kArrowL || id == kArrowR) { Turn(id == kArrowL ? -1 : 1); return; }
         if (id >= kTab && id < kTab + kPageCount) { SetPage(id - kTab); return; }
         if (id == kGear) { IslandSettings::Open(); return; } // все настройки островка — в отдельном окне
+        if (id == kLike || id == kDislike) {
+            const MediaNow::Track t = MediaNow::Snapshot();
+            if (!t.present || t.title.empty()) return;
+            const char now = g_votes.Toggle(SongKey(t), id == kLike ? 'L' : 'D');
+            if (now == 'L') Flash("Добавила в любимые");
+            else if (now == 'D') { Flash("Больше не попадётся — пропускаю"); MediaNow::Control(MediaNow::Action::Next); }
+            else Flash("Оценку сняла");
+            return;
+        }
+        if (id == kLyrFull) { g_lyrFull = !g_lyrFull; g_lyrFullTouch = 0; return; }
+        if (id >= kLyrLine0 && id < kLyrLineEnd) { // перемотка на строку из полного текста
+            double at = -1;
+            {
+                std::lock_guard lock(g_lyrics.mutex);
+                const size_t i = static_cast<size_t>(id - kLyrLine0);
+                if (g_lyrics.state == 2 && i < g_lyrics.lines.size()) at = g_lyrics.lines[i].at;
+            }
+            if (at >= 0) { MediaNow::SeekTo(std::max(0.0, at - 0.05)); g_lyrFullTouch = 0; }
+            return;
+        }
+        if (id == kLyrPaste) { // слова из буфера — для этой песни навсегда
+            const MediaNow::Track t = MediaNow::Snapshot();
+            if (!t.present || t.title.empty()) return;
+            Lyrics::Result r = Lyrics::SaveManual(t.title, t.artist, Pc::Clipboard());
+            if (r.lines.empty()) { Flash("Скопируй слова песни и нажми ещё раз"); return; }
+            std::lock_guard lock(g_lyrics.mutex);
+            if (g_lyrics.key != t.title + "|" + t.artist) return;
+            TakeLyrics(std::move(r), t.duration);
+            return;
+        }
         if (id == kLyrics) {
             if (!g_optLyrics) { // включаем по нажатию: сама попросила
                 Config::SetValue("overlay", "notch_lyrics", "1");
                 g_optLyrics = true;
                 g_lyricsOpen = true;
-                Flash("Слова песен ищутся на lrclib.net, NetEase и lyrics.ovh, песня сверяется с Deezer, iTunes и MusicBrainz");
+                Flash("Слова песен ищутся на lrclib.net, NetEase, Genius и lyrics.ovh, песня сверяется с Deezer, iTunes и MusicBrainz");
             } else g_lyricsOpen = !(g_lyricsOpen && g_page == kMusic);
             SetPage(kMusic);
             return;
@@ -3119,6 +3852,7 @@ namespace {
         }
     }
 
+#ifdef _WIN32
     void CopyItem(size_t i) {
         if (i >= g_shelf.size()) return;
         if (IDataObject* data = FileData(g_shelf[i].path)) {
@@ -3140,6 +3874,23 @@ namespace {
             SaveShelf();
         }
     }
+#else
+    void CopyItem(size_t i) {
+        if (i >= g_shelf.size()) return;
+        ShimCopyFiles({ g_shelf[i].path });
+        Flash("Скопировано — вставь куда нужно");
+    }
+
+    HWND g_hwnd = nullptr;
+    void DragOut(size_t i) { // тащим файл с полки в Dolphin, мессенджер, браузер…
+        if (i >= g_shelf.size()) return;
+        const std::wstring path = g_shelf[i].path;
+        if (ShimDragFiles(g_hwnd, path)) { // файл перенесли — с полки убираем
+            std::erase_if(g_shelf, [&](const ShelfItem& it) { return it.path == path; });
+            SaveShelf();
+        }
+    }
+#endif
 
     LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         const float x = static_cast<float>(static_cast<short>(LOWORD(lParam))), y = static_cast<float>(static_cast<short>(HIWORD(lParam)));
@@ -3188,16 +3939,45 @@ namespace {
         case WM_MOUSEWHEEL: { // одна вкладка за щелчок колеса; тачпад шлёт много мелких — копим и не чаще раза в 0,22 с
             static int s_acc = 0;
             static ULONGLONG s_last = 0;
-            s_acc += GET_WHEEL_DELTA_WPARAM(wParam);
             const ULONGLONG now = GetTickCount64();
+            if (g_lyrFull && g_lyricsOpen && g_page == kMusic) { // открыт весь текст — колесо листает строки, а не вкладки
+                static int s_lyrAcc = 0;
+                if (now - g_lyrFullTouch > 4000) g_lyrFullOff = g_lyrFullShown;
+                s_lyrAcc += GET_WHEEL_DELTA_WPARAM(wParam);
+                const int lines = s_lyrAcc / (WHEEL_DELTA / 2);
+                s_lyrAcc -= lines * (WHEEL_DELTA / 2);
+                int count;
+                { std::lock_guard lock(g_lyrics.mutex); count = static_cast<int>(g_lyrics.lines.size()); }
+                g_lyrFullOff = std::clamp(g_lyrFullOff - lines * 0.5f, 0.0f, static_cast<float>(std::max(0, count - 1)));
+                g_lyrFullTouch = now;
+                return 0;
+            }
+            s_acc += GET_WHEEL_DELTA_WPARAM(wParam);
             if (std::abs(s_acc) >= WHEEL_DELTA / 2 && now - s_last > 220) { Turn(s_acc > 0 ? -1 : 1); s_last = now; s_acc = 0; }
             if (now - s_last > 600) s_acc = std::clamp(s_acc, -WHEEL_DELTA, WHEEL_DELTA);
             return 0;
         }
+#ifndef _WIN32 // перетаскивание файлов (в Windows — DropTarget)
+        case WM_ZDRAGENTER: {
+            const bool ok = g_pageOn[kShelf] && !ShimDroppedFiles(hwnd).empty();
+            g_dragOver = ok;
+            if (ok) SetPage(kShelf);
+            return 0;
+        }
+        case WM_ZDRAGLEAVE: g_dragOver = false; return 0;
+        case WM_ZDROP: {
+            const bool ok = g_dragOver.exchange(false);
+            const auto dropped = ShimDroppedFiles(hwnd);
+            if (ok && !dropped.empty()) std::thread(DeleteForever, dropped).detach();
+            return 0;
+        }
+        case WM_MOUSELEAVE: return 0;
+#endif
         default: return DefWindowProcW(hwnd, message, wParam, lParam);
         }
     }
 
+#ifdef _WIN32
     bool FullscreenApp() { // игра или видео на весь экран — островок не мешает
         QUERY_USER_NOTIFICATION_STATE st{};
         if (FAILED(SHQueryUserNotificationState(&st))) return false;
@@ -3258,11 +4038,45 @@ namespace {
         return IntersectRect(&out, &r, &isl) != FALSE;
     }
 
+#else
+    bool FullscreenApp() { return false; } // Wayland не показывает чужие окна
+    // Раскладка KDE (org.kde.keyboard): номер текущей + 1 и короткое имя («us» → «EN», «ru» → «RU»)
+    LANGID CurrentLayout() {
+        const QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.kde.keyboard"), QStringLiteral("/Layouts"), QStringLiteral("org.kde.KeyboardLayouts"), QStringLiteral("getLayout"));
+        const QDBusReply<uint> r = QDBusConnection::sessionBus().call(call, QDBus::Block, 300);
+        return r.isValid() ? static_cast<LANGID>(r.value() + 1) : 0;
+    }
+    std::wstring LayoutIso(LANGID lang) {
+        const QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.kde.keyboard"), QStringLiteral("/Layouts"), QStringLiteral("org.kde.KeyboardLayouts"), QStringLiteral("getLayoutsList"));
+        const QDBusMessage r = QDBusConnection::sessionBus().call(call, QDBus::Block, 300);
+        if (r.type() != QDBusMessage::ReplyMessage || r.arguments().isEmpty()) return {};
+        const QDBusArgument arg = r.arguments().at(0).value<QDBusArgument>();
+        QString shortName;
+        int index = 0;
+        arg.beginArray();
+        while (!arg.atEnd()) {
+            QString code, variant, name;
+            arg.beginStructure();
+            arg >> code >> variant >> name;
+            arg.endStructure();
+            if (++index == lang) shortName = code;
+        }
+        arg.endArray();
+        if (shortName.isEmpty()) return {};
+        if (shortName == QLatin1String("us") || shortName == QLatin1String("gb")) return L"EN";
+        if (shortName == QLatin1String("ua")) return L"UK";
+        return shortName.toUpper().toStdWString();
+    }
+    bool Covered(int, int, int, int) { return false; }
+#endif
+
     void Loop() {
+#ifdef _WIN32
         OleInitialize(nullptr); // перетаскивание файлов и буфер обмена
         ULONG_PTR token = 0;
         GdiplusStartupInput input;
         GdiplusStartup(&token, &input, nullptr);
+#endif
         WNDCLASSW wc{};
         wc.lpfnWndProc = WndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
@@ -3273,7 +4087,14 @@ namespace {
         // TRANSPARENT (в покое) — мышь проходит насквозь даже через саму полоску.
         s.hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             L"ZaviriaNotch", L"ZAVIRIA: островок Ани", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+#ifndef _WIN32
+        SetWindowLongPtrW(s.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
+#endif
+#ifdef _WIN32
         RegisterDragDrop(s.hwnd, &g_drop);
+#else
+        g_hwnd = s.hwnd;
+#endif
         LoadShelf();
         g_water.Load();
         Downloads::Start();
@@ -3286,7 +4107,7 @@ namespace {
         ULONGLONG lastBusy2 = 0, coveredAt = 0;
         bool covered = false;
         ULONGLONG lastOptions = 0, lastTopmost = 0, lastBusy = 0, lastText = 0, lastWant = 0, topSince = 0, lmbSince = 0, lastTrack = 0;
-        ULONGLONG lastLayoutCheck = 0, lastPower = 0, posAt = 0, lastWeather = 0, lastDl = 0, dlHoverAt = 0;
+        ULONGLONG lastLayoutCheck = 0, lastPower = 0, posAt = 0, lastWeather = 0, lastDl = 0, dlHoverAt = 0, dlShownAt = 0;
         uint64_t dlShownId = 0, dlClosedId = 0;
         struct { uint64_t id = 0, prevBytes = 0; ULONGLONG prevAt = 0, doneAt = 0; double speed = 0; std::wstring name, path; } model; // скачивание модели в самой ZAVIRIA
         float pressY = 0; // где зажали кнопку мыши: файл к чёлке «тащат» только снизу
@@ -3305,6 +4126,7 @@ namespace {
         float speakH = S(48);
 
         while (g_app.running) {
+            Watchdog::Beat("островок");
             MSG msg;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
             {
@@ -3349,7 +4171,7 @@ namespace {
                 g_hideSec = std::clamp(std::atoi(Config::Value("overlay", "notch_hide_sec", "5").c_str()), 2, 120);
                 g_eyeShape = std::clamp(std::atoi(Config::Value("overlay", "notch_eye_shape", "0").c_str()), 0, 6);
                 g_along = std::clamp(std::atoi(Config::Value("overlay", "notch_along", "500").c_str()) / 1000.0f, 0.0f, 1.0f);
-                fullscreen = FullscreenApp();
+                fullscreen = FullscreenApp() && !g_mouseMode;
                 lastOptions = now;
             }
             LARGE_INTEGER qpcNow{};
@@ -3435,8 +4257,10 @@ namespace {
                     else if (verdict == FileGuard::Verdict::Threat) dlHold = std::max<ULONGLONG>(15000, (g_dl.verdictAt > pick->doneAt ? g_dl.verdictAt - pick->doneAt : 0) + 15000);
                     else if (verdict == FileGuard::Verdict::Clean) dlHold = std::max<ULONGLONG>(6000, (g_dl.verdictAt > pick->doneAt ? g_dl.verdictAt - pick->doneAt : 0) + 4000);
                 }
-                if (pick && pick->id != dlClosedId && (!pick->done || now - pick->doneAt < dlHold || (dlHoverAt && now - dlHoverAt < 1500))) {
-                    if (pick->id != dlShownId) { dlShownId = pick->id; dlHoverAt = 0; }
+                // идущая загрузка — 6 с при начале и потом снова «Готово»; всё время висеть не должна (прогресс есть в панели)
+                const bool fresh = pick && (pick->id != dlShownId || now - dlShownAt < 6000);
+                if (pick && pick->id != dlClosedId && ((!pick->done && fresh) || (pick->done && now - pick->doneAt < dlHold) || (dlHoverAt && now - dlHoverAt < 1500))) {
+                    if (pick->id != dlShownId) { dlShownId = pick->id; dlShownAt = now; dlHoverAt = 0; }
                     g_dl.item = *pick;
                     g_dl.any = true;
                     g_dl.more = std::max(0, running - (pick->done ? 0 : 1));
@@ -3501,7 +4325,15 @@ namespace {
             const ULONGLONG dwell = edge ? 110 : 260;
             const bool overShape = shown && half <= extAlong * 0.5f + S(kEar) && depthPos >= 0 && depthPos <= extDepth + Gap() + S(8);
             const bool dragIn = g_pageOn[kShelf] && lmb && lmbSince && pressY > S(90) && now - lmbSince > 150 && depthPos <= S(30) && half <= (Side() ? S(kPanelH) : S(kPanelW)) * 0.5f && !g_pressed;
-            const bool want = enabled && !fullscreen && AnyPage() && (g_dragOver || (panel && (overShape || g_pressed)) || (topSince && now - topSince > dwell && (edge || !overOwn)) || dragIn);
+            if (g_mouseModeDirty.exchange(false)) { // «мышь поверх игры»: островок забирает фокус — игра отпускает курсор
+                if (g_mouseMode && g_page != kMusic) SetPage(kMusic);
+#ifdef _WIN32
+                if (g_mouseMode) { Input::Tap(VK_MENU); SetForegroundWindow(s.hwnd); }
+#else
+                ShimSetKeyboard(s.hwnd, g_mouseMode);
+#endif
+            }
+            const bool want = enabled && !fullscreen && AnyPage() && (g_mouseMode || g_dragOver || (panel && (overShape || g_pressed)) || (topSince && now - topSince > dwell && (edge || !overOwn)) || dragIn);
             if (dragIn && !panel) SetPage(kShelf);
             if (want) lastWant = now;
             panel = want || (panel && now - lastWant < 380);
@@ -3523,8 +4355,9 @@ namespace {
             else if (visual != Mode::Idle && visual != Mode::Hidden && sh.x > S(kIdleH) + S(6)) {}
             else visual = mode;
             v.mode = visual;
+            v.closing = visual != mode;
 
-            if (mode == Mode::Speaking && now - lastText > 150) {
+            if (false && mode == Mode::Speaking && now - lastText > 150) { // текст ответа больше не показываем
                 std::string caption;
                 bool live = false;
                 Caption::Get(caption, live);
@@ -3538,7 +4371,15 @@ namespace {
                     static std::string s_lastSong;
                     v.track = MediaNow::Snapshot();
                     const std::string song = v.track.title + "\n" + v.track.artist;
-                    if (v.track.playing && !v.track.title.empty() && song != s_lastSong) { if (!s_lastSong.empty()) Mood(1, 2500); s_lastSong = song; } // новая песня — сердечки
+                    if (v.track.playing && !v.track.title.empty() && song != s_lastSong) {
+                        const bool first = s_lastSong.empty();
+                        s_lastSong = song;
+                        static std::set<std::string> s_skipped; // сама пропускаем один раз: вернулся к ней руками — играет
+                        if (const std::string k = SongKey(v.track); g_votes.Get(k) == 'D' && s_skipped.insert(k).second) {
+                            MediaNow::Control(MediaNow::Action::Next);
+                            ShowToast(Tw("Пропустила — эта песня тебе не нравится"), kIconSpeaker, L"", 2200);
+                        } else if (!first) Mood(1, 2500); // новая песня — сердечки
+                    }
                 }
                 if (v.track.position != lastPos) { lastPos = v.track.position; posAt = now; }
                 if (mode == Mode::Panel) {
@@ -3569,7 +4410,7 @@ namespace {
             }
             const bool music = v.track.present && v.track.playing && mode == Mode::Idle && !Side();
             v.devShown = optDevices && music && !v.dev.name.empty();
-            v.cover = false; // обложка в свёрнутом островке — убрана по его просьбе
+            v.cover = music && g_cover.bmp != nullptr; // «вырез» (12.12): пока играет — обложка вместо глазок
             v.eyes = optEyes && mode == Mode::Idle && !v.cover;
             if (v.eyes) { // куда смотреть: на мышку, плавно; близко к островку — радуются
                 const float icx = g_edge == 2 ? sw.x * 0.5f : g_edge == 3 ? s.width - sw.x * 0.5f : s.width * 0.5f;
@@ -3642,7 +4483,10 @@ namespace {
                     const auto& line = g_lyrics.lines[li];
                     // текст есть — часы не возвращаются до конца песни: между строками и в проигрыше нота
                     if (LyricBreak(g_lyrics.lines, li, v.position) || line.text.empty() || line.at > v.position + kLyricLead) idleLyricW = kIdleW + 16.0f;
-                    else idleLyricW = std::clamp(static_cast<float>(line.text.size()) * 7.6f + 78.0f, kIdleW, 400.0f);
+                    else { // ширина — по измеренной строке; ещё не измерена — прикидка
+                        const float need = g_idleMeasured == line.text ? g_idleNeedW : static_cast<float>(line.text.size()) * 8.8f + 70.0f;
+                        idleLyricW = std::clamp(need, kIdleW, 560.0f);
+                    }
                 }
             }
             g_idleLyrT += ((idleLyricW > 0 ? 1.0f : 0.0f) - g_idleLyrT) * (1.0f - std::exp(-dt * 7.0f));
@@ -3656,18 +4500,28 @@ namespace {
             case Mode::Hidden: if (Side()) { sw.to = 0; sh.to = S(kSideIdleH); } else { sw.to = S(kIdleW); sh.to = 0; } break;
             case Mode::Idle: // маленькая чёлка с часами — продолжение рамки; у бока — вертикальная, вплотную к краю
                 if (Side()) { sw.to = S(kSideIdleW); sh.to = S(optEyes ? kSideIdleH : kSideIdleH - 30); }
-                else { sw.to = S(std::max(kIdleW, idleLyricW) + (v.devShown ? kDevW : 0) + (g_layIso.empty() ? 0 : kLayW)); sh.to = S(kIdleH); }
+                else { sw.to = S(std::max(kIdleW, idleLyricW) + (v.devShown ? kDevW : 0) + (g_layIso.empty() ? 0 : kLayW) + (idleWave && !Side() ? kWaveW : 0)); sh.to = S(kIdleH); }
                 break;
-            case Mode::Toast: sw.to = ToastWidth(g_toast); sh.to = S(g_toast.sub.empty() ? 48 : 60); break;
-            case Mode::Download: sw.to = S(kDlW); sh.to = S(kDlH); break;
+            case Mode::Toast: sw.to = ToastWidth(g_toast); sh.to = S(52); break;
+            case Mode::Download: sw.to = S(g_dl.item.done ? kDlW : kDlDownW); sh.to = S(kDlH); break; // «вырез»: 52 px; готовой — место под кнопки
             case Mode::Panel: sw.to = S(PanelWFor(g_page)); sh.to = S(PanelH()); break;
             case Mode::Listening: sw.to = S(320); sh.to = S(48); break;
             case Mode::Thinking: sw.to = S(236); sh.to = S(48); break;
-            case Mode::Speaking: sw.to = S(460); sh.to = speakH; break;
+            case Mode::Speaking: sw.to = S(150); sh.to = S(48); break; // без текста — маленькая капсула с эквалайзером
             }
             g_pageT = std::min(1.0f, g_pageT + dt * 2.0f); // смена вкладки чуть дольше — мягче
             g_lyrT += ((g_optLyrics && g_lyricsOpen ? 1.0f : 0.0f) - g_lyrT) * (1.0f - std::exp(-dt * 9.0f));
             if (std::fabs(g_lyrT - (g_lyricsOpen ? 1.0f : 0.0f)) < 0.002f) g_lyrT = g_optLyrics && g_lyricsOpen ? 1.0f : 0.0f;
+            if (!g_lyricsOpen || !g_optLyrics || mode != Mode::Panel) g_lyrFull = false; // закрыли слова или панель — снова одна строка
+            g_lyrFullT += ((g_lyrFull ? 1.0f : 0.0f) - g_lyrFullT) * (1.0f - std::exp(-dt * 8.0f));
+            if (std::fabs(g_lyrFullT - (g_lyrFull ? 1.0f : 0.0f)) < 0.002f) g_lyrFullT = g_lyrFull ? 1.0f : 0.0f;
+            { // список всего текста: по центру звучащая строка, а после колеса — та, куда докрутили (4 с)
+                float target;
+                { std::lock_guard lock(g_lyrics.mutex); target = g_lyrics.state == 2 ? std::max(0.0f, g_lyricScroll) : 0.0f; }
+                if (GetTickCount64() - g_lyrFullTouch < 4000) target = g_lyrFullOff;
+                if (g_lyrFullT < 0.01f) g_lyrFullShown = target;
+                else g_lyrFullShown += (target - g_lyrFullShown) * (1.0f - std::exp(-dt * 9.0f));
+            }
             { // слова песни: строка по центру плавно догоняет звучащую, при перемотке — прыжок
                 std::lock_guard lock(g_lyrics.mutex);
                 const int li = g_lyrics.lines.empty() ? 0 : LyricIndex(v.position);
@@ -3683,7 +4537,20 @@ namespace {
                     g_lyricScroll += s_lyricV * h;
                 }
             }
-            sw.stiff = sh.stiff = mode == Mode::Toast || visual == Mode::Toast || mode == Mode::Download || visual == Mode::Download ? 2.6f : 1.0f;
+            { // «вырез» перетекает: при раскрытии сперва расходится вдоль края, следом опускается; при сворачивании — наоборот, втягивается в край, потом сужается
+                const float base = (mode == Mode::Toast || visual == Mode::Toast || mode == Mode::Download || visual == Mode::Download ? 2.6f : 1.0f) * (CalmMotion() ? 4.0f : 1.0f);
+                Spring& depthS = Side() ? sw : sh;
+                Spring& alongS = Side() ? sh : sw;
+                const bool growing = depthS.to > depthS.x + 0.5f;
+                // отскок, как у Dynamic Island, — только когда раскрывается во что-то большое; в покое и в край — без него
+                const bool lively = !CalmMotion() && mode != Mode::Idle && mode != Mode::Hidden;
+                const auto aim = [&](Spring& sp, float axis) {
+                    const bool up = sp.to > sp.x;
+                    sp.Aim(sp.to, (up ? 120.0f : 80.0f) * base * axis, up && lively ? 0.72f : 1.0f);
+                };
+                aim(alongS, growing ? 1.2f : 0.85f);
+                aim(depthS, growing ? 0.9f : 1.25f);
+            }
             while (dt > 0) { // мелкие шаги — пружина устойчива при любой частоте кадров
                 const float step = std::min(dt, 1.0f / 240.0f);
                 sw.Step(step);
@@ -3694,9 +4561,11 @@ namespace {
             const bool active = mode == Mode::Panel || mode == Mode::Download || mode == Mode::Listening || mode == Mode::Thinking || mode == Mode::Speaking;
             const bool animating = active || mode == Mode::Toast || !sw.Settled() || !sh.Settled();
             if (active != clickable) { // ловим мышь только когда островок раскрыт
+#ifdef _WIN32
                 LONG_PTR ex = GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE);
                 ex = active ? ex & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT) : ex | WS_EX_TRANSPARENT;
                 SetWindowLongPtrW(s.hwnd, GWL_EXSTYLE, ex);
+#endif // в Wayland мышь видна только своим окнам: в покое ловим её полоской у края (ShimSetInput ниже), а не выключаем совсем
                 clickable = active;
             }
             g_hover = active ? HitAt(lx, ly) : kNone;
@@ -3713,6 +4582,20 @@ namespace {
                 v.t = static_cast<float>(static_cast<double>(qpcNow.QuadPart - qpcStart.QuadPart) / qpcFreq.QuadPart);
                 v.local = st;
                 Draw(s, v, g_hover, g_dragOver, &g_hits);
+#ifndef _WIN32
+                { // где окно ловит мышь: раскрытый островок — весь, в покое — полоска у самого края (как «раскрываемся от края» в Windows)
+                    const float along = std::max(Side() ? sh.x : sw.x, Side() ? S(kSideIdleH) : S(kIdleW)) + 2 * S(kEar);
+                    const float depth = (clickable || g_dragOver ? (Side() ? sw.x : sh.x) + S(8) : S(3)) + Gap();
+                    const int a0 = static_cast<int>((Side() ? s.height : s.width) * 0.5f - along * 0.5f), a1 = static_cast<int>(a0 + along);
+                    const int d = static_cast<int>(depth);
+                    RECT r{};
+                    if (g_edge == 0) r = { a0, 0, a1, d };
+                    else if (g_edge == 1) r = { a0, s.height - d, a1, s.height };
+                    else if (g_edge == 2) r = { 0, a0, d, a1 };
+                    else r = { s.width - d, a0, s.width, a1 };
+                    ShimSetInput(s.hwnd, r);
+                }
+#endif
                 s.Present(winX, winY); // прижат к выбранному краю экрана
                 if (!shown) { ShowWindow(s.hwnd, SW_SHOWNOACTIVATE); shown = true; }
             }
@@ -3720,14 +4603,18 @@ namespace {
                 SetWindowPos(s.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 lastTopmost = now;
             }
-            if (animating && shown) { if (FAILED(DwmFlush())) Sleep(16); } // кадр в такт монитору
+            if (animating && shown && (mode == Mode::Idle || mode == Mode::Hidden)) Sleep(33); // в покое (строка песни меняет ширину) хватит 30 кадров — вдвое меньше нагрузки
+            else if (animating && shown) { if (FAILED(DwmFlush())) Sleep(16); } // кадр в такт монитору
             else MsgWaitForMultipleObjects(0, nullptr, FALSE, 30, QS_ALLINPUT); // в покое почти не грузит процессор
         }
+        Watchdog::Done("островок");
         ShowWindow(s.hwnd, SW_HIDE);
         Downloads::Stop();
         FileGuard::Stop();
+#ifdef _WIN32
         RevokeDragDrop(s.hwnd);
         OleUninitialize();
+#endif
     }
 }
 

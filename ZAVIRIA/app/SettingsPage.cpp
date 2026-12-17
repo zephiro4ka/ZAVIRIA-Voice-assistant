@@ -360,8 +360,8 @@ namespace {
     void DrawAiIdle(float w) {
         static const char* kNames[] = { "никогда", "через 5 минут", "через 10 минут", "через 30 минут" };
         static const int kMinutes[] = { 0, 5, 10, 30 };
-        const int now = std::atoi(Config::Value("ai", "idle_minutes", "10").c_str());
-        int current = 2;
+        const int now = std::atoi(Config::Value("ai", "idle_minutes", "5").c_str());
+        int current = 1;
         for (int i = 0; i < 4; ++i) if (kMinutes[i] == now) current = i;
                 if (Widgets::Combo("##aiIdle", &current, kNames, 4, ControlWidth(w))) Config::SetValue("ai", "idle_minutes", std::to_string(kMinutes[current]));
     }

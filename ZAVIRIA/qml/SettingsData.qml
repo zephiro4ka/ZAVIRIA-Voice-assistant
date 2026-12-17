@@ -7,6 +7,9 @@ import Zaviria
 //   o — варианты, src — варианты из ядра, more — под «Дополнительно», compact — короткая строка сеткой,
 //   wide — управление на всю ширину, show — [адрес, значение]: строка видна только при этом значении.
 QtObject {
+    readonly property var acts: opts([[qsTr("колесо вниз"), "wheel_down"], [qsTr("колесо вверх"), "wheel_up"], [qsTr("левый щелчок"), "lclick"], [qsTr("правый щелчок"), "rclick"],
+        [qsTr("щелчок колёсиком"), "mclick"], [qsTr("страница вниз"), "page_down"], [qsTr("страница вверх"), "page_up"], [qsTr("пробел"), "space"], [qsTr("Enter"), "enter"],
+        [qsTr("следующий трек"), "media_next"], [qsTr("пауза / играть"), "media_play"]])
     function opts(list) { return list.map(x => x.length > 2 ? ({ text: x[0], value: x[1], face: x[2] }) : ({ text: x[0], value: x[1] })) }
 
     readonly property var pages: ({
@@ -36,6 +39,17 @@ QtObject {
             { t: qsTr("Реакция на кашель и чих"), h: qsTr("«Будь здоров!» на чих"), k: "toggle", id: "@bodySounds", more: true },
             { t: qsTr("Сама определять язык"), h: qsTr("Выключено — слушает только на языке интерфейса"), k: "toggle", id: "ears/autolang", def: "0", more: true } ] },
 
+        avi: { name: qsTr("Ави"), about: qsTr("Близость и характер"), rows: [
+            { t: qsTr("Близость"), h: qsTr("Знакомые — друзья — очень близкие. С 60 открывается характер"), k: "slider", id: "avi/closeness", def: "30", min: 0, max: 100, fmt: "%1" },
+            { t: qsTr("Характер"), h: qsTr("Работает при близости от 60"), k: "combo", id: "avi/character", def: "owner", w: 280,
+              o: opts([[qsTr("Заботливая собственница"), "owner"], [qsTr("Цундере"), "tsundere"], [qsTr("Яндере (понарошку)"), "yandere"], [qsTr("Озорная подколка"), "tease"]]) },
+            { t: qsTr("Смягчение после жалобы"), h: qsTr("Растёт, когда ты говоришь, что тебе не нравится её поведение"), k: "seg", id: "avi/soften", def: "0",
+              o: opts([[qsTr("нет"), "0"], [qsTr("чуть"), "1"], [qsTr("сильно"), "2"], [qsTr("очень"), "3"]]) } ] },
+
+        aviact: { name: qsTr("Действия Ави"), about: qsTr("Что Ави может делать с компьютером — только с твоего разрешения"), rows: [
+            { t: qsTr("Дёргать курсор мышки"), h: qsTr("Безобидная шалость: по просьбе или когда обиделась"), k: "toggle", id: "avi/act_cursor", def: "0" },
+            { t: qsTr("Выключать компьютер"), h: qsTr("Только по просьбе и после «да»; программы сами спросят про несохранённое"), k: "toggle", id: "avi/act_shutdown", def: "0" } ] },
+
         ai: { name: qsTr("Нейросеть"), about: qsTr("Модель, скорость ответа, память"), headToggle: "!ai", rows: [
             { t: qsTr("Характер"), h: qsTr("Как Ави разговаривает"), k: "combo", id: "@personality", w: 260,
               o: opts([[qsTr("Строгая и холодная"), 0], [qsTr("По умолчанию (50 на 50)"), 1], [qsTr("Милая и верная"), 2], [qsTr("Свой характер (промт)"), 3]]) },
@@ -51,14 +65,14 @@ QtObject {
             { t: qsTr("Ключ API"), k: "text", id: "ai/cloud_key", ph: "sk-…", pw: true, w: 320, more: true, show: ["ai/cloud", "1"] },
             { t: qsTr("Модель в облаке"), k: "text", id: "ai/cloud_model", w: 240, more: true, show: ["ai/cloud", "1"] },
             { t: qsTr("Проверить облако"), k: "button", b: qsTr("проверить"), act: "testCloud", status: "cloud", more: true, show: ["ai/cloud", "1"] },
-            { t: qsTr("Освобождать видеокарту"), h: qsTr("Если долго не спрашиваешь — модель выгружается"), k: "combo", id: "ai/idle_minutes", def: "10", more: true,
+            { t: qsTr("Освобождать память"), h: qsTr("Нейросеть, голос, распознавание и переводчик выгружаются, если ими не пользуются; на «Ави» поднимаются заранее"), k: "combo", id: "ai/idle_minutes", def: "5", more: true,
               o: opts([[qsTr("никогда"), "0"], [qsTr("через 5 минут"), "5"], [qsTr("через 10 минут"), "10"], [qsTr("через 30 минут"), "30"]]) },
             { t: qsTr("Точный режим для учёбы и кода"), h: qsTr("Меньше выдумок, ответ подлиннее"), k: "toggle", id: "ai/precise", def: "1", more: true },
             { t: qsTr("Во время игры"), h: qsTr("Когда на весь экран открыта игра"), k: "combo", id: "ai/game_mode", def: "1", more: true,
               o: opts([[qsTr("выгружать"), "0"], [qsTr("отвечать с процессора"), "1"], [qsTr("ничего не менять"), "2"]]) } ] },
 
         look: { name: qsTr("Внешний вид"), about: qsTr("Тема, любимый цвет, фон, шрифт, размер"), rows: [
-            { t: qsTr("Тема"), k: "seg", id: "!mode", o: opts([[qsTr("тёмная"), 0], [qsTr("светлая"), 1], [qsTr("как в Windows"), 2]]) },
+            { t: qsTr("Тема"), k: "seg", id: "!mode", o: opts([[qsTr("тёмная"), 0], [qsTr("светлая"), 1], [(Qt.platform.os === "windows" ? qsTr("как в Windows") : qsTr("как в системе")), 2]]) },
             { t: qsTr("Любимый цвет"), k: "accent", id: "@accent" },
             { t: qsTr("Фон"), h: qsTr("Живой фон за интерфейсом"), k: "toggle", id: "look/backdrop_on", def: "1" },
             { t: qsTr("Какой фон"), k: "combo", id: "look/bg_style", def: "0", w: 260,
@@ -111,13 +125,20 @@ QtObject {
             { t: qsTr("Блокировать при «Выключить»"), k: "toggle", id: "telegram/lock_on_standby", def: "0", more: true },
             { t: qsTr("Показывать активность в Discord"), h: qsTr("Статус «разговаривает с Ави»"), k: "toggle", id: "discord/enabled", def: "1" },
             { t: qsTr("Показывать музыку"), k: "toggle", id: "discord/show_music", def: "1", more: true, show: ["discord/enabled", "1"] },
-            { t: qsTr("Показывать видео"), k: "toggle", id: "discord/show_video", def: "1", more: true, show: ["discord/enabled", "1"] } ] },
+            { t: qsTr("Показывать видео"), k: "toggle", id: "discord/show_video", def: "1", more: true, show: ["discord/enabled", "1"] },
+            { t: qsTr("Обложка трека"), h: qsTr("Если плеер не даёт обложку, она ищется по названию в iTunes"), k: "toggle", id: "discord/show_cover", def: "1", more: true, show: ["discord/enabled", "1"] } ] },
 
         about: { name: qsTr("О приложении"), about: qsTr("Версия, обновления, журнал"), rows: [
             { t: qsTr("Версия"), k: "status", status: "update" },
             { t: qsTr("Автообновления"), h: qsTr("Сама ставит новую версию при запуске"), k: "toggle", id: "update/auto", def: "1" },
             { t: qsTr("Журнал"), h: qsTr("Что программа делала — пригодится при ошибке"), k: "button", b: qsTr("открыть"), act: "openLog", more: true },
-            { t: qsTr("Настройки по умолчанию"), h: qsTr("Телеграм, Discord и контакты остаются"), k: "button", b: qsTr("сбросить"), act: "resetAll", danger: true, more: true } ] },
+            { t: qsTr("Откуда скачано"), h: qsTr("Официальные источники — только сайт и GitHub проекта"), k: "status", status: "source" },
+            { t: qsTr("Официальный сайт"), k: "button", b: qsTr("открыть"), act: "openSite" },
+            { t: qsTr("Поддержка"), h: qsTr("Что-то сломалось или есть вопрос — напиши нам"), k: "button", b: qsTr("написать"), act: "openSupport" },
+            { t: qsTr("Настройки по умолчанию"), h: qsTr("Телеграм, Discord и контакты остаются"), k: "button", b: qsTr("сбросить"), act: "resetAll", danger: true, more: true },
+            { t: qsTr("Полное удаление"), h: qsTr("Программа и все её данные с этого компьютера"), k: "button", b: qsTr("удалить"), act: "removeAll", danger: true, more: true,
+              confirmTitle: qsTr("Вы уверены, что хотите удалить приложение?"), confirmYes: qsTr("Удалить всё"),
+              confirm: qsTr("При удалении стираются <b>ВСЕ ДАННЫЕ</b>, связанные с этим приложением, с вашего устройства. Если данные не сохранены — они удалятся <b>ПОЛНОСТЬЮ</b>, и поддержка не сможет их вам вернуть.") } ] },
 
         island: { name: qsTr("Островок"), about: qsTr("Музыка, таймеры и загрузки у края экрана"), headToggle: "overlay/notch", rows: [
             { t: qsTr("Где"), k: "seg", id: "overlay/notch_along", def: "500", o: opts([[qsTr("слева"), "0"], [qsTr("по центру"), "500"], [qsTr("справа"), "1000"]]) },
@@ -145,6 +166,20 @@ QtObject {
             { t: qsTr("Чем открывать круговое меню"), k: "hotkey", id: "pie/trigger", def: "0|m|3", owner: 10 },
             { t: qsTr("Открывать коротким нажатием"), h: qsTr("Например, касание тачпада тремя пальцами"), k: "toggle", id: "pie/tap_open", def: "0" } ] },
 
+        keys: { name: qsTr("Особые клавиши"), about: qsTr("Мышь поверх игры и свои сочетания для игр"), rows: [
+            { t: qsTr("Мышь поверх игры"), h: qsTr("Зажми сочетание — игра отпустит курсор и раскроется островок: можно переключить трек без Alt+Tab"), k: "toggle", id: "keys/mouse", def: "1" },
+            { t: qsTr("Сочетание для мыши"), h: qsTr("Держишь — мышь свободна, отпустил — снова в игре"), k: "hotkey", id: "keys/mouse_key", def: "1|k|192", owner: 20, show: ["keys/mouse", "1"] },
+            { t: qsTr("Своё сочетание 1"), h: qsTr("Зажми — действие повторяется, пока держишь"), k: "hotkey", id: "keys/bind1_key", def: "", owner: 21 },
+            { t: qsTr("Что делает сочетание 1"), k: "combo", id: "keys/bind1_do", def: "wheel_down", w: 240, o: acts },
+            { t: qsTr("Где работает сочетание 1"), h: qsTr("Имя программы или игры, например «cs2» или «firefox». Пусто — везде"), k: "text", id: "keys/bind1_app", ph: qsTr("везде"), w: 200 },
+            { t: qsTr("Своё сочетание 2"), h: qsTr("Зажми — действие повторяется, пока держишь"), k: "hotkey", id: "keys/bind2_key", def: "", owner: 22 },
+            { t: qsTr("Что делает сочетание 2"), k: "combo", id: "keys/bind2_do", def: "wheel_down", w: 240, o: acts },
+            { t: qsTr("Где работает сочетание 2"), h: qsTr("Имя программы или игры, например «cs2» или «firefox». Пусто — везде"), k: "text", id: "keys/bind2_app", ph: qsTr("везде"), w: 200 },
+            { t: qsTr("Своё сочетание 3"), h: qsTr("Зажми — действие повторяется, пока держишь"), k: "hotkey", id: "keys/bind3_key", def: "", owner: 23 },
+            { t: qsTr("Что делает сочетание 3"), k: "combo", id: "keys/bind3_do", def: "wheel_down", w: 240, o: acts },
+            { t: qsTr("Где работает сочетание 3"), h: qsTr("Имя программы или игры, например «cs2» или «firefox». Пусто — везде"), k: "text", id: "keys/bind3_app", ph: qsTr("везде"), w: 200 },
+            ...(Qt.platform.os === "linux" ? [{ t: qsTr("Доступ к клавиатуре и мыши"), h: qsTr("Нужен в Linux: Wayland не показывает программам чужие нажатия. Попросит пароль. Читать нажатия смогут программы, запущенные от твоего имени, пока ты за компьютером"), k: "button", b: qsTr("разрешить"), act: "inputAccess", status: "input", }] : []) ] },
+
         translate: { name: qsTr("Переводчик экрана"), about: qsTr("Выдели текст на экране — рядом появится перевод"), headToggle: "translate/enabled", rows: [
             { t: qsTr("Сочетание для перевода"), k: "hotkey", id: "translate/hotkey", def: "2|k|84", owner: 1 },
             { t: qsTr("Переводить на"), k: "combo", id: "translate/lang", def: "ru", src: "languages" },
@@ -155,8 +190,14 @@ QtObject {
             { t: qsTr("Сочетание для поиска"), k: "hotkey", id: "search/hotkey", def: "2|k|83", owner: 2 },
             { t: qsTr("Попробовать"), k: "button", b: qsTr("искать по выделению"), act: "searchNow" } ] },
 
-        shot: { name: qsTr("Снимок области"), about: qsTr("Ctrl+Alt — выдели часть экрана, снимок сразу в буфере обмена"), headToggle: "screenshot/chord", rows: [
+        shot: Qt.platform.os === "windows"
+            ? { name: qsTr("Снимок области"), about: qsTr("Ctrl+Alt — выдели часть экрана, снимок сразу в буфере обмена"), headToggle: "screenshot/chord", rows: [
             { t: qsTr("Сочетание"), h: qsTr("Нажми Ctrl и Alt вместе и отпусти, ничего больше не трогая"), k: "info", text: "Ctrl + Alt" },
+            { t: qsTr("Куда попадает снимок"), h: qsTr("Вставь его куда угодно через Ctrl+V"), k: "info", text: qsTr("буфер обмена") },
+            { t: qsTr("Попробовать"), k: "button", b: qsTr("снять область"), act: "shotNow" } ] }
+            // в Linux «Ctrl и Alt без клавиши» поймать нельзя — обычное сочетание, по умолчанию Ctrl+Alt+S
+            : { name: qsTr("Снимок области"), about: qsTr("Выдели часть экрана — снимок сразу в буфере обмена"), headToggle: "screenshot/chord", rows: [
+            { t: qsTr("Сочетание для снимка"), k: "hotkey", id: "screenshot/hotkey", def: "3|k|83", owner: 3 },
             { t: qsTr("Куда попадает снимок"), h: qsTr("Вставь его куда угодно через Ctrl+V"), k: "info", text: qsTr("буфер обмена") },
             { t: qsTr("Попробовать"), k: "button", b: qsTr("снять область"), act: "shotNow" } ] },
 
@@ -172,10 +213,10 @@ QtObject {
 
     // список вкладок: группы страниц; tools — карточки с выключателем
     readonly property var appGroups: [
-        { caption: qsTr("Основное"), pages: ["voice", "ai", "look", "widgets"] },
+        { caption: qsTr("Основное"), pages: ["voice", "ai", "avi", "aviact", "look", "widgets"] },
         { caption: qsTr("Связь"), pages: ["phone", "security"], half: true },
         { caption: qsTr("Ещё"), pages: ["general", "about"], half: true } ]
     readonly property var overlayGroups: [
-        { caption: qsTr("Инструменты поверх других окон"), pages: ["island", "pie", "translate", "search", "shot"] },
+        { caption: qsTr("Инструменты поверх других окон"), pages: ["island", "pie", "keys", "translate", "search", "shot"] },
         { caption: qsTr("Общее"), pages: ["load"], allToggle: true } ]
 }

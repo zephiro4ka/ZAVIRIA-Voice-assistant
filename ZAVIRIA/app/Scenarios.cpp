@@ -17,8 +17,12 @@
 
 #include "../third_party/nlohmann/json.hpp"
 
+#ifdef _WIN32
 #include <shellapi.h>
 #include <shlobj.h>
+#endif
+
+#include "../platform/Desktop.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,8 +48,9 @@ namespace {
     const char* L(const char* ru, const char* en) { return Lang::IsEnglish() ? en : ru; }
     std::string Lower(const std::string& s) { return Text::ToUtf8(Text::LowerRu(Text::ToWide(s))); }
 
-    std::filesystem::path File() { return std::filesystem::path(Text::DataFile(L"scenarios.json")); }
+    std::filesystem::path File() { return Os::FsPath(Text::DataFile(L"scenarios.json")); }
 
+#ifdef _WIN32
     // Мониторы слева направо: 1 — самый левый … (основной обычно первый)
     std::vector<RECT> Monitors() {
         std::vector<RECT> list;
@@ -91,6 +96,11 @@ namespace {
             Input::Tap(VK_F11);
         }
     }
+
+#else
+    // TODO(Linux): мониторы и положение окон — через KWin (скрипт по D-Bus); пока окна не двигаем
+    int MonitorTotal() { return 1; }
+#endif
 
     // ================================================================ файл
     json Ids(const std::vector<int>& v) { return json(v); }
@@ -173,6 +183,7 @@ namespace {
         return { s };
     }
 
+#ifdef _WIN32
     // ================================================================ уведомления и триггеры: свой поток с окном
     constexpr UINT kReload = WM_APP + 1, kNotify = WM_APP + 2;
     HWND g_triggerWindow = nullptr;
@@ -188,12 +199,17 @@ namespace {
         if (g_triggerWindow) PostMessageW(g_triggerWindow, kNotify, 0, 0);
     }
 
+#else
+    // Linux: уведомление — сразу в центр уведомлений KDE; горячие клавиши сценариев — TODO (KGlobalAccel / портал GlobalShortcuts)
+    std::thread g_triggerThread;
+    void Notify(const std::string& title, const std::string& text) { Desktop::Notify(title, text); }
+#endif
+
     std::string Screenshot() {
         const auto jpeg = Screen::CaptureJpeg(0, 92);
-        PWSTR pictures = nullptr;
-        if (jpeg.empty() || FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pictures))) return {};
-        std::filesystem::path folder = std::filesystem::path(pictures) / L"ZAVIRIA";
-        CoTaskMemFree(pictures);
+        const std::wstring pictures = Desktop::KnownFolder(Desktop::Folder::Pictures);
+        if (jpeg.empty() || pictures.empty()) return {};
+        std::filesystem::path folder = Os::FsPath(pictures) / "ZAVIRIA";
         std::error_code ignored;
         std::filesystem::create_directories(folder, ignored);
         const std::time_t now = std::time(nullptr);
@@ -203,7 +219,7 @@ namespace {
         wcsftime(name, 64, L"%Y-%m-%d %H-%M-%S.jpg", &t);
         const auto path = folder / name;
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
-        return Text::ToUtf8(path.wstring());
+        return Text::ToUtf8(Os::FromFsPath(path));
     }
 
     bool Number(const std::string& s, double& out) {
@@ -284,16 +300,22 @@ namespace {
             case Step::OpenLink: {
                 std::string url = Text::Trim(Fill(b.text));
                 if (url.find("://") == std::string::npos) url = "https://" + url;
-                ShellExecuteW(nullptr, L"open", Text::ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                Desktop::Open(Text::ToWide(url));
                 Sleep(1500);
+#ifdef _WIN32
                 if (b.monitor > 0) Place(Browser::Window(true), b.monitor, b.position); // ссылку сразу ставим куда сказано
+#endif
                 lastApp = "браузер";
                 break;
             }
             case Step::Place: {
                 const std::string app = Text::Trim(b.text).empty() ? lastApp : Fill(b.text);
+#ifdef _WIN32
                 HWND window = app == "браузер" ? Browser::Window(true) : WaitWindow(app, 15000); // игра может грузиться долго
                 Place(window, b.monitor, b.position);
+#else
+                Log::Write("сценарий: положение окна в Linux пока не умею (" + app + ")");
+#endif
                 break;
             }
             case Step::Volume: Pc::SetVolume(b.number); break;
@@ -313,7 +335,7 @@ namespace {
             case Step::ChatReply: Chat::Add(Role::Assistant, Fill(b.text)); break;
             case Step::Screenshot: vars["ответ"] = Screenshot(); break;
             case Step::Play:
-                if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Text::ToWide(Text::Trim(Fill(b.text))).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                if (!Desktop::Open(Text::ToWide(Text::Trim(Fill(b.text)))))
                     Log::Write("сценарий: не открылось «" + b.text + "»");
                 break;
             case Step::Command: Brain::Submit(Fill(b.text)); break;
@@ -326,6 +348,7 @@ namespace {
             case Step::PressKeys: {
                 std::vector<WORD> keys;
                 if (!Input::ParseChord(Fill(b.text), keys) || keys.empty()) { Log::Write("сценарий: не поняла сочетание «" + b.text + "»"); break; }
+#ifdef _WIN32
                 for (int i = 0; i < std::clamp(b.number, 1, 50); ++i) {
                     std::vector<INPUT> in;
                     for (WORD k : keys) { INPUT e{}; e.type = INPUT_KEYBOARD; e.ki.wVk = k; in.push_back(e); }
@@ -333,6 +356,9 @@ namespace {
                     SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
                     Sleep(60);
                 }
+#else
+                Log::Write("сценарий: нажатие клавиш в Linux пока не умею");
+#endif
                 break;
             }
             case Step::TypeText: Input::TypeText(Fill(b.text)); Sleep(100); break;
@@ -368,6 +394,7 @@ namespace {
     std::mutex g_startMutex;
     std::unordered_map<std::string, ULONGLONG> g_started; // сценарий сам себя не перезапускает по кругу
 
+#ifdef _WIN32
     // ================================================================ поток триггеров
     struct Armed { Scenarios::Scenario scenario; int block; };
     std::vector<Armed> g_hotkeys;
@@ -448,6 +475,7 @@ namespace {
         }
         return DefWindowProcW(window, message, wParam, lParam);
     }
+#endif
 }
 
 std::vector<std::string> Scenarios::Cases(const std::string& extra) {
@@ -499,7 +527,9 @@ void Scenarios::Save(const std::vector<Scenario>& scenarios) {
         for (const auto& s : scenarios) data.push_back(ToJson(s));
         std::ofstream(File()) << data.dump(2);
     }
+#ifdef _WIN32
     if (g_triggerWindow) PostMessageW(g_triggerWindow, kReload, 0, 0); // новые сочетания и время
+#endif
 }
 
 void Scenarios::Normalize(Scenario& s) {
@@ -586,6 +616,7 @@ std::optional<std::string> Scenarios::TryRun(const std::string& command) {
     return std::nullopt;
 }
 
+#ifdef _WIN32
 void Scenarios::StartTriggers() {
     if (g_triggerThread.joinable()) return;
     std::promise<void> ready;
@@ -616,6 +647,12 @@ void Scenarios::StopTriggers() {
     if (g_triggerThread.joinable()) g_triggerThread.join();
 }
 
+#else
+void Scenarios::StartTriggers() {} // TODO(Linux): горячие клавиши и расписание сценариев
+void Scenarios::SystemNotify(const std::string& title, const std::string& text) { Notify(title, text); }
+void Scenarios::StopTriggers() { g_stopping = true; }
+#endif
+
 const char* Scenarios::StepName(Step step) {
     static const char* kNames[] = { "Открыть", "Открыть ссылку", "Положение окна", "Громкость", "Музыка", "Задержка", "Произнести",
         "Текстовая фраза", "Горячая клавиша", "Условие", "Цикл", "Переключатель", "Установить переменную", "Ничего не делать",
@@ -625,4 +662,8 @@ const char* Scenarios::StepName(Step step) {
     return kNames[static_cast<int>(step)];
 }
 
+#ifdef _WIN32
 int Scenarios::MonitorCount() { return static_cast<int>(Monitors().size()); }
+#else
+int Scenarios::MonitorCount() { return MonitorTotal(); }
+#endif

@@ -3,8 +3,15 @@
 #include "Platform.h"
 #include "Settings.h"
 #include "TextUtils.h"
+#include "State.h"
+#ifndef _WIN32
+#include <fontconfig/fontconfig.h>
+#include <sstream>
+#endif
 
 #include <algorithm>
+#include <unordered_map>
+#include <mutex>
 #include <cmath>
 #include <cstdlib>
 
@@ -36,6 +43,7 @@ namespace {
     bool g_light = false, g_paper = false, g_optionsRead = false;
     ULONGLONG g_modeChecked = 0;
 
+#ifdef _WIN32
     std::string FontFileOf(const std::string& registryName) {
         char file[260] = {};
         DWORD size = sizeof(file);
@@ -56,6 +64,94 @@ namespace {
         if (strong.empty()) strong = FontFileOf(face + " Bold (TrueType)");
         bold = strong.empty() ? plain : strong;
     }
+
+#else
+    // KDE: настройки рабочего стола — ~/.config/kdeglobals
+    std::wstring KdeGlobals() {
+        std::wstring config = Os::Env(L"XDG_CONFIG_HOME");
+        if (config.empty()) config = Os::Env(L"HOME") + L"/.config";
+        return config + L"/kdeglobals";
+    }
+    bool KdeColor(const wchar_t* section, const wchar_t* key, Color& out) { // «r,g,b»
+        const std::string text = Text::ToUtf8(Os::IniGet(KdeGlobals(), section, key, L""));
+        int r = 0, g = 0, b = 0;
+        if (std::sscanf(text.c_str(), "%d,%d,%d", &r, &g, &b) != 3) return false;
+        out = { static_cast<float>(r), static_cast<float>(g), static_cast<float>(b) };
+        return true;
+    }
+
+    // файл шрифта через fontconfig: «Noto Sans:weight=600» → /usr/share/fonts/…ttf
+    std::string MatchFontUncached(const std::string& pattern) {
+        static const bool init = FcInit() == FcTrue;
+        if (!init) return {};
+        std::string file;
+        FcPattern* pat = FcNameParse(reinterpret_cast<const FcChar8*>(pattern.c_str()));
+        if (!pat) return file;
+        FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult result = FcResultNoMatch;
+        if (FcPattern* match = FcFontMatch(nullptr, pat, &result)) {
+            FcChar8* path = nullptr;
+            if (FcPatternGetString(match, FC_FILE, 0, &path) == FcResultMatch && path) file = reinterpret_cast<const char*>(path);
+            FcPatternDestroy(match);
+        }
+        FcPatternDestroy(pat);
+        return file;
+    }
+    // fontconfig ищет шрифт миллисекунды, а спрашивают на каждом кадре островка — запоминаем ответы
+    std::string MatchFont(const std::string& pattern) {
+        static std::mutex m;
+        static std::unordered_map<std::string, std::string> cache;
+        {
+            std::lock_guard lock(m);
+            if (const auto it = cache.find(pattern); it != cache.end()) return it->second;
+        }
+        std::string file = MatchFontUncached(pattern);
+        std::lock_guard lock(m);
+        if (cache.size() > 128) cache.clear();
+        cache[pattern] = file;
+        return file;
+    }
+
+    // шрифт интерфейса KDE: [General] font=Noto Sans,10,-1,5,400,…
+    void SystemFont(std::string& regular, std::string& bold) {
+        // kdeglobals перечитываем не чаще раза в 5 с: спрашивают на каждом кадре островка
+        static std::mutex m;
+        static std::string s_family;
+        static long long s_at = -1;
+        std::string family;
+        {
+            std::lock_guard lock(m);
+            const long long now = static_cast<long long>(NowMs());
+            if (s_at < 0 || now - s_at > 5000) { s_family = Text::ToUtf8(Os::IniGet(KdeGlobals(), L"General", L"font", L"")); s_at = now; }
+            family = s_family;
+        }
+        family = family.substr(0, family.find(','));
+        if (family.empty()) family = "sans-serif";
+        regular = MatchFont(family);
+        bold = MatchFont(family + ":weight=600");
+        if (bold.empty()) bold = regular;
+    }
+
+    // шрифты Windows из списка → похожие свободные (fontconfig сам подставит ближайший, если нет и их)
+    std::string LinuxFace(const std::string& windowsFile) {
+        static const std::pair<const char*, const char*> kMap[] = {
+            { "segoeui.ttf", "Segoe UI,Noto Sans" }, { "seguisb.ttf", "Segoe UI,Noto Sans:weight=600" },
+            { "consola.ttf", "Consolas,monospace" }, { "consolab.ttf", "Consolas,monospace:bold" },
+            { "bahnschrift.ttf", "Bahnschrift,DIN Alternate,Noto Sans:width=87" },
+            { "calibri.ttf", "Calibri,Carlito" }, { "calibrib.ttf", "Calibri,Carlito:bold" },
+            { "trebuc.ttf", "Trebuchet MS,Noto Sans" }, { "trebucbd.ttf", "Trebuchet MS,Noto Sans:bold" },
+            { "verdana.ttf", "Verdana,DejaVu Sans" }, { "verdanab.ttf", "Verdana,DejaVu Sans:bold" },
+            { "georgia.ttf", "Georgia,Gelasio,serif" }, { "georgiab.ttf", "Georgia,Gelasio,serif:bold" },
+            { "times.ttf", "Times New Roman,Liberation Serif,Tinos,serif" }, { "timesbd.ttf", "Times New Roman,Liberation Serif,Tinos,serif:bold" },
+            { "comic.ttf", "Comic Sans MS,Comic Neue" }, { "comicbd.ttf", "Comic Sans MS,Comic Neue:bold" },
+            { "segoepr.ttf", "Segoe Print,cursive" }, { "segoeprb.ttf", "Segoe Print,cursive:bold" },
+            { "segoesc.ttf", "Segoe Script,cursive" }, { "segoescb.ttf", "Segoe Script,cursive:bold" },
+            { "Inkfree.ttf", "Ink Free,cursive" } };
+        for (const auto& [file, pattern] : kMap) if (windowsFile == file) return MatchFont(pattern);
+        return MatchFont("sans-serif");
+    }
+#endif
 
     // миграции настроек вида — те же, что делал старый Theme.cpp (их нельзя потерять)
     void ReadOptions() {
@@ -108,10 +204,16 @@ namespace {
         g_cozyAccent = std::clamp(std::atoi(Config::Value("look", "cozy_accent", "0").c_str()), 0, 4);
     }
 
-    bool WindowsLight() {
+    bool WindowsLight() { // системная тема: светлая?
+#ifdef _WIN32
         DWORD value = 0, size = sizeof(value);
         return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
                             RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value != 0;
+#else // KDE: светлый фон окон в цветовой схеме
+        Color window{};
+        if (!KdeColor(L"Colors:Window", L"BackgroundNormal", window)) return true; // схема не менялась — Breeze, она светлая
+        return 0.2126f * window.r + 0.7152f * window.g + 0.0722f * window.b > 128.0f;
+#endif
     }
 
     Color WindowsAccent() {
@@ -120,9 +222,13 @@ namespace {
         const ULONGLONG now = GetTickCount64();
         if (s_checked == 0 || now - s_checked > 3000) {
             s_checked = now;
+#ifdef _WIN32
             DWORD value = 0, size = sizeof(value); // ABGR
             if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
                 s_color = { static_cast<float>(value & 0xFF), static_cast<float>((value >> 8) & 0xFF), static_cast<float>((value >> 16) & 0xFF) };
+#else // KDE: свой акцент или цвет выделения из схемы
+            if (!KdeColor(L"General", L"AccentColor", s_color)) KdeColor(L"Colors:Selection", L"BackgroundNormal", s_color);
+#endif
         }
         return s_color;
     }
@@ -273,9 +379,16 @@ int Theme::FontScale() { ReadOptions(); return g_fontScale; }
 void Theme::SetSystemDpi(float scale) { g_systemDpi = scale; }
 
 float Theme::SystemTextScale() {
+#ifdef _WIN32
     DWORD value = 100, size = sizeof(value);
     RegGetValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Accessibility", "TextScaleFactor", RRF_RT_REG_DWORD, nullptr, &value, &size);
     return std::clamp(value / 100.0f, 1.0f, 1.6f);
+#else // KDE: размер шрифта интерфейса относительно стандартных 10 pt
+    const std::string font = Text::ToUtf8(Os::IniGet(KdeGlobals(), L"General", L"font", L""));
+    const size_t comma = font.find(',');
+    const float points = comma == std::string::npos ? 10.0f : static_cast<float>(std::atof(font.c_str() + comma + 1));
+    return std::clamp(points > 0 ? points / 10.0f : 1.0f, 1.0f, 1.6f);
+#endif
 }
 
 void Theme::FontFiles(std::string& regular, std::string& bold) {
@@ -283,11 +396,18 @@ void Theme::FontFiles(std::string& regular, std::string& bold) {
     const FontFace& chosen = kFaces[g_face];
     regular = chosen.regular, bold = chosen.bold;
     if (g_face == 0) SystemFont(regular, bold);
+#ifdef _WIN32
     const auto full = [](std::string& f) {
         if (f.empty()) return;
         f = f[0] == '@' ? Text::ToUtf8(Text::RuntimeDirectory()) + "\\fonts\\" + f.substr(1)
           : (f.find('\\') == std::string::npos && f.find(':') == std::string::npos ? std::string("C:\\Windows\\Fonts\\") + f : f);
     };
+#else // SystemFont уже дал полные пути; свои шрифты — из runtime/fonts, шрифты Windows — похожие свободные
+    const auto full = [](std::string& f) {
+        if (f.empty() || f[0] == '/') return;
+        f = f[0] == '@' ? Text::ToUtf8(Text::RuntimeDirectory()) + "/fonts/" + f.substr(1) : LinuxFace(f);
+    };
+#endif
     full(regular);
     full(bold);
 }

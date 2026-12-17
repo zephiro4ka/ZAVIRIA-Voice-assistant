@@ -351,7 +351,7 @@ namespace {
         // разделы и страницы
         { "Общее", G::Gear, T::Blu }, { "Голос и слух", G::Voice, T::Vio }, { "Нейросеть", G::Ai, T::Blu }, { "Внешний вид", G::Look, T::Ros },
         { "Виджеты", G::Widgets, T::Tea }, { "Телефон", G::Phone, T::Pea }, { "Безопасность", G::Shield, T::Tea }, { "Безопасность и связь", G::Shield, T::Tea },
-        { "О приложении", G::Info, T::Vio }, { "Островок", G::Island, T::Pea }, { "Круговое меню", G::Pie, T::Vio }, { "Переводчик экрана", G::Translate, T::Blu },
+        { "О приложении", G::Info, T::Vio }, { "Островок", G::Island, T::Pea }, { "Круговое меню", G::Pie, T::Vio }, { "Особые клавиши", G::Keys, T::Pea }, { "Мышь поверх игры", G::Game, T::Pea }, { "Переводчик экрана", G::Translate, T::Blu },
         { "Окно нагрузки", G::Chip, T::Amb }, { "Процессы", G::Chip, T::Amb }, { "Синхронизация", G::Refresh, T::Pea }, { "ИИ и голос", G::Ai, T::Blu },
         { "Оверлей", G::Overlay, T::Vio }, { "Оверлей и островок", G::Island, T::Pea }, { "Приложение", G::Gear, T::Blu }, { "Поверх экрана", G::Overlay, T::Vio },
         { "Все инструменты поверх окон", G::Layers, T::Amb },

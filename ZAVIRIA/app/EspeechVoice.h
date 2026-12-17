@@ -10,7 +10,8 @@ namespace EspeechVoice {
     constexpr int kSampleRate = 48000;
 
     bool Installed();   // есть Python, сервер и модель
-    void Start();       // в фоне: запустить сервер и загрузить модель
+    void Start();       // в фоне: запустить сервер и загрузить модель (после простоя сервер сам выгружается — Start поднимет снова)
+    void Prewarm();     // услышали обращение к Ави — поднять голос заранее, пока человек договаривает
     bool IsReady();
     bool Failed();      // сервер не запустился (или нечего запускать) — тогда можно запасной голос
     std::vector<float> Synthesize(const std::string& text);

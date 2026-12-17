@@ -1,4 +1,5 @@
 #include "Ears.h"
+#include "EspeechVoice.h"
 
 #include "Lang.h"
 #include "Launcher.h"
@@ -10,6 +11,7 @@
 #include "LocalAi.h"
 #include "Log.h"
 #include "ModelStore.h"
+#include "IdleUnload.h"
 #include "Settings.h"
 #include "SileroVoice.h"
 #include "SpeechHealth.h"
@@ -20,6 +22,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "../miniaudio.h"
 #include "../whisper.h"
+#include "../ggml-backend.h"
 #include "../third_party/nlohmann/json.hpp"
 
 #include <algorithm>
@@ -32,6 +35,40 @@
 #include <vector>
 
 namespace {
+    // ggml из пакетов Linux держит CPU и Vulkan в отдельных модулях (/usr/lib/ggml) — их надо подгрузить до whisper,
+    // иначе устройств ноль и ggml падает. В Windows всё вшито при сборке.
+    void LoadBackends() {
+#ifndef _WIN32
+        static std::once_flag once;
+        std::call_once(once, [] { ggml_backend_load_all(); });
+#endif
+    }
+    whisper_context* InitWhisper(const char* path, whisper_context_params params) {
+        LoadBackends();
+        // на ноутбуке первой идёт встроенная видеокарта — берём дискретную, если она есть (номер среди GPU, как считает whisper)
+        ggml_backend_dev_t chosen = nullptr;
+        for (size_t i = 0, gpu = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+            if (!chosen || type == GGML_BACKEND_DEVICE_TYPE_GPU) chosen = ggml_backend_dev_get(i);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU) { params.gpu_device = static_cast<int>(gpu); break; }
+            ++gpu;
+        }
+        // Видеопамяти мало (её заняла нейросеть или игра) — на видеокарте загрузка падает целиком, а не возвращает ошибку.
+        // Поэтому заранее: файл модели + место на расчёты; не влезает — распознаём процессором
+        if (params.use_gpu && chosen) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(chosen, &free, &total);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(Os::FsPath(Text::ToWide(path)), ec);
+            const unsigned long long need = ec ? 0ULL : size + size / 4 + (512ULL << 20);
+            if (free > 0 && need > 0 && free < need) {
+                params.use_gpu = false;
+                Log::Write("распознавание: на видеокарте свободно " + std::to_string(free >> 20) + " МБ, модели нужно ≈" + std::to_string(need >> 20) + " МБ — работаю на процессоре");
+            }
+        }
+        return whisper_init_from_file_with_params(path, params);
+    }
     // «Стоп», «хватит», «замолчи», «Аня, стоп» — но не её собственные слова из колонок (их видно в подписи)
     bool IsStopWhileSpeaking(const std::string& heard) {
         const std::wstring text = Text::LowerRu(Text::ToWide(heard));
@@ -94,7 +131,9 @@ namespace {
 
     // [ears] gpu=1 (по умолч.): whisper считает на видеокарте через Vulkan (ggml 1.9.6) — фраза ~0,15 с вместо 1–2 с
     // на процессоре, точность та же (замер: тексты совпали). Нет Vulkan/видеокарты — whisper сам остаётся на процессоре.
-    bool UseGpu() { return Config::Value("ears", "gpu", "1") == "1"; }
+    // видеокарта отказала посреди работы (кончилась видеопамять — её заняли нейросеть и голос): до перезапуска — процессор
+    std::atomic<bool> g_gpuFailed{ false };
+    bool UseGpu() { return !g_gpuFailed && Config::Value("ears", "gpu", "1") == "1"; }
 
     // Модели, от которых отказались в этом запуске: не прошли проверку или раз за разом не разбирали речь
     std::mutex g_skipMutex;
@@ -113,7 +152,7 @@ namespace {
     }
 
     std::wstring FindModelFile(const wchar_t* only = nullptr) {
-        static const wchar_t* kAll[] = { L"ggml-zaviria-ru.bin", L"ggml-small.bin", L"ggml-small-q5_1.bin", L"ggml-base.bin", L"ggml-tiny.bin", L"ggml-medium-q5_0.bin", L"ggml-medium.bin", L"ggml-large-v3-turbo-q5_0.bin" }; // сначала быстрые
+        static const wchar_t* kAll[] = { L"ggml-zaviria-ru.bin", L"ggml-small.bin", L"ggml-zaviria-turbo.bin", L"ggml-small-q5_1.bin", L"ggml-base.bin", L"ggml-tiny.bin", L"ggml-medium-q5_0.bin", L"ggml-medium.bin", L"ggml-large-v3-turbo-q5_0.bin" }; // сначала быстрые
         const std::wstring chosen = Text::ToWide(Config::Value("ears", "model", "ggml-small.bin"));
         std::vector<const wchar_t*> kNames;
         if (only) kNames.push_back(only);
@@ -123,7 +162,8 @@ namespace {
         for (int level = 0; level < 4; ++level) {
             for (const wchar_t* sub : kSubdirs) {
                 for (const wchar_t* name : kNames) {
-                    const std::wstring path = dir + sub + L"\\" + name;
+                    std::wstring path = dir + sub + L"\\" + name;
+                    if constexpr (Os::kSep != L'\\') for (wchar_t& c : path) if (c == L'\\') c = Os::kSep;
                     const DWORD attributes = GetFileAttributesW(path.c_str());
                     if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) && (only || !Skipped(path))) return path;
                 }
@@ -234,6 +274,10 @@ namespace {
         return cached;
     }
 
+    void GpuFailed(const char* why) {
+        if (!g_gpuFailed.exchange(true)) Log::Write(std::string("распознавание: видеокарта отказала (") + (why ? why : "?") + ") — перехожу на процессор");
+        g_reload = true; // модель перезагрузится уже без видеокарты
+    }
     std::string Transcribe(whisper_context* ctx, std::vector<float>& pcm, whisper_state* state = nullptr) {
         if (Config::Value("ears", "clean", "1") == "1") CleanAudio(pcm); // [ears] clean=0 — выключить, если вдруг мешает
         // тихий микрофон → нормальная громкость
@@ -299,7 +343,10 @@ namespace {
                             : std::clamp(static_cast<int>(seconds * 50.0f) + 160, minWindow, 1500);
 
         if (state) { // черновик на лету: быстро и только текст
-            if (whisper_full_with_state(ctx, state, p, pcm.data(), static_cast<int>(pcm.size())) != 0) return {};
+            int rc = -1;
+            try { rc = whisper_full_with_state(ctx, state, p, pcm.data(), static_cast<int>(pcm.size())); }
+            catch (const std::exception& e) { GpuFailed(e.what()); return {}; }
+            if (rc != 0) return {};
             std::string draft;
             double sure = 0.0;
             int count = 0;
@@ -316,7 +363,8 @@ namespace {
                                             [&](int t) { return whisper_full_get_token_data_from_state(state, 0, t).p; });
             return DropRepeats(Text::Trim(draft));
         }
-        g_decodeFailed = whisper_full(ctx, p, pcm.data(), static_cast<int>(pcm.size())) != 0;
+        try { g_decodeFailed = whisper_full(ctx, p, pcm.data(), static_cast<int>(pcm.size())) != 0; }
+        catch (const std::exception& e) { GpuFailed(e.what()); g_decodeFailed = true; return {}; }
         if (g_decodeFailed) return {};
         std::string text;
         double sureSum = 0.0;
@@ -398,7 +446,7 @@ namespace {
         if (!ctx) {
             whisper_context_params params = whisper_context_default_params();
             params.use_gpu = UseGpu();
-            ctx = whisper_init_from_file_with_params(Text::ToUtf8(modelPath).c_str(), params);
+            ctx = InitWhisper(Text::ToUtf8(modelPath).c_str(), params);
             if (!ctx) return {};
         }
         return Transcribe(ctx, pcm);
@@ -425,7 +473,7 @@ namespace {
                     if (g_liveWanted.load() && !draft.empty() && !Text::IsWhisperGarbage(draft)) {
                         std::string command;
                         const bool mine = g_app.pttArmed.load() || NowMs() < g_app.followUpUntil.load() || Text::FindWakeWord(draft, command, Config::Get().assistant);
-                        if (mine) { Caption::Set(draft, true); Ai::Prewarm(); g_app.capturing = true; } // чужой разговор на экран не выводим; нейросеть просыпается заранее
+                        if (mine) { Caption::Set(draft, true); Ai::Prewarm(); EspeechVoice::Prewarm(); g_app.capturing = true; } // чужой разговор на экран не выводим; нейросеть просыпается заранее
                     }
                 }
             }
@@ -433,12 +481,28 @@ namespace {
         }
     }
 
+    // Простой → whisper выгружается (сотни МБ памяти и видеопамяти). Голос (VAD — лёгкий детектор речи) слышен и без него:
+    // на первый же звук модель поднимается в фоне, пока человек договаривает, и звук не теряется — он копится в VAD
+    std::atomic<whisper_context*> g_warmCtx{ nullptr };
+    std::atomic<bool> g_warming{ false };
+    void WarmWhisper(const std::wstring& path) {
+        if (path.empty() || g_warming.exchange(true)) return;
+        std::thread([path] {
+            whisper_context_params params = whisper_context_default_params();
+            params.use_gpu = UseGpu();
+            if (whisper_context* fresh = InitWhisper(Text::ToUtf8(path).c_str(), params)) {
+                if (whisper_context* old = g_warmCtx.exchange(fresh)) whisper_free(old);
+            }
+            g_warming = false;
+        }).detach();
+    }
+
     void StopLive() {
         g_liveWanted = false;
         while (g_liveBusy.load()) Sleep(2);
     }
 
-    std::string FileName(const std::wstring& path) { return Text::ToUtf8(std::filesystem::path(path).filename().wstring()); }
+    std::string FileName(const std::wstring& path) { return Text::ToUtf8(Os::FromFsPath(Os::FsPath(path).filename())); }
     std::wstring ChosenModel() { return FindModelFile(Text::ToWide(Config::Value("ears", "model", "ggml-small.bin")).c_str()); }
 
     // Самопроверка модели после загрузки, заодно прогрев: первая фраза распознаётся так же быстро, как остальные.
@@ -463,7 +527,7 @@ namespace {
         auto load = [](const std::wstring& file) {
             whisper_context_params params = whisper_context_default_params();
             params.use_gpu = UseGpu();
-            return whisper_init_from_file_with_params(Text::ToUtf8(file).c_str(), params);
+            return InitWhisper(Text::ToUtf8(file).c_str(), params);
         };
         std::wstring slow; // медленная, но рабочая — на случай, если быстрее ничего нет
         whisper_context* ctx = nullptr;
@@ -615,6 +679,16 @@ namespace {
         std::vector<float> pending;
         Clock liveShared = 0;
         int strikes = 0; // обращённые к ней фразы подряд, которые whisper не разобрал
+        Clock lastVoice = NowMs(); // последняя речь — для выгрузки whisper по простою
+        auto takeWarm = [&](bool wait) { // подхватить модель, поднятую в фоне
+            if (wait) for (int i = 0; i < 600 && g_warming.load() && g_app.running; ++i) Sleep(20);
+            if (whisper_context* w = g_warmCtx.exchange(nullptr)) {
+                if (ctx) { whisper_free(w); return; }
+                ctx = w;
+                liveState = whisper_init_state(ctx);
+                Log::Write("распознавание: модель снова в памяти");
+            }
+        };
 
         while (g_app.running) {
             Sleep(15);
@@ -693,6 +767,16 @@ namespace {
                 }
                 g_liveBusy = false;
             }
+            takeWarm(false);
+            if (ctx && !vad.InSpeech() && !g_warming && IdleUnload::Expired(NowMs() - lastVoice)) {
+                StopLive();
+                g_liveBusy = true;
+                if (liveState) { whisper_free_state(liveState); liveState = nullptr; }
+                whisper_free(ctx);
+                ctx = nullptr;
+                g_liveBusy = false;
+                Log::Write("распознавание: whisper выгружен после простоя — поднимется на первый звук речи");
+            }
             const Settings cfg = Config::Get();
             // пока Аня говорит — слушаем только «стоп» (свою речь из колонок она отбрасывает); пока думает — не слушаем вовсе
             const bool bargeIn = g_app.micEnabled && g_app.speaking && !g_app.thinking;
@@ -723,6 +807,11 @@ namespace {
                 g_app.PushLevel(level);
 
                 const auto event = vad.Feed(frame, rms, bargeIn ? 450 : cfg.silenceMs);
+                if (vad.InSpeech()) {
+                    lastVoice = NowMs();
+                    if (!ctx && !SileroVoice::AsrReady()) WarmWhisper(modelPath);
+                }
+                if (event == VoiceDetector::Event::Finished && !ctx && !SileroVoice::AsrReady()) takeWarm(true); // фраза закончилась раньше, чем модель поднялась — дождаться
                 if (bargeIn) { // во время её речи: короткая фраза со стоп-словом — замолчать
                     if (event == VoiceDetector::Event::Finished) {
                         if (vad.VoicedMs() >= kMinBurstMs && vad.VoicedMs() <= 3000 && IsStopWhileSpeaking(Recognize(ctx, modelPath, vad.Segment()))) {
@@ -854,7 +943,7 @@ void Ears::Bench(const std::string& rawFile) {
             if (path.empty()) continue;
             whisper_context_params params = whisper_context_default_params();
             params.use_gpu = UseGpu();
-            whisper_context* ctx = whisper_init_from_file_with_params(Text::ToUtf8(path).c_str(), params);
+            whisper_context* ctx = InitWhisper(Text::ToUtf8(path).c_str(), params);
             if (!ctx) continue;
             std::vector<float> pcm = sound;
             const Clock start = NowMs();

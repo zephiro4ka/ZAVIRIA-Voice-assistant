@@ -4,7 +4,9 @@
 #include "Platform.h"
 #include "AudioOut.h"
 #include "Lang.h"
+#ifdef _WIN32
 #include "NeuralVoice.h"
+#endif
 #include "EspeechVoice.h"
 #include "SileroVoice.h"
 #include "ChatterboxVoice.h"
@@ -12,8 +14,10 @@
 #include "State.h"
 #include "TextUtils.h"
 
+#ifdef _WIN32
 #include <sapi.h>
 #include <sphelper.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -25,7 +29,9 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "ole32.lib")
+#endif
 
 namespace {
     std::thread g_thread;
@@ -121,6 +127,7 @@ namespace {
         return parts;
     }
 
+#ifdef _WIN32
     void SpeakNeural(const std::string& text, const std::string& style) {
         const Settings cfg = Config::Get();
         const float speed = (1.0f + cfg.rate * 0.06f) * (g_replyMode.load() == 1 ? 0.94f : 1.0f); // тихий ответ — неторопливый
@@ -140,6 +147,8 @@ namespace {
         ShapeLoudness(wav, text);
         AudioOut::Push(wav, NeuralVoice::SampleRate()); // играет в фоне — тем временем готовим следующую фразу
     }
+
+#endif
 
     // ================================================================ Silero
     // false — Silero ещё не готов или не ответил (тогда скажем другим голосом)
@@ -184,6 +193,7 @@ namespace {
         return true;
     }
 
+#ifdef _WIN32
     // ================================================================ голоса Windows (SAPI)
     constexpr float kVisemeOpenness[22] = { 0.0f, 0.85f, 1.0f, 0.9f, 0.7f, 0.6f, 0.5f, 0.45f, 0.8f, 0.95f, 0.8f,
                                             0.9f, 0.35f, 0.4f, 0.3f, 0.3f, 0.3f, 0.35f, 0.2f, 0.4f, 0.3f, 0.1f };
@@ -264,6 +274,8 @@ namespace {
         g_app.mouth = 0.0f;
     }
 
+#endif
+
     // ================================================================ поток голоса
     // Дождаться, пока доиграет нейроголос (или пока не появится новая фраза / не попросят замолчать)
     void WaitPlaybackOrNext() {
@@ -272,12 +284,16 @@ namespace {
     }
 
     void RunLoop() {
+#ifdef _WIN32
         ComPtr<ISpVoice> sapi;
         CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, reinterpret_cast<void**>(&sapi));
         if (sapi) {
             const ULONGLONG interest = SPFEI(SPEI_VISEME) | SPFEI(SPEI_WORD_BOUNDARY) | SPFEI(SPEI_END_INPUT_STREAM);
             sapi->SetInterest(interest, interest);
         }
+#else
+        const bool sapi = false; // в Linux запасного системного голоса нет — только Ави
+#endif
         const bool speakers = AudioOut::Start(EspeechVoice::kSampleRate);
         // Голос один — Ави (его решение: остальные модели удалены, Ави стоит всегда и не сбивается).
         // Голос Windows — только запасной, если сервер Ави не поднялся; в списке его нет.
@@ -285,11 +301,19 @@ namespace {
         constexpr const wchar_t* kChatterbox = L"Chatterbox — новый голос Ави";
         if (Config::Get().voice != kAvi && !(Config::Get().voice == kChatterbox && ChatterboxVoice::Installed()))
             Config::Update([&](Settings& s) { s.voice = kAvi; });
-        if (EspeechVoice::Installed()) EspeechVoice::Start();
+        // голос поднимается по делу: на «Ави» (прогрев) или к первой фразе — и выгружается после простоя.
+        // В Linux голоса может ещё не быть — тогда Start сам поставит его в фоне (один раз)
+        if (!EspeechVoice::Installed()) {
+#ifndef _WIN32
+            EspeechVoice::Start();
+#endif
+        }
         if (Config::Get().voice == kChatterbox && ChatterboxVoice::Installed()) ChatterboxVoice::Start(); // прогрев заранее // грузим сразу при запуске, чтобы первая фраза не ждала
         std::vector<Voice::Info> fallback;
+#ifdef _WIN32
         EnumerateSapi(SPCAT_VOICES, fallback);
         EnumerateSapi(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices", fallback);
+#endif
         {
             std::lock_guard lock(g_voicesMutex);
             g_voices = { { kAvi, L"espeech:avi", true, true, true } };
@@ -324,10 +348,14 @@ namespace {
             if (chatterbox && SpeakChatterbox(text)) {
                 // сказали голосом Chatterbox
             } else if (!SpeakEspeech(text)) { // Ави не ответила (сервер не поднялся) — запасной русский женский голос Windows
+#ifdef _WIN32
                 const Voice::Info* chosen = nullptr;
                 for (const auto& v : fallback) if (v.female && v.russian) { chosen = &v; break; }
                 g_voiceDirty = true;
                 SpeakSapi(sapi.p, text, chosen);
+#else
+                Log::Write("голос: Ави ещё не готова (ставится или нет образца голоса) — фраза только текстом");
+#endif
             }
 
             if (QueueEmpty()) WaitPlaybackOrNext();
@@ -340,9 +368,13 @@ namespace {
     }
 
     void Run() {
+#ifdef _WIN32
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         RunLoop(); // все COM-объекты освобождаются внутри, до CoUninitialize
         CoUninitialize();
+#else
+        RunLoop();
+#endif
     }
 }
 

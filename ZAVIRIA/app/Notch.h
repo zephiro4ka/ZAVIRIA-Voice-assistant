@@ -16,5 +16,7 @@ namespace Notch {
     // живой пример для настроек: 0 покой, 1 слушает, 2 музыка — островок рисует кадр в своём потоке,
     // TakePreview отдаёт его (BGRA, обычная альфа, обрезан по островку) один раз
     void RequestPreview(int state);
+    // «мышь поверх игры» (KeyBinds): пока on — островок раскрыт с музыкой и забирает фокус, чтобы игра отпустила курсор
+    void MouseMode(bool on);
     bool TakePreview(int* state, std::vector<unsigned char>* bgra, int* width, int* height);
 }

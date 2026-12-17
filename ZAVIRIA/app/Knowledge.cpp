@@ -38,7 +38,7 @@ namespace {
 
     std::string L(const char* ru, const char* en) { return Lang::IsEnglish() ? en : ru; }
     int Today() { return static_cast<int>(std::time(nullptr) / 86400); }
-    std::filesystem::path Here(const wchar_t* file) { return std::filesystem::path(Text::DataFile(file)); }
+    std::filesystem::path Here(const wchar_t* file) { return Os::FsPath(Text::DataFile(file)); }
 
     bool HasCyrillic(const std::wstring& w) { return std::any_of(w.begin(), w.end(), [](wchar_t c) { return c >= 0x400 && c <= 0x4FF; }); }
     bool HasLatin(const std::wstring& w) { return std::any_of(w.begin(), w.end(), [](wchar_t c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }); }
@@ -377,9 +377,7 @@ namespace {
         if (html.size() > 800'000) html.resize(800'000);
         const std::string head = Text::ToUtf8(Text::LowerRu(Text::ToWide(html.substr(0, 3000))));
         if (head.find("windows-1251") != std::string::npos) {
-            std::wstring wide(html.size(), L'\0');
-            wide.resize(MultiByteToWideChar(1251, 0, html.data(), static_cast<int>(html.size()), wide.data(), static_cast<int>(wide.size())));
-            html = Text::ToUtf8(wide);
+            html = Text::ToUtf8(Os::FromCp1251(html));
         }
         std::string out;
         for (size_t i = 0; i < html.size();) {

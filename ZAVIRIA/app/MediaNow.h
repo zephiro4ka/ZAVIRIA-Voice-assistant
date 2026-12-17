@@ -10,9 +10,12 @@ namespace MediaNow {
         bool present = false;   // что-то открыто в плеере
         bool playing = false;
         std::string title, artist, album, app;
+        std::string artUrl;                 // адрес обложки в интернете (https), если плеер его даёт — для статуса в Discord
         double position = 0, duration = 0; // секунды (0 — плеер не сообщает)
         double rate = 1.0;                  // скорость воспроизведения (1 — обычная)
         unsigned long long sampledAt = 0;   // GetTickCount64, когда посчитана position — дальше её досчитывают по часам
+        std::string nextTitle, nextArtist, nextAlbum; // следующий в очереди плеера (если плеер её даёт) — заготовить текст
+        double nextDuration = 0;
     };
 
     void Start();

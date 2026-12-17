@@ -13,6 +13,7 @@
 #include "State.h"
 #include "TextUtils.h"
 #include "ThemeCore.h"
+#include "WebSearch.h"
 
 #include "Http.h"
 
@@ -33,7 +34,9 @@ namespace {
     constexpr UINT kUpdateMsg = WM_APP + 40;
     constexpr int kEditId = 501;
 
-    struct Result { std::string title, url, site, snippet; };
+    using Result = WebSearch::Result;
+    std::vector<Result> Search(const std::string& query, size_t limit) { return WebSearch::Find(query, limit); }
+    using WebSearch::QueryFromText;
 
     // ---------------------------------------------------------------- состояние окошка (один экземпляр)
     std::mutex g_mutex;
@@ -86,85 +89,6 @@ namespace {
         g_fEdit = font(14, FW_NORMAL);
     }
 
-    // ---------------------------------------------------------------- поиск в интернете (DuckDuckGo, страница без скриптов)
-    std::string Unescape(std::string s) {
-        static const std::pair<const char*, const char*> kEnt[] = { { "&amp;", "&" }, { "&quot;", "\"" }, { "&#x27;", "'" }, { "&#39;", "'" },
-                                                                    { "&lt;", "<" }, { "&gt;", ">" }, { "&nbsp;", " " } };
-        for (const auto& [from, to] : kEnt)
-            for (size_t at; (at = s.find(from)) != std::string::npos;) s.replace(at, std::strlen(from), to);
-        return s;
-    }
-    std::string StripTags(const std::string& html) {
-        std::string out;
-        bool tag = false;
-        for (char c : html) {
-            if (c == '<') tag = true;
-            else if (c == '>') tag = false;
-            else if (!tag) out.push_back(c);
-        }
-        return Text::Trim(Unescape(out));
-    }
-    std::string UrlDecode(const std::string& s) {
-        std::string out;
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '%' && i + 2 < s.size() && isxdigit(static_cast<unsigned char>(s[i + 1])) && isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-                out.push_back(static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16)));
-                i += 2;
-            } else out.push_back(s[i] == '+' ? ' ' : s[i]);
-        }
-        return out;
-    }
-    std::string SiteOf(const std::string& url) {
-        size_t from = url.find("://");
-        from = from == std::string::npos ? 0 : from + 3;
-        std::string host = url.substr(from, url.find('/', from) - from);
-        if (host.rfind("www.", 0) == 0) host = host.substr(4);
-        return host;
-    }
-    std::vector<Result> WebSearch(const std::string& query, size_t limit) {
-        std::vector<Result> out;
-        if (Text::Trim(query).empty()) return out;
-        const std::string html = Http::Get("https://html.duckduckgo.com/html/?q=" + Text::UrlEncode(query) + "&kl=" + (Lang::IsEnglish() ? "us-en" : "ru-ru"), 8000);
-        for (size_t at = html.find("class=\"result__a\""); at != std::string::npos && out.size() < limit; at = html.find("class=\"result__a\"", at + 10)) {
-            const size_t href = html.find("href=\"", at);
-            if (href == std::string::npos) break;
-            const size_t hrefEnd = html.find('"', href + 6);
-            std::string link = Unescape(html.substr(href + 6, hrefEnd - href - 6));
-            if (const size_t u = link.find("uddg="); u != std::string::npos) link = UrlDecode(link.substr(u + 5, link.find('&', u) - u - 5));
-            if (link.rfind("//", 0) == 0) link = "https:" + link;
-            if (link.rfind("http://", 0) != 0 && link.rfind("https://", 0) != 0) continue;
-            if (link.find("duckduckgo.com/y.js") != std::string::npos) continue; // реклама
-            const size_t titleEnd = html.find("</a>", hrefEnd);
-            const std::string title = StripTags(html.substr(html.find('>', hrefEnd) + 1, titleEnd - html.find('>', hrefEnd) - 1));
-            std::string snippet;
-            const size_t next = html.find("class=\"result__a\"", at + 10);
-            if (const size_t sn = html.find("class=\"result__snippet\"", titleEnd); sn != std::string::npos && sn < next) {
-                const size_t open = html.find('>', sn), close = html.find("</a>", open);
-                if (open != std::string::npos && close != std::string::npos) snippet = StripTags(html.substr(open + 1, close - open - 1));
-            }
-            if (title.empty()) continue;
-            if (std::any_of(out.begin(), out.end(), [&](const Result& r) { return r.url == link; })) continue;
-            out.push_back({ title, link, SiteOf(link), snippet });
-        }
-        return out;
-    }
-
-    // запрос из распознанного текста: первые слова, без лишних знаков
-    std::string QueryFromText(const std::string& text, size_t maxWords) {
-        std::wstring w = Text::ToWide(text), out;
-        size_t words = 0;
-        bool space = true;
-        for (wchar_t c : w) {
-            const bool letter = IsCharAlphaNumericW(c) || c == L'-' || c == L'\'' || c == L'.';
-            if (letter) {
-                if (space && !out.empty()) { if (++words >= maxWords) break; out.push_back(L' '); }
-                out.push_back(c);
-                space = false;
-            } else space = true;
-        }
-        return Text::Trim(Text::ToUtf8(out));
-    }
-
     bool AiReady() { return Ai::Enabled() && (g_app.aiReady || Ai::CloudOn()); }
 
     void Post() { if (g_wnd) PostMessageW(g_wnd, kUpdateMsg, 0, 0); }
@@ -193,8 +117,8 @@ namespace {
             Post();
             std::vector<Result> exact, similar;
             const std::string phrase = QueryFromText(ocr, 8);
-            if (!phrase.empty() && phrase.find(' ') != std::string::npos) exact = WebSearch("\"" + phrase + "\"", 3);
-            if (!query.empty()) similar = WebSearch(query, 8);
+            if (!phrase.empty() && phrase.find(' ') != std::string::npos) exact = Search("\"" + phrase + "\"", 3);
+            if (!query.empty()) similar = Search(query, 8);
             similar.erase(std::remove_if(similar.begin(), similar.end(), [&](const Result& r) {
                 return std::any_of(exact.begin(), exact.end(), [&](const Result& e) { return e.url == r.url; });
             }), similar.end());
@@ -239,7 +163,7 @@ namespace {
                                               "\nAnswer " + lang + ", briefly (1-4 sentences), no markdown.", image, false));
             }
             if (answer.empty()) { // без нейросети (или она не ответила) — отвечает поиск: вопрос + о чём картинка
-                found = WebSearch(Text::Trim(question + " " + query), 6);
+                found = Search(Text::Trim(question + " " + query), 6);
                 if (!found.empty() && !found[0].snippet.empty()) answer = found[0].snippet + " — " + found[0].site;
             }
             std::lock_guard lock(g_mutex);

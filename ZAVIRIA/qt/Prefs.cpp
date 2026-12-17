@@ -1,4 +1,5 @@
 #include "Prefs.h"
+#include "KeyBinds.h"
 
 #include "Autostart.h"
 #include "DiscordRpc.h"
@@ -74,12 +75,13 @@ namespace {
     // после записи строки ini — кому сказать
     void AfterIni(const std::string& section, const std::string& key) {
         if (section == "overlay") { Config::ForgetSection("overlay"); Notch::Reload(); Overlay::Reload(); }
-        else if (section == "translate" || (section == "search" && key != "files")) ScreenTranslate::Reload();
+        else if (section == "translate" || section == "screenshot" || (section == "search" && key != "files")) ScreenTranslate::Reload();
         else if (section == "telegram") Telegram::Reload();
         else if (section == "discord") DiscordRpc::Reload();
         else if (section == "rates") Rates::Reload();
         else if (section == "look") Theme::ReloadOptions();
         else if (section == "pie" && key == "trigger") PieMenu::ReloadTrigger();
+        else if (section == "keys") KeyBinds::Reload();
         else if (section == "ai" && key == "cloud") Ai::CloudChanged();
     }
 
@@ -106,7 +108,8 @@ Prefs::Prefs(QObject* parent) : QObject(parent) {
         const std::string now = std::to_string(p.running) + std::to_string(p.done >> 20) + p.status + std::to_string(static_cast<int>(login.phase)) +
                                 TelegramLogin::Account() + Telegram::Status();
         bool got = false;
-        for (const auto& [owner, section, key] : { std::tuple{ 1, "translate", "hotkey" }, std::tuple{ 2, "search", "hotkey" }, std::tuple{ 10, "pie", "trigger" } }) {
+        for (const auto& [owner, section, key] : { std::tuple{ 1, "translate", "hotkey" }, std::tuple{ 2, "search", "hotkey" }, std::tuple{ 3, "screenshot", "hotkey" }, std::tuple{ 10, "pie", "trigger" },
+                                                    std::tuple{ 20, "keys", "mouse_key" }, std::tuple{ 21, "keys", "bind1_key" }, std::tuple{ 22, "keys", "bind2_key" }, std::tuple{ 23, "keys", "bind3_key" } }) {
             std::string trigger;
             if (!PieMenu::TakeCaptured(trigger, owner) || trigger.empty()) continue;
             if (owner == 10) { // у кругового меню сочетаний до 8 через «;» — меняем первое
@@ -191,6 +194,7 @@ QVariantList Prefs::options(const QString& id) const {
         const int first = ModelStore::SpeechFirst();
         for (int i = 0; i < first + ModelStore::SpeechCount(); ++i) {
             const auto& m = ModelStore::Get(i);
+            if (!m.files[0].url && !ModelStore::Installed(i)) continue; // скачать её неоткуда — не показываем кнопку, которая ничего не даст
             out.push_back(QVariantMap{ { "text", Q(m.name) }, { "value", i }, { "about", Q(m.about) }, { "tech", Q(m.tech) },
                                        { "speech", i >= first }, { "installed", ModelStore::Installed(i) },
                                        { "sizeMb", static_cast<double>(ModelStore::SizeOf(i) >> 20) }, { "path", Q(ModelStore::Path(i)) } });
@@ -224,11 +228,15 @@ void Prefs::act(const QString& id, const QVariant& arg) {
     else if (id == "downloadCancel") ModelStore::Cancel();
     else if (id == "useSpeech") { Config::SetValue("ears", "model", S(QFileInfo(arg.toString()).fileName())); Ears::ReloadModel(); }
     else if (id == "resetAll") Uninstall::ResetSettings();
+    else if (id == "removeAll") Uninstall::RemoveEverything();
+    else if (id == "openSite") QDesktopServices::openUrl(QUrl(QStringLiteral("https://zaviria.org")));
+    else if (id == "openSupport") QDesktopServices::openUrl(QUrl(QStringLiteral("https://t.me/ZAVIRIA_support")));
     else if (id == "tour") emit tourRequested();
     else if (id == "fpsExact") std::thread([] { Fps::AllowExact(); }).detach(); // окно Windows «Разрешить?» — не держим интерфейс
     else if (id == "installUpdate") Updater::InstallNow();
     else if (id == "openLog") QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdWString(Text::LogFile(L"zaviria.log"))));
     else if (id == "capture") PieMenu::StartCapture(arg.toInt());
+    else if (id == "inputAccess") KeyBinds::RequestAccess();
     else if (id == "lookSave") LookFile::SaveWithDialog();
     else if (id == "lookOpen") LookFile::OpenWithDialog();
     else if (id == "wallFile") {
@@ -261,6 +269,14 @@ QString Prefs::status(const QString& id) const {
         return all.empty() ? QString() : Q(Lang::Tr(PieMenu::TriggerName(all).c_str()));
     }
     if (id == "look") return Q(Lang::Tr(LookFile::Status().c_str()));
+    if (id == "source") { // откуда скачан установщик — запоминает сам установщик; иначе честно «не знаю»
+        const std::string from = Config::Value("app", "source", "");
+        if (from.empty()) return QCoreApplication::translate("Prefs", "неизвестно");
+        const QUrl url(Q(from));
+        const QString host = url.host().isEmpty() ? Q(from) : url.host();
+        const bool official = host == QLatin1String("zaviria.org") || host.endsWith(QLatin1String(".zaviria.org")) || from.find("github.com/zephiro4ka/") != std::string::npos;
+        return official ? host + QCoreApplication::translate("Prefs", " · официальный") : host + QCoreApplication::translate("Prefs", " · не официальный источник");
+    }
     if (id == "telegram") return Q(Lang::Tr(Telegram::Status().c_str()));
     if (id == "discord") return Q(Lang::Tr(DiscordRpc::Status().c_str()));
     if (id == "update") {
@@ -268,6 +284,7 @@ QString Prefs::status(const QString& id) const {
         return QStringLiteral("ZAVIRIA %1").arg(QString::fromLatin1(Updater::kVersion)) + (st.empty() ? QString() : " · " + Q(Lang::Tr(st.c_str())));
     }
     if (id == "cloud") return Q(Lang::Tr(Ai::CloudStatus(good).c_str()));
+    if (id == "input") return KeyBinds::HasAccess() ? QString() : QCoreApplication::translate("Prefs", "нужно разрешение");
     if (id == "fps") { // как считается FPS для окна нагрузки
         switch (Fps::Peek().state) {
         case Fps::State::NeedRights: case Fps::State::Approx: return QCoreApplication::translate("Prefs", "примерно — нет прав на точный счёт");

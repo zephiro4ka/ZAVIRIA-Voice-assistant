@@ -34,7 +34,7 @@ namespace {
     std::vector<uint8_t> g_shot;
     std::string g_askState = "idle", g_answer;
 
-    std::filesystem::path File() { return std::filesystem::path(Text::DataFile(L"pult.json")); }
+    std::filesystem::path File() { return Os::FsPath(Text::DataFile(L"pult.json")); }
 
     json Tile(const char* action, const char* label, const char* icon, const char* color = "") {
         return { { "a", action }, { "label", label }, { "icon", icon }, { "color", color }, { "arg", "" } };

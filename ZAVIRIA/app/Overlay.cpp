@@ -1,6 +1,7 @@
 // Окно нагрузки поверх всех окон: блоки показателей, каждый — своё layered-окно GDI+ в отдельном потоке
 // (как островок Notch — без Qt и видеокарты, чтобы не мешать играм). Плавающий островок «Время и погода» убран.
 #include "ResLines.h"
+#include "Watchdog.h"
 #include "Overlay.h"
 #include "EcoMode.h"
 
@@ -16,8 +17,14 @@
 #include "ThemeCore.h"
 
 
+#ifdef _WIN32
 #include <objidl.h>
 #include <gdiplus.h>
+#else // Linux: GDI+ поверх QPainter, окна — layer-shell (см. qt/linux)
+#include "../platform/Os.h"
+#include "../qt/linux/GdiPlus.h"
+#include "../qt/linux/WinShim.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -26,12 +33,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "gdiplus.lib")
+#endif
 
 using namespace Gdiplus;
 
@@ -54,6 +64,7 @@ namespace {
         path.AddArc(x, y + h - d, d, d, 90, 90);
         path.CloseFigure();
     }
+#ifdef _WIN32
     struct Surface {
         HWND hwnd = nullptr;
         int width = 0, height = 0;
@@ -83,6 +94,22 @@ namespace {
             UpdateLayeredWindow(hwnd, nullptr, &target, &size, dc, &source, 0, &blend, ULW_ALPHA);
         }
     };
+#else
+    struct Surface {
+        HWND hwnd = nullptr;
+        int width = 0, height = 0;
+        std::vector<uint32_t> buffer;
+        void* bits = nullptr;
+        void Resize(int w, int h) {
+            if (w == width && h == height && bits) return;
+            buffer.assign(static_cast<size_t>(w) * h, 0);
+            bits = buffer.data();
+            width = w;
+            height = h;
+        }
+        void Present(int x, int y, int) const { ShimPresent(hwnd, bits, width, height, x, y); } // прозрачность уже в фоне
+    };
+#endif
 
     enum ResItem { kFps = 1, kCpu = 2, kRam = 4, kGpu = 8, kDisk = 16, kNet = 32, kFrame = 64 };
     int ParseItems(const std::string& list) {
@@ -208,14 +235,17 @@ namespace {
             if (outline) {
                 FontFamily fam; font.GetFamily(&fam);
                 GraphicsPath path; path.AddString(t.c_str(), -1, &fam, font.GetStyle(), font.GetSize(), PointF(x, y), tf);
-                Pen o(Color(190, 0, 0, 0), 3.2f * k); o.SetLineJoin(LineJoinRound);
-                g.DrawPath(&o, &path);
+                // мягкий тёмный ореол слоями — цифры читаются и над светлой игрой, и над тёмным столом
+                for (const auto& [wd, al] : { std::pair{ 9.0f, 20 }, { 6.0f, 42 }, { 3.6f, 90 }, { 1.8f, 200 } }) {
+                    Pen o(Color(static_cast<BYTE>(al), 0, 0, 0), wd * k); o.SetLineJoin(LineJoinRound);
+                    g.DrawPath(&o, &path);
+                }
                 SolidBrush b(c); g.FillPath(&b, &path);
             } else { SolidBrush b(c); g.DrawString(t.c_str(), -1, &font, PointF(x, y), tf, &b); }
         };
         auto Hit = [&](REAL x0, REAL y0, REAL x1, REAL y1, const char* key) { if (draw && hits) hits->push_back({ RECT{ (LONG)x0, (LONG)y0, (LONG)std::ceil(x1), (LONG)std::ceil(y1) }, key }); };
         auto valColor = [&](const ResLines::Line& l) { return l.muted ? p.soft : l.hot ? p.hot : p.ink; };
-        const REAL M = outline ? 4 * k : 14 * k; // поля под тень
+        const REAL M = outline ? 7 * k : 14 * k; // поля под тень (у цифр — под ореол)
         const ResLines::Line* fpsLine = nullptr;
         std::vector<const ResLines::Line*> rest;
         for (const auto& l : lines) { if (std::string(l.key) == "fps" && !fpsLine) fpsLine = &l; else rest.push_back(&l); }
@@ -315,36 +345,55 @@ namespace {
             return SizeF(Wd + 2 * M, H + 2 * M);
         }
 
-        // ---------------- цифры: без подложки, обводка; в строку или столбиком
-        auto big = fonts.Make(28 * k, true), tag = fonts.Make(11 * k, true), lab = fonts.Make(11 * k, true), val = fonts.Make(17 * k, true), sub = fonts.Make(11.5f * k, false);
-        const Color white(255, 255, 255, 255), soft(255, 214, 216, 224), hot(255, 255, 120, 120);
+        // ---------------- «Парящие цифры» (вариант C, 12.12): без подложки, тёмный ореол, под значением шкала из 8 делений
+        auto big = fonts.Make(24 * k, true), tag = fonts.Make(10 * k, true), lab = fonts.Make(9 * k, true), val = fonts.Make(15 * k, true), sub = fonts.Make(11 * k, false);
+        const Color white = L.valueSet ? L.value : Color(255, 246, 246, 248), soft(255, 214, 216, 224), hot(255, 255, 138, 122);
         const Color acc = Argb(255, L.accent.Mix({ 255, 255, 255 }, 0.35f));
-        auto vcol = [&](const ResLines::Line& l) { return l.muted ? soft : l.hot ? hot : (L.valueSet ? L.value : white); };
-        REAL x = M, y = M, right = 0, bottom = 0;
-        const REAL rowGap = 18 * k, lineH = 24 * k;
+        auto vcol = [&](const ResLines::Line& l) { return l.muted ? soft : l.hot ? hot : white; };
+        constexpr int kSegs = 8;
+        const REAL segW = 5 * k, segH = 3 * k, segGap = 2 * k, segsW = kSegs * segW + (kSegs - 1) * segGap;
+        auto Segs = [&](REAL x, REAL y, float pc, bool isHot) { // деления: включённые — цветом, остальные — тихие
+            if (!draw || pc < 0) return;
+            const int on = static_cast<int>(std::lround(std::clamp(pc, 0.0f, 100.0f) / (100.0f / kSegs)));
+            const Color c = isHot || pc > 85 ? hot : acc;
+            for (int i = 0; i < kSegs; ++i) {
+                const REAL sx = x + i * (segW + segGap);
+                GraphicsPath sh; RoundedRect(sh, sx - 1 * k, y - 1 * k, segW + 2 * k, segH + 2 * k, 2.5f * k);
+                SolidBrush shb(Color(120, 0, 0, 0)); g.FillPath(&shb, &sh);
+                GraphicsPath seg; RoundedRect(seg, sx, y, segW, segH, 1.5f * k);
+                SolidBrush b(i < on ? c : Color(72, 255, 255, 255)); g.FillPath(&b, &seg);
+            }
+        };
+        auto Upper = [](std::wstring t) { for (wchar_t& c : t) c = static_cast<wchar_t>(std::towupper(c)); return t; };
+        const REAL itemGap = 16 * k, rowH = 28 * k;
+        REAL x = M, right = M, bottom = M;
+        // строка: всё по одной базовой линии значений; деления под значениями; FPS крупнее, низ — по делениям
+        const REAL rowBase = M + 22 * k; // базовая линия FPS (в строку)
+        REAL y = M;
         if (fpsLine) {
             const std::wstring v = Text::ToWide(fpsLine->value);
-            const REAL w = W(v, *big) + 5 * k + W(L"FPS", *tag);
-            T(v, *big, x, y + 28 * k, vcol(*fpsLine));
-            T(L"FPS", *tag, x + W(v, *big) + 5 * k, y + 28 * k, acc);
-            Hit(x, y, x + w, y + 34 * k, "fps");
-            if (L.row) { x += w + rowGap; right = x; bottom = y + 34 * k; }
-            else { y += 36 * k; right = std::max(right, x + w); }
+            const REAL w = W(v, *big) + 3 * k + W(L"FPS", *tag);
+            const REAL base = L.row ? rowBase : y + 22 * k;
+            T(v, *big, x, base, vcol(*fpsLine));
+            T(L"FPS", *tag, x + W(v, *big) + 3 * k, base, acc);
+            Hit(x, base - 22 * k, x + w, base + 4 * k, "fps");
+            if (L.row) { x += w + itemGap; right = x; bottom = base + 4 * k; }
+            else { y = base + 10 * k; right = std::max(right, x + w); bottom = y; }
         }
-        const REAL base0 = L.row && fpsLine ? M + 28 * k : 0;
         for (auto* l : rest) {
-            const std::wstring lb = Text::ToWide(l->label), v = Text::ToWide(l->value), sb = Text::ToWide(l->sub);
-            const REAL base = L.row ? (fpsLine ? base0 : M + 18 * k) : y + 18 * k;
+            const std::wstring lb = Upper(Text::ToWide(l->label)), v = Text::ToWide(l->value), sb = Text::ToWide(l->sub);
+            const float pc = Pct(*l, s);
+            const REAL base = L.row ? rowBase - 6 * k : y + 15 * k; // значение; деления — на 4 px ниже базовой линии
             REAL cx = x;
-            T(lb, *lab, cx, base, acc); cx += W(lb, *lab) + 6 * k;
+            T(lb, *lab, cx, base, acc); cx += W(lb, *lab) + 5 * k;
             T(v, *val, cx, base, vcol(*l)); cx += W(v, *val);
             if (!sb.empty()) { cx += 5 * k; T(sb, *sub, cx, base, soft); cx += W(sb, *sub); }
-            Hit(x, base - 18 * k, cx, base + 6 * k, l->key);
+            if (pc >= 0) { Segs(x, base + 4 * k, pc, l->hot); cx = std::max(cx, x + segsW); }
+            Hit(x, base - 15 * k, cx, base + 8 * k, l->key);
             right = std::max(right, cx);
-            if (L.row) { x = cx + rowGap; bottom = std::max(bottom, base + 6 * k); }
-            else { y += lineH; bottom = y; }
+            if (L.row) { x = cx + itemGap; bottom = std::max(bottom, base + 8 * k); }
+            else { y += rowH; bottom = y; }
         }
-        if (!L.row) bottom = std::max(bottom, y);
         return SizeF(right + M, std::max(bottom, M + 24 * k) + M);
     }
 
@@ -383,6 +432,9 @@ namespace {
     struct ResWin { ResGroups::Group cfg; int items = 0; Theme::Color color{ 167, 139, 250 }; bool valueSet = false; Color value{ 255, 255, 255, 255 }; Surface surf; bool shown = false; ULONGLONG drawn = 0; float alpha = 1;
                     std::vector<std::pair<RECT, std::string>> hits; };
     struct Detach { bool active = false; int win = -1; int dx = 0, dy = 0; } g_detach; // тянут оторванный показатель
+#ifndef _WIN32
+    Detach g_move; // тянут весь блок (в Windows это делает система)
+#endif
     std::vector<std::unique_ptr<ResWin>> g_wins;
     int WinOf(HWND h) { for (size_t i = 0; i < g_wins.size(); ++i) if (g_wins[i]->surf.hwnd == h) return static_cast<int>(i); return -1; }
     HWND MakeWindow(const wchar_t* title);
@@ -478,12 +530,29 @@ namespace {
                             SetCapture(hwnd);
                             return 0;
                         }
+#ifdef _WIN32
                 ReleaseCapture(); // не на подписи — тянем весь блок
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+#else // в Wayland окно двигает не KWin, а мы сами: блок едет за мышью, пока кнопка зажата
+                {
+                    POINT cur{}; GetCursorPos(&cur);
+                    RECT r{}; GetWindowRect(hwnd, &r);
+                    g_wins[wi]->cfg.x = r.left; g_wins[wi]->cfg.y = r.top; g_wins[wi]->cfg.pos = 0;
+                    g_move = { true, wi, cur.x - r.left, cur.y - r.top };
+                }
+#endif
                 return 0;
             }
             break;
         case WM_MOUSEMOVE:
+#ifndef _WIN32
+            if (g_move.active && g_move.win >= 0 && g_move.win < static_cast<int>(g_wins.size())) {
+                POINT cur{}; GetCursorPos(&cur);
+                g_wins[g_move.win]->cfg.x = cur.x - g_move.dx;
+                g_wins[g_move.win]->cfg.y = cur.y - g_move.dy;
+                return 0;
+            }
+#endif
             if (g_detach.active && g_detach.win >= 0 && g_detach.win < static_cast<int>(g_wins.size())) {
                 POINT cur{}; GetCursorPos(&cur);
                 g_wins[g_detach.win]->cfg.x = cur.x - g_detach.dx;
@@ -499,6 +568,13 @@ namespace {
             }
             return 0;
         case WM_LBUTTONUP:
+#ifndef _WIN32
+            if (g_move.active) { // отпустили — блок «где оставила» (или влился в соседний)
+                g_move.active = false;
+                if (!MergeIfNear(g_move.win)) SaveGroups();
+                return 0;
+            }
+#endif
             if (g_detach.active) { // отпустили — показатель остаётся тут или вливается в блок рядом
                 g_detach.active = false; ReleaseCapture();
                 if (!MergeIfNear(g_detach.win)) SaveGroups();
@@ -514,6 +590,13 @@ namespace {
         return CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ZaviriaOverlay", title, WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
+#ifndef _WIN32
+    RECT MonitorWork(int) { // окна поверх экрана в Linux — только на основном экране
+        MONITORINFO mi{};
+        GetMonitorInfoW(nullptr, &mi);
+        return mi.rcWork;
+    }
+#else
     RECT MonitorWork(int index) { // рабочая область экрана по номеру: 0 — основной, дальше по порядку
         struct Ctx { std::vector<RECT> list; RECT primary{}; } ctx;
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
@@ -525,6 +608,7 @@ namespace {
         if (index <= 0 || index > static_cast<int>(ctx.list.size())) return ctx.primary;
         return ctx.list[index - 1];
     }
+#endif
 
     void UpdateRes(ULONGLONG now, POINT cursor) {
         if (!g_opt.res) {
@@ -579,10 +663,15 @@ namespace {
     }
 
     void SavePng(Surface& s, const std::string& path) {
+#ifdef _WIN32
         CLSID png;
         CLSIDFromString(L"{557CF406-1A04-11D3-9A73-0000F81EF32E}", &png);
         Bitmap bitmap(s.width, s.height, s.width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(s.bits));
         bitmap.Save(Text::ToWide(path).c_str(), &png);
+#else
+        Bitmap bitmap(s.width, s.height, s.width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(s.bits));
+        bitmap.Q().save(QString::fromStdString(path));
+#endif
     }
 
     void SaveDump(const std::string& folder) {
@@ -605,14 +694,16 @@ namespace {
             Surface res;
             res.Resize(static_cast<int>(std::ceil(sz.Width)), static_cast<int>(std::ceil(sz.Height)));
             Render(res, [&](Graphics& g) { DrawRes(g, L, stats, f, nullptr); });
-            SavePng(res, folder + "\\overlay_res_" + std::to_string(look) + (n >= 3 ? "_light" : "") + ".png");
+            SavePng(res, folder + Text::ToUtf8(Os::kSepStr) + "overlay_res_" + std::to_string(look) + (n >= 3 ? "_light" : "") + ".png");
         }
     }
 
     void Loop() {
+#ifdef _WIN32
         ULONG_PTR token = 0;
         GdiplusStartupInput input;
         GdiplusStartup(&token, &input, nullptr);
+#endif
         WNDCLASSW wc{};
         wc.lpfnWndProc = WndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
@@ -632,8 +723,10 @@ namespace {
             GetCursorPos(&cursor);
             const ULONGLONG now = GetTickCount64();
             UpdateRes(now, cursor);
+            Watchdog::Beat("оверлей");
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);
         }
+        Watchdog::Done("оверлей");
         for (auto& w : g_wins) ShowWindow(w->surf.hwnd, SW_HIDE);
     }
 }
@@ -648,8 +741,10 @@ void Overlay::Dump(const std::string& folder) {
 }
 
 Overlay::Picture Overlay::Preview(const std::string& items, const std::string& color, int look) {
+#ifdef _WIN32
     static ULONG_PTR token = [] { ULONG_PTR tk = 0; GdiplusStartupInput in; GdiplusStartup(&tk, &in, nullptr); return tk; }();
     (void)token;
+#endif
     bool ok = false;
     const unsigned c = ResGroups::HexColor(color, ok);
     ResLook L;

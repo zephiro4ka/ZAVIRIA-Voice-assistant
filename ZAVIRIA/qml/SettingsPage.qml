@@ -47,7 +47,7 @@ Item {
         const t = trail.slice(); pageId = t.length ? t.pop() : ""; trail = t; flick.contentY = 0; slide.restart(); return true
     }
     function openFromIsland() { tab = 1; trail = []; pageId = "island"; slide.restart() }
-    Component.onCompleted: if (typeof startPage === "string" && startPage.length) { if (SettingsData.pages[startPage]) { tab = ["island", "pie", "translate", "search", "shot", "load"].indexOf(startPage) >= 0 ? 1 : 0; pageId = startPage } else if (startPage === "overlay") tab = 1 }
+    Component.onCompleted: if (typeof startPage === "string" && startPage.length) { if (SettingsData.pages[startPage]) { tab = ["island", "pie", "keys", "translate", "search", "shot", "load"].indexOf(startPage) >= 0 ? 1 : 0; pageId = startPage } else if (startPage === "overlay") tab = 1 }
 
     Keys.onEscapePressed: (e) => { e.accepted = back() }
     MouseArea { anchors.fill: parent; acceptedButtons: Qt.BackButton; onClicked: page.back() }

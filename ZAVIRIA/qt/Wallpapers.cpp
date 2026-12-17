@@ -8,15 +8,21 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
+#include <QBuffer>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QUrl>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shobjidl.h>
+#else
+#include <QFileDialog>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -27,8 +33,15 @@ namespace {
 
     QStringList SteamLibraries() {
         QStringList out;
+#ifdef _WIN32
         const QSettings reg("HKEY_CURRENT_USER\\Software\\Valve\\Steam", QSettings::NativeFormat);
         const QString steam = QDir::fromNativeSeparators(reg.value("SteamPath").toString());
+#else // обычная установка и Flatpak
+        QString steam;
+        for (const QString& dir : { QDir::homePath() + "/.local/share/Steam", QDir::homePath() + "/.steam/steam",
+                                    QDir::homePath() + "/.var/app/com.valvesoftware.Steam/.local/share/Steam" })
+            if (QFileInfo::exists(dir + "/steamapps")) { steam = QFileInfo(dir).canonicalFilePath(); break; }
+#endif
         if (steam.isEmpty()) return out;
         out << steam;
         QFile vdf(steam + "/steamapps/libraryfolders.vdf");
@@ -99,11 +112,79 @@ namespace {
 
     struct Picked { QByteArray data; qint64 area = 0; };
 
-    // картинка-файл внутри .tex или пусто (сжатые форматы видеокарты не трогаем)
+    // LZ4 (блок без рамки) — так Wallpaper Engine сжимает пиксели текстур
+    QByteArray Lz4(const QByteArray& in, qsizetype outSize) {
+        if (outSize <= 0 || outSize > (256 << 20)) return {};
+        QByteArray out(outSize, Qt::Uninitialized);
+        const auto* src = reinterpret_cast<const unsigned char*>(in.constData());
+        auto* dst = reinterpret_cast<unsigned char*>(out.data());
+        qsizetype ip = 0, op = 0;
+        const qsizetype n = in.size();
+        while (ip < n) {
+            const unsigned token = src[ip++];
+            qsizetype lit = token >> 4;
+            if (lit == 15) for (unsigned char b = 255; b == 255 && ip < n;) { b = src[ip++]; lit += b; }
+            if (ip + lit > n || op + lit > outSize) return {};
+            std::memcpy(dst + op, src + ip, static_cast<size_t>(lit));
+            ip += lit; op += lit;
+            if (ip >= n) break; // последний кусок — только буквы
+            if (ip + 2 > n) return {};
+            const qsizetype offset = src[ip] | (src[ip + 1] << 8);
+            ip += 2;
+            qsizetype len = (token & 15) + 4;
+            if ((token & 15) == 15) for (unsigned char b = 255; b == 255 && ip < n;) { b = src[ip++]; len += b; }
+            if (offset == 0 || offset > op || op + len > outSize) return {};
+            for (qsizetype k = 0; k < len; ++k, ++op) dst[op] = dst[op - offset]; // перекрытие допустимо — побайтно
+        }
+        return op == outSize ? out : QByteArray();
+    }
+
+    // DXT1/3/5 → RGBA. Блок 4×4: цвета 565 и индексы; у DXT3/5 перед ним альфа
+    void Dxt(const unsigned char* src, qsizetype size, int w, int h, int kind, QImage& img) {
+        const int bw = (w + 3) / 4, bh = (h + 3) / 4, blockBytes = kind == 1 ? 8 : 16;
+        if (static_cast<qint64>(bw) * bh * blockBytes > size) return;
+        const auto c565 = [](unsigned v, int ch) { const unsigned r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+                                                   return ch == 0 ? (r << 3 | r >> 2) : ch == 1 ? (g << 2 | g >> 4) : (b << 3 | b >> 2); };
+        for (int by = 0; by < bh; ++by)
+            for (int bx = 0; bx < bw; ++bx) {
+                const unsigned char* b = src + (static_cast<qsizetype>(by) * bw + bx) * blockBytes;
+                unsigned alpha[16];
+                if (kind == 3) for (int k = 0; k < 16; ++k) { const unsigned v = (b[k / 2] >> ((k & 1) * 4)) & 15; alpha[k] = v * 17; }
+                else if (kind == 5) {
+                    unsigned a[8] = { b[0], b[1] };
+                    if (a[0] > a[1]) for (int k = 1; k < 7; ++k) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
+                    else { for (int k = 1; k < 5; ++k) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5; a[6] = 0; a[7] = 255; }
+                    quint64 bits = 0;
+                    for (int k = 0; k < 6; ++k) bits |= static_cast<quint64>(b[2 + k]) << (8 * k);
+                    for (int k = 0; k < 16; ++k) alpha[k] = a[(bits >> (3 * k)) & 7];
+                } else for (unsigned& v : alpha) v = 255;
+                const unsigned char* c = kind == 1 ? b : b + 8;
+                const unsigned c0 = c[0] | c[1] << 8, c1 = c[2] | c[3] << 8;
+                unsigned pal[4][4];
+                for (int ch = 0; ch < 3; ++ch) {
+                    pal[0][ch] = c565(c0, ch); pal[1][ch] = c565(c1, ch);
+                    if (c0 > c1 || kind != 1) { pal[2][ch] = (2 * pal[0][ch] + pal[1][ch]) / 3; pal[3][ch] = (pal[0][ch] + 2 * pal[1][ch]) / 3; }
+                    else { pal[2][ch] = (pal[0][ch] + pal[1][ch]) / 2; pal[3][ch] = 0; }
+                }
+                pal[0][3] = pal[1][3] = pal[2][3] = 255;
+                pal[3][3] = kind == 1 && c0 <= c1 ? 0 : 255;
+                const quint32 idx = c[4] | c[5] << 8 | c[6] << 16 | static_cast<quint32>(c[7]) << 24;
+                for (int k = 0; k < 16; ++k) {
+                    const int x = bx * 4 + (k & 3), y = by * 4 + (k >> 2);
+                    if (x >= w || y >= h) continue;
+                    const unsigned* p = pal[(idx >> (2 * k)) & 3];
+                    const unsigned a = kind == 1 ? p[3] : alpha[k];
+                    reinterpret_cast<QRgb*>(img.scanLine(y))[x] = qRgba(static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), static_cast<int>(a));
+                }
+            }
+    }
+
+    // картинка внутри .tex: готовый PNG/JPG/MP4 как есть, а «сырые» пиксели (RGBA, R8, RG88, DXT1/3/5, сжатые LZ4) — в PNG
     QByteArray TexImage(const QByteArray& tex, qint64& area) {
         Reader r{ tex };
         if (!r.CStr().startsWith("TEXV") || !r.CStr().startsWith("TEXI")) return {};
-        r.U32(); r.U32(); r.U32(); r.U32(); // формат, флаги, размер текстуры
+        const quint32 format = r.U32();
+        r.U32(); r.U32(); r.U32();  // флаги, размер текстуры
         const qint64 w = static_cast<qint32>(r.U32()), h = static_cast<qint32>(r.U32());
         r.U32();
         const QByteArray ver = r.CStr();
@@ -114,18 +195,41 @@ namespace {
         if (ver == "TEXB0004") r.U32();
         if (!r.ok || images < 1) return {};
         r.U32();                   // мип-уровней
-        r.U32(); r.U32();          // ширина, высота первого
-        if (ver != "TEXB0001") {
-            if (r.U32() != 0) return {}; // сжато LZ4 — это не готовый файл
-            r.U32();
-        }
+        const qint64 mw = static_cast<qint32>(r.U32()), mh = static_cast<qint32>(r.U32()); // первый (самый большой) уровень
+        bool lz4 = false;
+        qint64 unpacked = 0;
+        if (ver != "TEXB0001") { lz4 = r.U32() != 0; unpacked = static_cast<qint32>(r.U32()); }
         const qint32 size = static_cast<qint32>(r.U32());
         QByteArray data = r.Bytes(size);
         if (!r.ok || data.size() < 16) return {};
+        if (lz4) { data = Lz4(data, unpacked); if (data.isEmpty()) return {}; }
         const bool png = data.startsWith("\x89PNG"), jpg = data.startsWith("\xFF\xD8"), mp4 = data.mid(4, 4) == "ftyp"; // TEXB0004 бывает с видео внутри
-        if (mp4 ? freeImage >= 0 : (!png && !jpg) || freeImage < 0) return {};
-        area = w * h;
-        return data;
+        if (freeImage >= 0 || png || jpg || mp4) {
+            if (!png && !jpg && !mp4) return {};
+            area = w * h;
+            return data;
+        }
+        // сырые пиксели: RGBA8888 = 0, DXT5 = 4, DXT3 = 6, DXT1 = 7, RG88 = 8, R8 = 9
+        if (mw < 16 || mh < 16 || mw > 16384 || mh > 16384) return {};
+        QImage img(static_cast<int>(mw), static_cast<int>(mh), QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        const auto* px = reinterpret_cast<const unsigned char*>(data.constData());
+        const qint64 count = mw * mh;
+        if (format == 0 && data.size() >= count * 4)
+            for (qint64 i = 0; i < count; ++i) reinterpret_cast<QRgb*>(img.bits())[i] = qRgba(px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]);
+        else if (format == 9 && data.size() >= count)
+            for (qint64 i = 0; i < count; ++i) reinterpret_cast<QRgb*>(img.bits())[i] = qRgb(px[i], px[i], px[i]);
+        else if (format == 8 && data.size() >= count * 2)
+            for (qint64 i = 0; i < count; ++i) reinterpret_cast<QRgb*>(img.bits())[i] = qRgba(px[i * 2], px[i * 2], px[i * 2], px[i * 2 + 1]);
+        else if (format == 4 || format == 6 || format == 7) Dxt(px, data.size(), static_cast<int>(mw), static_cast<int>(mh), format == 7 ? 1 : format == 6 ? 3 : 5, img);
+        else return {};
+        if (w > 0 && h > 0 && w <= mw && h <= mh) img = img.copy(0, 0, static_cast<int>(w), static_cast<int>(h)); // текстура бывает больше картинки (степень двойки)
+        QByteArray out;
+        QBuffer buf(&out);
+        buf.open(QIODevice::WriteOnly);
+        if (!img.save(&buf, "PNG")) return {};
+        area = img.width() * static_cast<qint64>(img.height());
+        return out;
     }
 
     QByteArray SceneImage(const QString& pkgPath) {
@@ -230,6 +334,16 @@ QVariantMap Wallpapers::Resolve(const QString& path) {
 }
 
 QString Wallpapers::PickFile() {
+#ifndef _WIN32
+    const QString media = QCoreApplication::translate("Wallpapers", "Картинки и видео");
+    const QString we = QCoreApplication::translate("Wallpapers", "Обои Wallpaper Engine (project.json)");
+    const QStringList libs = SteamLibraries();
+    const QString start = libs.isEmpty() ? QString() : libs.first() + "/steamapps/workshop/content/" + kWorkshopApp;
+    QString result = QFileDialog::getOpenFileName(nullptr, QString(), start,
+        media + " (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.mp4 *.webm *.mkv *.mov *.avi *.wmv *.m4v);;" + we + " (project.json)");
+    if (QFileInfo(result).fileName().compare("project.json", Qt::CaseInsensitive) == 0) result = QFileInfo(result).absolutePath(); // обои целиком — папкой
+    return result;
+#else
     QString result;
     IFileOpenDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
@@ -256,4 +370,5 @@ QString Wallpapers::PickFile() {
     if (item) item->Release();
     dialog->Release();
     return QDir::toNativeSeparators(result);
+#endif
 }

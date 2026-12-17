@@ -20,4 +20,11 @@ namespace ModelStore {
     Progress Now();
     void Download(int index, bool activate = true); // в фоне; после загрузки сразу включает модель
     void Cancel();
+
+    int Recommended();    // какую нейросеть ставить по памяти видеокарты (номер в каталоге)
+#ifndef _WIN32
+    // Движок llama-server (сборка llama.cpp с Vulkan) в <папка программы>/llama.cpp: качает, сверяет сумму, распаковывает.
+    // Блокирует до конца; true — готово
+    bool InstallEngine(const std::wstring& folder);
+#endif
 }

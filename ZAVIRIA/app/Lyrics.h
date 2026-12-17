@@ -1,6 +1,6 @@
 #pragma once
 // Текст песни для плеера островка. Сначала — какая это песня: название, исполнитель и длина сверяются с каталогами
-// (Deezer, iTunes Search, MusicBrainz); потом текст из LRCLIB и NetEase (со временем строк) или lyrics.ovh (просто текст)
+// (Deezer, iTunes Search, MusicBrainz); потом текст из LRCLIB и NetEase (со временем строк), lyrics.ovh или Genius (просто текст)
 // берётся, только если его название, исполнитель и длина сходятся с этой песней. Кэш на диске.
 
 #include <string>
@@ -31,6 +31,13 @@ namespace Lyrics {
     std::string Key(const std::string& title, const std::string& artist);
 
     std::vector<Line> ParseLrc(const std::string& lrc);
+
+    // Текст, вставленный руками (простой или LRC со временем): запоминается для этой песни навсегда
+    Result SaveManual(const std::string& title, const std::string& artist, const std::string& text);
+
+    // Заготовка следующей песни: есть ли она в кэше; Forget стирает заготовку, если трек так и не заиграл (вставленное руками — нет)
+    bool HasCache(const std::string& title, const std::string& artist);
+    void Forget(const std::string& title, const std::string& artist);
 
     // Проверка поиска без интерфейса: ZAVIRIA.exe --lyrics-test in.txt out.txt
     // (строки «название<TAB>исполнитель<TAB>секунды»; кэш не используется). Код возврата 0.

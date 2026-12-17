@@ -92,4 +92,45 @@ Window {
         enabled: !home.typing
         onActivated: AppBridge.toggleListening()
     }
+
+    // подарок: картинку из браузера или папки бросили на окно
+    DropArea {
+        id: giftDrop
+        anchors.fill: parent
+        onDropped: (drop) => {
+            const list = []
+            for (let i = 0; i < drop.urls.length; ++i) list.push(drop.urls[i].toString())
+            AppBridge.giveGift(list, drop.hasText ? drop.text : "")
+            drop.accept()
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: giftDrop.containsDrag
+            color: "#66000000"
+            Text { anchors.centerIn: parent; text: qsTr("Отдать Ави в подарок"); color: "white"; font.pixelSize: 22 }
+        }
+    }
+
+    // конфета для примирения: отдельное окошко без рамки; нажми на неё, чтобы отдать Ави (потом извинись)
+    Window {
+        id: candyWin
+        visible: AppBridge.candyVisible
+        width: 120; height: 80
+        x: win.x + win.width - 160; y: win.y + win.height - 120
+        flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        color: "transparent"
+        title: qsTr("Конфета")
+        Item {
+            anchors.fill: parent
+            Rectangle { x: 8; y: 22; width: 26; height: 36; radius: 8; color: "#ff7eb6"; rotation: -20 }
+            Rectangle { x: 86; y: 22; width: 26; height: 36; radius: 8; color: "#ff7eb6"; rotation: 20 }
+            Rectangle { x: 26; y: 14; width: 68; height: 52; radius: 26; color: "#ff4f9a"; border.color: "white"; border.width: 3 }
+            Text { anchors.centerIn: parent; text: "♥"; color: "white"; font.pixelSize: 24 }
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: AppBridge.giveCandy()
+            }
+        }
+    }
 }

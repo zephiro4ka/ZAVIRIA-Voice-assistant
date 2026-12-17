@@ -1,19 +1,26 @@
 #include "Notifications.h"
 
-#include "Downloads.h"
 #include "Lang.h"
 #include "Settings.h"
 #include "TextUtils.h"
 
+#ifdef _WIN32
+#include "Downloads.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <systemd/sd-bus.h>
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <mutex>
@@ -28,6 +35,14 @@ namespace {
     std::atomic<bool> g_started{ false };
 
     long long Now() { return static_cast<long long>(std::time(nullptr)); }
+
+    std::string Unescape(std::string s) {
+        static const std::pair<const char*, const char*> kEnt[] = { { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" }, { "&#10;", " " }, { "&#13;", "" }, { "&amp;", "&" } };
+        for (const auto& [from, to] : kEnt)
+            for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + std::strlen(to))) s.replace(p, std::strlen(from), to);
+        return s;
+    }
+#ifdef _WIN32
 
     // ---------------------------------------------------------------- winsqlite3 (есть в каждой Windows 10/11)
     using Open = int(__stdcall*)(const char*, void**, int, const char*);
@@ -58,12 +73,6 @@ namespace {
         }
     };
 
-    std::string Unescape(std::string s) {
-        static const std::pair<const char*, const char*> kEnt[] = { { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" }, { "&#10;", " " }, { "&#13;", "" }, { "&amp;", "&" } };
-        for (const auto& [from, to] : kEnt)
-            for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + std::strlen(to))) s.replace(p, std::strlen(from), to);
-        return s;
-    }
     // <text …>…</text> по порядку: первый — заголовок, остальные — текст
     std::vector<std::string> Texts(const std::string& xml) {
         std::vector<std::string> out;
@@ -150,6 +159,108 @@ namespace {
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
     }
+
+#else
+    // Linux: программы шлют уведомления вызовом org.freedesktop.Notifications.Notify на шине сеанса.
+    // Отдельное подключение в режиме наблюдателя (как dbus-monitor) видит эти вызовы — только чтение.
+    std::string Plain(const std::string& markup, size_t limit) {
+        std::string out;
+        bool tag = false;
+        for (char c : markup) {
+            if (c == '<') tag = true;
+            else if (c == '>') tag = false;
+            else if (!tag) out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
+        }
+        out = Text::Trim(Unescape(out));
+        if (out.size() > limit) { // не режем букву UTF-8 пополам
+            size_t cut = limit;
+            while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+            out = out.substr(0, cut) + "…";
+        }
+        return out;
+    }
+
+    void OnNotify(sd_bus_message* m) {
+        const char *app = nullptr, *icon = nullptr, *summary = nullptr, *body = nullptr;
+        uint32_t replaces = 0;
+        if (sd_bus_message_read(m, "susss", &app, &replaces, &icon, &summary, &body) < 0) return;
+        std::string name = app ? app : "";
+        if (name.empty() && sd_bus_message_skip(m, "as") >= 0 && sd_bus_message_enter_container(m, 'a', "{sv}") > 0) {
+            while (sd_bus_message_enter_container(m, 'e', "sv") > 0) { // имя из desktop-entry: «org.telegram.desktop» → «telegram»
+                const char* key = nullptr;
+                sd_bus_message_read_basic(m, 's', &key);
+                const char* entry = nullptr;
+                if (key && std::strcmp(key, "desktop-entry") == 0 && sd_bus_message_read(m, "v", "s", &entry) >= 0 && entry) {
+                    std::vector<std::string> parts;
+                    for (std::string e = entry; !e.empty();) {
+                        const size_t dot = e.find('.');
+                        parts.push_back(e.substr(0, dot));
+                        e = dot == std::string::npos ? "" : e.substr(dot + 1);
+                    }
+                    while (parts.size() > 1 && (parts.back() == "desktop" || parts.back().empty())) parts.pop_back();
+                    if (!parts.empty()) name = parts.back();
+                } else sd_bus_message_skip(m, "v");
+                sd_bus_message_exit_container(m);
+            }
+        }
+        if (name == "ZAVIRIA" || name == "Claude") return; // свои показываем сами
+        if (Config::Value("notify", "windows", "1") != "1") return;
+        Notifications::Item it;
+        it.app = Plain(name.empty() ? "Linux" : name, 60);
+        it.title = Plain(summary ? summary : "", 300);
+        it.body = Plain(body ? body : "", 500);
+        it.time = Now();
+        if (it.title.empty() && it.body.empty()) return;
+        if (it.title.empty()) std::swap(it.title, it.body);
+        std::lock_guard lock(g_mutex);
+        // обновление того же уведомления (прогресс, «печатает…») — заменяем, а не копим
+        if (!g_windows.empty() && g_windows.front().app == it.app && (replaces != 0 || g_windows.front().title == it.title)
+            && it.time - g_windows.front().time < 60) g_windows.front() = it;
+        else g_windows.insert(g_windows.begin(), it);
+        if (g_windows.size() > 30) g_windows.resize(30);
+    }
+
+    sd_bus* OpenMonitor() {
+        std::string address;
+        if (const char* env = std::getenv("DBUS_SESSION_BUS_ADDRESS"); env && *env) address = env;
+        else if (const char* run = std::getenv("XDG_RUNTIME_DIR"); run && *run) address = std::string("unix:path=") + run + "/bus";
+        sd_bus* bus = nullptr;
+        if (address.empty() || sd_bus_new(&bus) < 0) return nullptr;
+        if (sd_bus_set_address(bus, address.c_str()) < 0 || sd_bus_set_bus_client(bus, 1) < 0 || sd_bus_set_monitor(bus, 1) < 0
+            || sd_bus_start(bus) < 0) { sd_bus_unref(bus); return nullptr; }
+        sd_bus_message* call = nullptr;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        const char* rules[] = { "type='method_call',interface='org.freedesktop.Notifications',member='Notify'", nullptr };
+        int r = sd_bus_message_new_method_call(bus, &call, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor");
+        if (r >= 0) r = sd_bus_message_append_strv(call, const_cast<char**>(rules));
+        if (r >= 0) r = sd_bus_message_append(call, "u", 0u);
+        if (r >= 0) r = sd_bus_call(bus, call, 5'000'000, &err, nullptr);
+        sd_bus_message_unref(call);
+        sd_bus_error_free(&err);
+        if (r < 0) { sd_bus_unref(bus); return nullptr; }
+        return bus;
+    }
+
+    void Loop() {
+        for (;;) {
+            if (sd_bus* bus = OpenMonitor()) {
+                for (;;) {
+                    sd_bus_message* m = nullptr;
+                    const int r = sd_bus_process(bus, &m);
+                    if (r < 0) break; // шина закрылась — переподключимся
+                    if (m) {
+                        if (sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "Notify")) OnNotify(m);
+                        sd_bus_message_unref(m);
+                        continue;
+                    }
+                    if (r == 0 && sd_bus_wait(bus, UINT64_MAX) < 0) break;
+                }
+                sd_bus_flush_close_unref(bus);
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+        }
+    }
+#endif
 
     std::string Ago(long long t) {
         const long long d = std::max(0LL, Now() - t);

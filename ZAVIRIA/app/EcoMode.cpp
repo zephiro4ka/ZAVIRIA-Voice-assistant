@@ -78,7 +78,7 @@ namespace {
     constexpr GUID kUltimate = { 0xe9a42b02, 0xd5df, 0x448d, { 0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61 } };
     constexpr GUID kHighPerformance = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
 
-    std::filesystem::path StateFile() { return std::filesystem::path(Text::DataFile(L"eco_state.json")); }
+    std::filesystem::path StateFile() { return Os::FsPath(Text::DataFile(L"eco_state.json")); }
 
     std::string GuidText(const GUID& g) {
         wchar_t text[64] = {};
